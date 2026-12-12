@@ -1,0 +1,758 @@
+use std::cmp::Ordering;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::SystemTime;
+
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SortKey {
+    #[default]
+    Name,
+    Ext,
+    Size,
+    Time,
+    None,
+}
+
+impl SortKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Name => "Name",
+            SortKey::Ext => "Ext",
+            SortKey::Size => "Size",
+            SortKey::Time => "Date",
+            SortKey::None => "None",
+        }
+    }
+
+    pub fn cycle(self, step: i32) -> SortKey {
+        const ALL: [SortKey; 5] = [
+            SortKey::Name,
+            SortKey::Ext,
+            SortKey::Size,
+            SortKey::Time,
+            SortKey::None,
+        ];
+        let idx = ALL.iter().position(|k| *k == self).unwrap_or(0) as i32;
+        let next = (idx + step).rem_euclid(ALL.len() as i32) as usize;
+        ALL[next]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    Dir,
+    Exe,
+    Bat,
+    Archive,
+    Image,
+    Media,
+    Doc,
+    Source,
+    Link,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub lower: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub is_parent: bool,
+    pub is_exec: bool,
+    #[allow(dead_code)]
+    pub readonly: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub ext: String,
+}
+
+impl Entry {
+    pub fn category(&self) -> Category {
+        if self.is_dir || self.is_parent {
+            return Category::Dir;
+        }
+        if self.is_symlink {
+            return Category::Link;
+        }
+        match self.ext.as_str() {
+            "exe" | "com" | "msi" | "app" | "run" | "elf" | "bin" => Category::Exe,
+            "bat" | "cmd" | "sh" | "zsh" | "fish" | "ps1" => Category::Bat,
+            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "lzh" | "arj" | "alz"
+            | "egg" | "cab" | "iso" | "tgz" | "zst" => Category::Archive,
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tif"
+            | "tiff" | "psd" | "heic" => Category::Image,
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mp4" | "mkv" | "avi" | "mov"
+            | "webm" | "wmv" | "ts" => Category::Media,
+            "txt" | "md" | "pdf" | "doc" | "docx" | "hwp" | "hwpx" | "odt" | "rtf"
+            | "xls" | "xlsx" | "ppt" | "pptx" | "csv" => Category::Doc,
+            "rs" | "c" | "h" | "cpp" | "cc" | "hpp" | "py" | "js" | "jsx"
+            | "tsx" | "go" | "java" | "kt" | "swift" | "rb" | "php" | "html" | "htm"
+            | "css" | "scss" | "json" | "toml" | "yaml" | "yml" | "xml" | "ini"
+            | "conf" | "sql" | "lua" | "vim" => Category::Source,
+            _ => Category::Other,
+        }
+    }
+
+    /// 파일 크기를 1000 단위 K/M/G로 표기한다. 예: 999, 1.2K, 12M, 3.4G
+    pub fn size_label(&self) -> String {
+        if self.is_dir {
+            "<DIR>".to_string()
+        } else {
+            size_with_unit(self.size)
+        }
+    }
+
+    pub fn short_time(&self) -> String {
+        match self.modified {
+            Some(t) => {
+                let dt: DateTime<Local> = t.into();
+                dt.format("%m-%d %H:%M").to_string()
+            }
+            None => "-".to_string(),
+        }
+    }
+
+    pub fn attrs(&self) -> String {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut s = String::new();
+            s.push(if self.is_dir { 'd' } else { '-' });
+            if let Ok(md) = fs::metadata(&self.path) {
+                let mode = md.permissions().mode();
+                for bit in [0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001] {
+                    s.push(if mode & bit != 0 { 'r' } else { '-' });
+                }
+                s
+            } else {
+                s
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let mut s = String::new();
+            s.push(if self.is_dir { 'd' } else { '-' });
+            s.push(if self.readonly { 'r' } else { 'w' });
+            s
+        }
+    }
+}
+
+pub fn is_hidden(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+pub fn scan_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
+    let mut list = Vec::new();
+    if let Some(parent) = dir.parent() {
+        list.push(Entry {
+            name: "..".to_string(),
+            lower: "..".to_string(),
+            path: parent.to_path_buf(),
+            is_dir: true,
+            is_symlink: false,
+            is_parent: true,
+            is_exec: false,
+            readonly: false,
+            size: 0,
+            modified: None,
+            ext: String::new(),
+        });
+    }
+    for item in fs::read_dir(dir)? {
+        let Ok(item) = item else { continue };
+        let name = item.file_name().to_string_lossy().to_string();
+        if !show_hidden && is_hidden(&name) {
+            continue;
+        }
+        let path = item.path();
+        let Ok(link_md) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_symlink = link_md.file_type().is_symlink();
+        let md = if is_symlink {
+            fs::metadata(&path).unwrap_or(link_md)
+        } else {
+            link_md
+        };
+        let is_dir = md.is_dir();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let is_exec = !is_dir && is_executable(&md, &ext);
+        list.push(Entry {
+            lower: name.to_lowercase(),
+            name,
+            ext,
+            path,
+            is_dir,
+            is_symlink,
+            is_parent: false,
+            is_exec,
+            readonly: md.permissions().readonly(),
+            size: if is_dir { 0 } else { md.len() },
+            modified: md.modified().ok(),
+        });
+    }
+    Ok(list)
+}
+
+fn is_executable(md: &fs::Metadata, ext: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = ext;
+        md.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = md;
+        matches!(ext, "exe" | "com" | "bat" | "cmd" | "ps1" | "msi")
+    }
+}
+
+/// 정렬은 부모(..) 항목을 항상 맨 앞에 두고 나머지만 대상으로 한다.
+pub fn sort_entries(list: &mut [Entry], key: SortKey, dirs_first: bool, descending: bool) {
+    let start = usize::from(list.first().is_some_and(|e| e.is_parent));
+    let slice = &mut list[start..];
+    slice.sort_by(|a, b| {
+        if dirs_first && a.is_dir != b.is_dir {
+            return if a.is_dir { Ordering::Less } else { Ordering::Greater };
+        }
+        let ord = match key {
+            SortKey::Name => a.lower.cmp(&b.lower),
+            SortKey::Ext => a.ext.cmp(&b.ext).then_with(|| a.lower.cmp(&b.lower)),
+            SortKey::Size => b.size.cmp(&a.size).then_with(|| a.lower.cmp(&b.lower)),
+            SortKey::Time => b.modified.cmp(&a.modified).then_with(|| a.lower.cmp(&b.lower)),
+            SortKey::None => Ordering::Equal,
+        };
+        if descending && key != SortKey::None {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+}
+
+fn wildcard_match(pat: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while t < text.len() {
+        if p < pat.len() && (pat[p] == '?' || pat[p].eq_ignore_ascii_case(&text[t])) {
+            p += 1;
+            t += 1;
+        } else if p < pat.len() && pat[p] == '*' {
+            star = Some(p);
+            mark = t;
+            p += 1;
+        } else if let Some(s) = star {
+            p = s + 1;
+            mark += 1;
+            t = mark;
+        } else {
+            return false;
+        }
+    }
+    while p < pat.len() && pat[p] == '*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+/// 필터는 세미콜론으로 여러 패턴을 받고, 와일드카드가 없으면 부분 문자열로 본다.
+pub fn matches_filter(lower_name: &str, filter: &str) -> bool {
+    let f = filter.trim().to_lowercase();
+    if f.is_empty() {
+        return true;
+    }
+    for part in f.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if part.contains('*') || part.contains('?') {
+            let pat: Vec<char> = part.chars().collect();
+            let text: Vec<char> = lower_name.chars().collect();
+            if wildcard_match(&pat, &text) {
+                return true;
+            }
+        } else if lower_name.contains(part) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 1000 바이트 단위로 K/M/G/T 접미사를 붙인다.
+/// 1000 byte 초과면 K, 100만 초과면 M, 10억 초과면 G, 1조 초과면 T를 붙인다.
+pub fn size_with_unit(n: u64) -> String {
+    const UNITS: [(u64, &str); 4] = [
+        (1_000_000_000_000, "T"),
+        (1_000_000_000, "G"),
+        (1_000_000, "M"),
+        (1_000, "K"),
+    ];
+    for (base, unit) in UNITS {
+        if n >= base {
+            let v = n as f64 / base as f64;
+            if v >= 100.0 {
+                return format!("{v:.0}{unit}");
+            } else if v >= 10.0 {
+                return format!("{v:.0}{unit}");
+            }
+            return format!("{v:.1}{unit}");
+        }
+    }
+    n.to_string()
+}
+
+
+
+/// 1024 단위로 B/K/M/G/T 축약 표기. 상태줄의 디스크 용량에 쓴다.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n}{}", UNITS[0])
+    } else if v >= 100.0 {
+        format!("{v:.0}{}", UNITS[i])
+    } else if v >= 10.0 {
+        format!("{v:.1}{}", UNITS[i])
+    } else {
+        format!("{v:.2}{}", UNITS[i])
+    }
+}
+
+pub fn percent(part: u64, total: u64) -> String {
+    if total == 0 {
+        return "0.0%".to_string();
+    }
+    format!("{:.1}%", part as f64 * 100.0 / total as f64)
+}
+
+pub fn drives() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    {
+        for c in b'A'..=b'Z' {
+            let p = format!("{}:\\", c as char);
+            if Path::new(&p).exists() {
+                out.push(PathBuf::from(p));
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        out.push(PathBuf::from("/"));
+        if let Some(home) = dirs::home_dir() {
+            out.push(home);
+        }
+        for base in ["/media", "/mnt", "/run/media", "/Volumes"] {
+            let Ok(rd) = fs::read_dir(base) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                out.push(p.clone());
+                if base == "/media" || base == "/run/media" || base == "/Volumes" {
+                    if let Ok(inner) = fs::read_dir(&p) {
+                        for e2 in inner.flatten() {
+                            let p2 = e2.path();
+                            if p2.is_dir() {
+                                out.push(p2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(PathBuf::from("/tmp"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    out
+}
+
+pub fn short_path(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(rest) = path.strip_prefix(&home) {
+            if rest.as_os_str().is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{}", rest.display());
+        }
+    }
+    path.display().to_string()
+}
+
+pub fn resolve_path(base: &Path, input: &str) -> PathBuf {
+    let s = input.trim();
+    if s.is_empty() {
+        return base.to_path_buf();
+    }
+    let s = if let Some(rest) = s.strip_prefix('~') {
+        match dirs::home_dir() {
+            Some(home) => {
+                let rest = rest.trim_start_matches(['/', '\\']);
+                home.join(rest)
+            }
+            None => PathBuf::from(input),
+        }
+    } else {
+        PathBuf::from(input)
+    };
+    if s.is_absolute() {
+        s
+    } else {
+        base.join(s)
+    }
+}
+
+pub fn quote_arg(p: &Path) -> String {
+    let s = p.display().to_string();
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+pub fn open_command(p: &Path) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!("open {}", quote_arg(p))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        format!("xdg-open {}", quote_arg(p))
+    }
+    #[cfg(windows)]
+    {
+        format!("start \"\" {}", quote_arg(p))
+    }
+}
+
+/// GUI 프로그램을 띄우는 런처인지 판별한다.
+/// 이들은 터미널이 필요 없어 화면 전환 없이 실행하고 출력도 파일로 받는다.
+pub fn is_gui_launcher(cmd: &str) -> bool {
+    const LAUNCHERS: [&str; 24] = [
+        "xdg-open",
+        "gio",
+        "open",
+        "start",
+        "explorer",
+        "nautilus",
+        "dolphin",
+        "thunar",
+        "nemo",
+        "pcmanfm",
+        "code",
+        "subl",
+        "gedit",
+        "kate",
+        "mousepad",
+        "eog",
+        "feh",
+        "gimp",
+        "evince",
+        "okular",
+        "mpv",
+        "vlc",
+        "firefox",
+        "chromium",
+    ];
+    let word = cmd
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    let base = word.trim_end_matches(".exe");
+    LAUNCHERS.iter().any(|l| l.eq_ignore_ascii_case(base))
+}
+
+pub struct RunOutcome {
+    pub cmd: String,
+    pub output: String,
+    pub code: Option<i32>,
+}
+
+/// 대화형 명령을 실행한다.
+/// detach=true(GUI 런처)면 표준입출력을 파일/null로 돌려 터미널을 건드리지 않고,
+/// detach=false면 stdin/stdout은 터미널에 그대로 두고 stderr만 파일로 받는다.
+pub fn run_shell_interactive(cmd: &str, cwd: &Path, detach: bool) -> RunOutcome {
+    let log_path = std::env::temp_dir().join(format!(
+        "ndir_run_{}_{}.log",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let file = match fs::File::create(&log_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return RunOutcome {
+                cmd: cmd.to_string(),
+                output: format!("Run failed: {e}"),
+                code: None,
+            }
+        }
+    };
+    let err_file = match file.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&log_path);
+            return RunOutcome {
+                cmd: cmd.to_string(),
+                output: format!("Run failed: {e}"),
+                code: None,
+            };
+        }
+    };
+
+    let mut command;
+    #[cfg(windows)]
+    {
+        command = Command::new("cmd");
+        command.arg("/C").arg(cmd);
+    }
+    #[cfg(not(windows))]
+    {
+        command = Command::new("sh");
+        command.arg("-c").arg(cmd);
+    }
+    command
+        .current_dir(cwd)
+        .stdout(if detach {
+            std::process::Stdio::from(file)
+        } else {
+            std::process::Stdio::inherit()
+        })
+        .stderr(std::process::Stdio::from(err_file));
+    if detach {
+        command.stdin(std::process::Stdio::null());
+    }
+
+    let status = command.status();
+    let text = fs::read(&log_path).unwrap_or_default();
+    let _ = fs::remove_file(&log_path);
+    let body = clamp_text(String::from_utf8_lossy(&text).to_string(), 40_000);
+    RunOutcome {
+        cmd: cmd.to_string(),
+        output: body.trim().to_string(),
+        code: status.ok().and_then(|s| s.code()),
+    }
+}
+
+pub struct CmdResult {
+    pub cmd: String,
+    pub output: String,
+    pub code: Option<i32>,
+}
+
+pub fn capture_shell(cmd: &str, cwd: &Path) -> CmdResult {
+    match run_shell_output(cmd, cwd) {
+        Ok(o) => {
+            let mut text = String::new();
+            text.push_str(&String::from_utf8_lossy(&o.stdout));
+            let err = String::from_utf8_lossy(&o.stderr);
+            if !err.trim().is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("--- stderr ---\n");
+                text.push_str(&err);
+            }
+            if text.trim().is_empty() {
+                text.push_str("(no output)");
+            }
+            CmdResult {
+                cmd: cmd.to_string(),
+                output: clamp_text(text, 400_000),
+                code: o.status.code(),
+            }
+        }
+        Err(e) => CmdResult {
+            cmd: cmd.to_string(),
+            output: format!("Run failed: {e}"),
+            code: None,
+        },
+    }
+}
+
+fn run_shell_output(cmd: &str, cwd: &Path) -> io::Result<std::process::Output> {
+    #[cfg(windows)]
+    {
+        Command::new("cmd").arg("/C").arg(cmd).current_dir(cwd).output()
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("sh").arg("-c").arg(cmd).current_dir(cwd).output()
+    }
+}
+
+fn clamp_text(mut s: String, max: usize) -> String {
+    if s.len() <= max {
+        return s;
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+    s.push_str("\n...(output truncated)");
+    s
+}
+
+pub fn looks_text(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    !buf[..n].contains(&0)
+}
+
+pub fn free_space(path: &Path) -> Option<u64> {
+    fs2::available_space(path).ok()
+}
+
+pub fn total_space(path: &Path) -> Option<u64> {
+    fs2::total_space(path).ok()
+}
+
+/// 디렉토리 재귀 통계. cancel이 켜지면 중간에 멈춘다.
+pub fn dir_stats(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering;
+    let mut files = 0u64;
+    let mut dirs = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for item in rd.flatten() {
+            let Ok(md) = item.metadata() else { continue };
+            if md.is_dir() {
+                dirs += 1;
+                stack.push(item.path());
+            } else {
+                files += 1;
+                bytes += md.len();
+            }
+        }
+    }
+    (files, dirs, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn size_units_switch_at_thousand_steps() {
+        assert_eq!(size_with_unit(0), "0");
+        assert_eq!(size_with_unit(999), "999");
+        assert_eq!(size_with_unit(1000), "1.0K");
+        assert_eq!(size_with_unit(1500), "1.5K");
+        assert_eq!(size_with_unit(12_000), "12K");
+        assert_eq!(size_with_unit(999_999), "1000K");
+        assert_eq!(size_with_unit(1_000_000), "1.0M");
+        assert_eq!(size_with_unit(2_500_000), "2.5M");
+        assert_eq!(size_with_unit(45_000_000), "45M");
+        assert_eq!(size_with_unit(1_000_000_000), "1.0G");
+        assert_eq!(size_with_unit(3_400_000_000), "3.4G");
+    }
+
+    #[test]
+    fn categories_by_extension() {
+        let mk = |ext: &str, dir: bool| Entry {
+            name: format!("a.{ext}"),
+            lower: format!("a.{ext}"),
+            path: PathBuf::from(format!("a.{ext}")),
+            is_dir: dir,
+            is_symlink: false,
+            is_parent: false,
+            is_exec: false,
+            readonly: false,
+            size: 0,
+            modified: None,
+            ext: ext.to_string(),
+        };
+        assert_eq!(mk("exe", false).category(), Category::Exe);
+        assert_eq!(mk("bat", false).category(), Category::Bat);
+        assert_eq!(mk("zip", false).category(), Category::Archive);
+        assert_eq!(mk("rs", false).category(), Category::Source);
+        assert_eq!(mk("", true).category(), Category::Dir);
+    }
+
+    #[test]
+    fn wildcard_and_substring_filter() {
+        assert!(matches_filter("archive.zip", "*.zip"));
+        assert!(matches_filter("archive.zip", "*.ZIP"));
+        assert!(matches_filter("acorn.txt", "ac"));
+        assert!(!matches_filter("ab.txt", "ac"));
+        assert!(matches_filter("a1.log", "*.log;*.txt"));
+        assert!(matches_filter("a1.log", "a?.log"));
+        assert!(matches_filter("anything", ""));
+    }
+
+    #[test]
+    fn sorting_keeps_parent_first() {
+        let mut list = scan_dir(Path::new("."), true).unwrap();
+        sort_entries(&mut list, SortKey::Name, true, false);
+        if !list.is_empty() {
+            assert_eq!(list[0].name, "..");
+        }
+    }
+
+    #[test]
+    fn descending_reverses_order() {
+        let mut list = scan_dir(Path::new("."), true).unwrap();
+        sort_entries(&mut list, SortKey::Name, false, false);
+        let asc: Vec<String> = list.iter().skip(1).map(|e| e.lower.clone()).collect();
+        sort_entries(&mut list, SortKey::Name, false, true);
+        let desc: Vec<String> = list.iter().skip(1).map(|e| e.lower.clone()).collect();
+        let mut expect = asc.clone();
+        expect.reverse();
+        assert_eq!(desc, expect);
+    }
+
+    #[test]
+    fn gui_launchers_are_detected() {
+        assert!(is_gui_launcher("xdg-open '/tmp/a.png'"));
+        assert!(is_gui_launcher("/usr/bin/gedit note.txt"));
+        assert!(is_gui_launcher("gio open x"));
+        assert!(!is_gui_launcher("nano %F"));
+        assert!(!is_gui_launcher("ls -l"));
+        assert!(!is_gui_launcher(""));
+    }
+
+    #[test]
+    fn human_bytes_is_compact() {
+        assert_eq!(human_bytes(1024), "1.00K");
+        assert_eq!(human_bytes(1024 * 1024), "1.00M");
+    }
+}
