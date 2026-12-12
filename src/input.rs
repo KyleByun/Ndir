@@ -4,14 +4,83 @@ use crossterm::event::{
 use std::path::PathBuf;
 
 use crate::app::{
-    ActionHit, App, BarMod, ChooseDirState, ConfirmAction, ConflictState, HelpState, InputKind,
-    KeyHit, MenuState, Modal, QcdState,
+    ActionHit, App, BarMod, ChooseDirState, ConfirmAction, ConflictState, DrivesState, HelpState,
+    InputKind, KeyHit, MenuState, Modal, QcdState,
 };
 use crate::config::HotkeyKind;
 use crate::fsutil::{self, SortKey};
 use crate::settings::{ColorTarget, DisplayItem, SettingsTab};
 use crate::task::ConflictChoice;
 use crate::viewer::{MessageState, ViewState, ZipState};
+
+/// kitty 키보드 프로토콜에서 기능키가 오는 사설영역(U+E000 대역) 코드포인트의 시작.
+/// REPORT_ALL_KEYS_AS_ESCAPE_CODES 를 켜면 화살표·F1-F12·Enter 등이 `CSI <codepoint> u`
+/// 로 오는데, crossterm 0.28 은 이 범위를 키로 번역하지 않아 일반 문자로 새어 들어온다.
+/// 그대로 두면 F11/F12 로 QCD·Menu 를 열 수 없고 글자 점프로 소비된다.
+const KITTY_PUA_BASE: u32 = 0xE000;
+const KITTY_F1: u32 = 0xE014;
+
+fn kitty_key_code(code: KeyCode) -> KeyCode {
+    let KeyCode::Char(c) = code else {
+        return code;
+    };
+    let cp = c as u32;
+    match cp {
+        n if n >= KITTY_PUA_BASE && n <= KITTY_PUA_BASE + 0x13 => match n - KITTY_PUA_BASE {
+            0x00 => KeyCode::Esc,
+            0x01 => KeyCode::Enter,
+            0x02 => KeyCode::Tab,
+            0x03 => KeyCode::Backspace,
+            0x04 => KeyCode::Insert,
+            0x05 => KeyCode::Delete,
+            0x06 => KeyCode::Left,
+            0x07 => KeyCode::Right,
+            0x08 => KeyCode::Up,
+            0x09 => KeyCode::Down,
+            0x0A => KeyCode::PageUp,
+            0x0B => KeyCode::PageDown,
+            0x0C => KeyCode::Home,
+            0x0D => KeyCode::End,
+            0x0E => KeyCode::CapsLock,
+            0x0F => KeyCode::ScrollLock,
+            0x10 => KeyCode::NumLock,
+            0x11 => KeyCode::PrintScreen,
+            0x12 => KeyCode::Pause,
+            _ => KeyCode::Menu,
+        },
+        n if (KITTY_F1..=KITTY_F1 + 34).contains(&n) => {
+            KeyCode::F((n - KITTY_F1 + 1) as u8)
+        }
+        _ => code,
+    }
+}
+
+/// 키를 누르고 있을 때 반복을 허용할 키. Enter·Esc·Space 처럼 한 번만 실행해야 하는
+/// 키는 반복을 무시한다(프로그램 중복 실행, 선택 토글 꼬임 방지).
+fn accepts_repeat(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Backspace
+            | KeyCode::Delete
+    )
+}
+
+fn normalize_key(key: KeyEvent) -> KeyEvent {
+    let code = kitty_key_code(key.code);
+    if code == key.code {
+        key
+    } else {
+        KeyEvent { code, ..key }
+    }
+}
 
 fn char_index_to_byte(s: &str, idx: usize) -> usize {
     s.char_indices()
@@ -122,11 +191,16 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.track_combo_modifier(&key);
+        let key = normalize_key(key);
         if self.consume_modifier(&key) {
             return;
         }
-        self.track_combo_modifier(&key);
-        if key.kind != KeyEventKind::Press {
+        // 키를 누르고 있으면 Repeat 이벤트가 이어진다. Release 만 걸러야 연속 이동이 된다.
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if key.kind == KeyEventKind::Repeat && !accepts_repeat(key.code) {
             return;
         }
         if self.task.is_some() && !matches!(self.modal, Modal::Conflict(_)) {
@@ -152,6 +226,7 @@ impl App {
             Modal::Zip(st) => self.key_zip(st, key),
             Modal::Mcd(st) => self.key_mcd(st, key),
             Modal::Qcd(st) => self.key_qcd(st, key),
+            Modal::Drives(st) => self.key_drives(st, key),
             Modal::Menu(st) => self.key_menu(st, key),
             Modal::Settings(st) => self.key_settings(st, key),
             Modal::Help(st) => self.key_help(st, key),
@@ -193,6 +268,9 @@ impl App {
             KeyCode::Char('[') => self.cycle_drive(false),
             KeyCode::Char(']') => self.cycle_drive(true),
             KeyCode::Char(' ') => self.toggle_mark(),
+            // Shift-D: 드라이브/볼륨 목록. Shift 조합을 안 보내는 터미널에서는 대문자 'D' 로도 열린다.
+            KeyCode::Char('D') => self.open_drives(),
+            KeyCode::Char('d') if shift => self.open_drives(),
             KeyCode::Char(c) if !ctrl => self.jump_letter(c),
             KeyCode::Enter => self.open_current(),
             KeyCode::Tab => self.open_current(),
@@ -300,7 +378,8 @@ impl App {
             'e' => self.sort_quick(SortKey::Ext),
             's' => self.cycle_sort(),
             't' => self.sort_quick(SortKey::Time),
-            'o' => self.sort_quick(SortKey::None),
+            // Ctrl-O: 메뉴를 연다 (기존 '정렬 안 함'은 F12 메뉴 > View 에서 선택).
+            'o' => self.open_menu(),
             'x' => {
                 self.save_config();
                 self.should_quit = true;
@@ -311,6 +390,9 @@ impl App {
             }
             'w' => self.start_transfer(true),
             'k' => self.begin_mkdir(self.cwd.clone(), false),
+            // 맥에서는 F11 이 시스템 볼륨 키라 QCD 를 Ctrl-Q 로도 연다.
+            #[cfg(target_os = "macos")]
+            'q' => self.open_qcd(),
             _ => {}
         }
     }
@@ -776,6 +858,40 @@ impl App {
         }
     }
 
+    fn key_drives(&mut self, mut st: DrivesState, key: KeyEvent) -> Option<Modal> {
+        let last = st.items.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => None,
+            KeyCode::Up => {
+                st.sel = if st.sel == 0 { last } else { st.sel - 1 };
+                Some(Modal::Drives(st))
+            }
+            KeyCode::Down => {
+                st.sel = if st.sel >= last { 0 } else { st.sel + 1 };
+                Some(Modal::Drives(st))
+            }
+            KeyCode::Home => {
+                st.sel = 0;
+                Some(Modal::Drives(st))
+            }
+            KeyCode::End => {
+                st.sel = last;
+                Some(Modal::Drives(st))
+            }
+            KeyCode::Enter => {
+                if let Some(path) = st.items.get(st.sel).cloned() {
+                    if path.is_dir() {
+                        self.chdir(path);
+                    } else {
+                        self.status = format!("Not available: {}", path.display());
+                    }
+                }
+                None
+            }
+            _ => Some(Modal::Drives(st)),
+        }
+    }
+
     fn key_qcd(&mut self, mut st: QcdState, key: KeyEvent) -> Option<Modal> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -1132,4 +1248,85 @@ impl App {
 
 fn contains(rect: ratatui::layout::Rect, x: u16, y: u16) -> bool {
     x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn kitty_private_use_function_keys_are_translated() {
+        assert_eq!(kitty_key_code(mk('\u{e014}').code), KeyCode::F(1));
+        assert_eq!(kitty_key_code(mk('\u{e01e}').code), KeyCode::F(11));
+        assert_eq!(kitty_key_code(mk('\u{e01f}').code), KeyCode::F(12));
+        assert_eq!(kitty_key_code(mk('\u{e029}').code), KeyCode::F(22));
+        assert_eq!(kitty_key_code(mk('\u{e036}').code), KeyCode::F(35));
+    }
+
+    #[test]
+    fn kitty_private_use_navigation_keys_are_translated() {
+        assert_eq!(kitty_key_code(mk('\u{e000}').code), KeyCode::Esc);
+        assert_eq!(kitty_key_code(mk('\u{e001}').code), KeyCode::Enter);
+        assert_eq!(kitty_key_code(mk('\u{e008}').code), KeyCode::Up);
+        assert_eq!(kitty_key_code(mk('\u{e009}').code), KeyCode::Down);
+        assert_eq!(kitty_key_code(mk('\u{e00a}').code), KeyCode::PageUp);
+        assert_eq!(kitty_key_code(mk('\u{e00c}').code), KeyCode::Home);
+        assert_eq!(kitty_key_code(mk('\u{e00d}').code), KeyCode::End);
+    }
+
+    #[test]
+    fn normal_characters_and_other_keys_pass_through() {
+        assert_eq!(kitty_key_code(KeyCode::Char('q')), KeyCode::Char('q'));
+        assert_eq!(kitty_key_code(KeyCode::Char('\u{e040}')), KeyCode::Char('\u{e040}'));
+        assert_eq!(kitty_key_code(KeyCode::F(12)), KeyCode::F(12));
+        assert_eq!(kitty_key_code(KeyCode::Enter), KeyCode::Enter);
+    }
+
+    #[test]
+    fn only_navigation_keys_repeat_when_held() {
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+        ] {
+            assert!(accepts_repeat(code), "{code:?} should repeat");
+        }
+        // 한 번만 실행해야 하는 키: 반복되면 프로그램이 여러 번 실행되거나 선택이 꼬인다.
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::Char(' '),
+            KeyCode::Char('d'),
+            KeyCode::F(12),
+        ] {
+            assert!(!accepts_repeat(code), "{code:?} must not repeat");
+        }
+    }
+
+    #[test]
+    fn kitty_repeat_events_keep_their_key_code() {
+        // `CSI 57353;1:2u` = Down(0xE009) + event type 2(repeat)
+        let repeat = KeyEvent {
+            code: KeyCode::Char('\u{e009}'),
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Repeat,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+        let normalized = normalize_key(repeat);
+        assert_eq!(normalized.code, KeyCode::Down);
+        assert_eq!(normalized.kind, KeyEventKind::Repeat);
+        assert!(accepts_repeat(normalized.code));
+    }
 }

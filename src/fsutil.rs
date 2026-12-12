@@ -366,7 +366,9 @@ pub fn drives() -> Vec<PathBuf> {
                     continue;
                 }
                 out.push(p.clone());
-                if base == "/media" || base == "/run/media" || base == "/Volumes" {
+                // /media·/run/media 는 "마운트지점/볼륨라벨" 두 단계라 한 단계 더 들어간다.
+                // /Volumes(macOS)·/mnt 는 그 자체가 볼륨이라 하위로 내려가지 않는다.
+                if base == "/media" || base == "/run/media" {
                     if let Ok(inner) = fs::read_dir(&p) {
                         for e2 in inner.flatten() {
                             let p2 = e2.path();
@@ -432,10 +434,33 @@ pub fn quote_arg(p: &Path) -> String {
     }
 }
 
+/// 문서·미디어 확장자. 실행 비트가 붙어 있어도 프로그램이 아니므로
+/// 셸로 실행하지 않고 OS 기본 앱(뷰어)으로 연다.
+const VIEWER_EXTS: &[&str] = &[
+    // 문서
+    "pdf", "epub", "mobi", "djvu", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "hwp", "hwpx",
+    "odt", "ods", "odp", "rtf", "pages", "numbers", "key", "ps",
+    // 이미지
+    "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "heic", "ico", "svg",
+    // 미디어
+    "mp3", "m4a", "flac", "ogg", "wav", "mp4", "m4v", "mkv", "avi", "mov", "webm", "wmv",
+];
+
+pub fn opens_with_viewer(ext: &str) -> bool {
+    VIEWER_EXTS.contains(&ext)
+}
+
 pub fn open_command(p: &Path) -> String {
     #[cfg(target_os = "macos")]
     {
-        format!("open {}", quote_arg(p))
+        // 지정된 뷰어가 없으면 기본 브라우저로, 그것도 없으면 Safari 로 연다.
+        let path = quote_arg(p);
+        let mut cmd = format!("open {path} 2>/dev/null");
+        if let Some(id) = default_browser_bundle_id() {
+            cmd.push_str(&format!(" || open -b '{id}' {path} 2>/dev/null"));
+        }
+        cmd.push_str(&format!(" || open -a Safari {path}"));
+        cmd
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -445,6 +470,81 @@ pub fn open_command(p: &Path) -> String {
     {
         format!("start \"\" {}", quote_arg(p))
     }
+}
+
+/// 기본 브라우저의 번들 ID. LaunchServices 설정을 한 번만 읽어 캐시한다.
+#[cfg(target_os = "macos")]
+fn default_browser_bundle_id() -> Option<&'static String> {
+    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let out = Command::new("/usr/bin/defaults")
+                .args([
+                    "read",
+                    "com.apple.LaunchServices/com.apple.launchservices.secure",
+                    "LSHandlers",
+                ])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            parse_http_handler_bundle_id(&String::from_utf8_lossy(&out.stdout))
+        })
+        .as_ref()
+}
+
+/// `defaults read ... LSHandlers` 출력에서 http 처리 앱의 번들 ID를 뽑는다.
+#[cfg(target_os = "macos")]
+fn parse_http_handler_bundle_id(plist_text: &str) -> Option<String> {
+    let mut records: Vec<String> = Vec::new();
+    let mut cur: Option<String> = None;
+    for line in plist_text.lines() {
+        let t = line.trim();
+        // 항목 경계는 줄 전체가 "{" 이고, 닫는 줄은 "}," 이다.
+        // 중첩 딕셔너리는 "key = {" / "};" 형태라 여기에 걸리지 않는다.
+        if t == "{" {
+            cur = Some(String::new());
+            continue;
+        }
+        if t == "}," || t == "}" {
+            if let Some(rec) = cur.take() {
+                records.push(rec);
+            }
+            continue;
+        }
+        if let Some(rec) = cur.as_mut() {
+            rec.push_str(t);
+            rec.push('\n');
+        }
+    }
+    let record = records
+        .into_iter()
+        .find(|r| r.lines().any(|l| l == "LSHandlerURLScheme = http;"))?;
+    // 중첩된 LSHandlerRoleAll("-") 뒤에 실제 값이 오므로 마지막 값을 쓴다.
+    let mut found: Option<String> = None;
+    for line in record.lines() {
+        for key in ["LSHandlerRoleAll", "LSHandlerRoleViewer"] {
+            let Some(rest) = line.strip_prefix(key) else {
+                continue;
+            };
+            let Some(rest) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let value = rest.trim().trim_end_matches(';').trim().trim_matches('"');
+            if value.is_empty() || value == "-" {
+                continue;
+            }
+            if !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            {
+                continue;
+            }
+            found = Some(value.to_string());
+        }
+    }
+    found
 }
 
 /// GUI 프로그램을 띄우는 런처인지 판별한다.
@@ -720,6 +820,27 @@ mod tests {
     }
 
     #[test]
+    fn drives_are_existing_dirs_without_duplicates() {
+        let list = drives();
+        assert!(!list.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        for p in &list {
+            assert!(p.is_dir(), "not a dir: {}", p.display());
+            assert!(seen.insert(p.clone()), "duplicate drive: {}", p.display());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn volumes_are_not_descended_into() {
+        // macOS 의 /Volumes 는 그 자체가 볼륨이라 하위 디렉터리를 목록에 넣지 않는다.
+        for p in drives() {
+            let depth = p.components().count();
+            assert!(depth <= 3, "too deep for a drive entry: {}", p.display());
+        }
+    }
+
+    #[test]
     fn sorting_keeps_parent_first() {
         let mut list = scan_dir(Path::new("."), true).unwrap();
         sort_entries(&mut list, SortKey::Name, true, false);
@@ -754,5 +875,37 @@ mod tests {
     fn human_bytes_is_compact() {
         assert_eq!(human_bytes(1024), "1.00K");
         assert_eq!(human_bytes(1024 * 1024), "1.00M");
+    }
+
+    #[test]
+    fn documents_open_with_viewer_not_shell() {
+        assert!(opens_with_viewer("pdf"));
+        assert!(opens_with_viewer("png"));
+        assert!(opens_with_viewer("mp4"));
+        assert!(!opens_with_viewer("sh"));
+        assert!(!opens_with_viewer("rs"));
+        assert!(!opens_with_viewer(""));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_command_falls_back_to_browser() {
+        let cmd = open_command(Path::new("/tmp/a b.pdf"));
+        assert!(cmd.starts_with("open '/tmp/a b.pdf'"));
+        assert!(cmd.contains("|| open -a Safari '/tmp/a b.pdf'"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_services_http_handler_is_parsed() {
+        let text = "(\n        {\n        LSHandlerPreferredVersions =         {\n            LSHandlerRoleAll = \"-\";\n        };\n        LSHandlerRoleAll = \"com.apple.Preview\";\n        LSHandlerContentType = \"com.adobe.pdf\";\n    },\n        {\n        LSHandlerPreferredVersions =         {\n            LSHandlerRoleAll = \"-\";\n        };\n        LSHandlerRoleAll = \"com.google.chrome\";\n        LSHandlerURLScheme = http;\n    },\n        {\n        LSHandlerRoleAll = \"com.apple.Safari\";\n        LSHandlerURLScheme = https;\n    }\n)\n";
+        assert_eq!(
+            parse_http_handler_bundle_id(text).as_deref(),
+            Some("com.google.chrome")
+        );
+        assert_eq!(parse_http_handler_bundle_id("(\n)\n"), None);
+        // http 항목이 없으면 https 핸들러를 잘못 집어오지 않는다.
+        let only_https = "(\n    {\n    LSHandlerRoleAll = \"com.apple.Safari\";\n    LSHandlerURLScheme = https;\n    }\n)\n";
+        assert_eq!(parse_http_handler_bundle_id(only_https), None);
     }
 }

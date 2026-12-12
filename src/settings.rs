@@ -349,6 +349,11 @@ pub fn font_help() -> Vec<String> {
 }
 
 pub fn about_help(enhanced: bool, bar_switch: bool) -> Vec<String> {
+    let nav_line = if cfg!(target_os = "macos") {
+        "  Shift-F1    Settings (fixed)  F10 NCD  Ctrl-Q QCD  Ctrl-O Menu".to_string()
+    } else {
+        "  Shift-F1    Settings (fixed)  F10 NCD  F11 QCD  F12 Menu".to_string()
+    };
     vec![
         format!(
             "Ndir {}  (build {})",
@@ -379,7 +384,7 @@ pub fn about_help(enhanced: bool, bar_switch: bool) -> Vec<String> {
         "  Ctrl-BS     Previous dir    Ctrl-X  Quit".to_string(),
         "  F1-F9, Shift-F1-F9, Ctrl-F1-F9  Run hotkey".to_string(),
         "  Hold Ctrl/Shift  Top bar shows that set".to_string(),
-        "  Shift-F1    Settings (fixed)  F10 NCD  F11 QCD  F12 Menu".to_string(),
+        nav_line,
         "  /           Run command     ?   Filter".to_string(),
         "  Letter key  Jump to file starting with that letter".to_string(),
     ]

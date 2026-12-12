@@ -236,8 +236,17 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
                 items.push((format!("F{n}"), hotkey_label(&cmd), KeyHit::Plain(n)));
             }
             items.push(("F10".into(), "NCD".into(), KeyHit::Mcd));
-            items.push(("F11".into(), "QCD".into(), KeyHit::Qcd));
-            items.push(("F12".into(), "Menu".into(), KeyHit::Menu));
+            // 맥에서는 F11/F12 가 시스템 볼륨 키라서 Ctrl 조합으로 안내한다.
+            #[cfg(target_os = "macos")]
+            {
+                items.push(("C-Q".into(), "QCD".into(), KeyHit::Qcd));
+                items.push(("C-O".into(), "Menu".into(), KeyHit::Menu));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                items.push(("F11".into(), "QCD".into(), KeyHit::Qcd));
+                items.push(("F12".into(), "Menu".into(), KeyHit::Menu));
+            }
             items.push(("S-F1".into(), "Setup".into(), KeyHit::Settings));
         }
         BarMod::Shift => {
@@ -285,6 +294,15 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         let label_w = label.width() as u16;
         let total = kw + label_w + 2;
         if x + total > end {
+            // 자리가 모자라면 마지막 항목은 키만 보여줘도 단축키는 알 수 있게 한다.
+            if x + kw + 1 <= end {
+                frame
+                    .buffer_mut()
+                    .set_string(x, area.y, &format!("{key} "), key_style);
+                app.hits
+                    .fkeys
+                    .push((Rect::new(x, area.y, kw + 1, 1), hit));
+            }
             break;
         }
         frame.buffer_mut().set_string(x, area.y, &key, key_style);
@@ -493,7 +511,13 @@ fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     }
     let hints: [(ActionHit, &str); 3] = [
         (ActionHit::Mcd, "F10 NCD"),
+        #[cfg(target_os = "macos")]
+        (ActionHit::Qcd, "C-Q QCD"),
+        #[cfg(not(target_os = "macos"))]
         (ActionHit::Qcd, "F11 QCD"),
+        #[cfg(target_os = "macos")]
+        (ActionHit::Menu, "C-O Menu"),
+        #[cfg(not(target_os = "macos"))]
         (ActionHit::Menu, "F12 Menu"),
     ];
     let hint_text = hints
@@ -536,36 +560,6 @@ fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
             frame.buffer_mut().set_string(hx, area.y, &seg, style);
             app.hits.actions.push((Rect::new(hx, area.y, w, 1), hit));
             hx += w;
-        }
-        // 키보드 프로토콜 배지: Ctrl/Shift 단독 입력이 되는 환경인지 한눈에 보여준다.
-        let (badge, bstyle) = if !app.cfg.bar_modifier_switch {
-            (" bar:off ", Style::default().bg(bg).fg(Color::DarkGray))
-        } else if !app.keyboard_enhanced {
-            (" legacy ", Style::default().bg(bg).fg(Color::DarkGray))
-        } else if app.saw_modifier_event {
-            (
-                " kitty ",
-                Style::default()
-                    .bg(bg)
-                    .fg(Color::LightGreen)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            // 키티 프로토콜은 되지만 modifier 단독 이벤트는 오지 않는 터미널(Ghostty GTK 등)
-            (
-                " combo ",
-                Style::default()
-                    .bg(bg)
-                    .fg(Color::LightYellow)
-                    .add_modifier(Modifier::BOLD),
-            )
-        };
-        let bw = badge.width() as u16;
-        if end.saturating_sub(hint_w) >= bw {
-            let bx = end.saturating_sub(hint_w + bw);
-            if bx > x {
-                frame.buffer_mut().set_string(bx, area.y, badge, bstyle);
-            }
         }
         let _ = &mut x;
     } else if area.width >= 12 {

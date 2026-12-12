@@ -110,6 +110,7 @@ pub enum MenuAction {
     Mask,
     Mcd,
     Qcd,
+    Drives,
     Parent,
     Root,
     PrevDir,
@@ -120,6 +121,11 @@ pub enum MenuAction {
     About,
     Quit,
 }
+
+#[cfg(target_os = "macos")]
+const QCD_LABEL: &str = "QCD (Ctrl-Q)";
+#[cfg(not(target_os = "macos"))]
+const QCD_LABEL: &str = "QCD (F11)";
 
 pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
     (
@@ -144,7 +150,7 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
             (MenuAction::Sort(SortKey::Ext), "Sort by ext (Ctrl-E)"),
             (MenuAction::Sort(SortKey::Size), "Sort by size"),
             (MenuAction::Sort(SortKey::Time), "Sort by date (Ctrl-T)"),
-            (MenuAction::Sort(SortKey::None), "No sorting (Ctrl-O)"),
+            (MenuAction::Sort(SortKey::None), "No sorting"),
             (MenuAction::ToggleDesc, "Reverse order (Ctrl--)"),
             (MenuAction::ToggleHidden, "Hidden files (Ctrl-Z)"),
             (MenuAction::ToggleAttrs, "Hidden+attrs (Ctrl-A)"),
@@ -159,7 +165,8 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
         "Go",
         &[
             (MenuAction::Mcd, "Directory tree (F10 NCD)"),
-            (MenuAction::Qcd, "QCD (F11)"),
+            (MenuAction::Qcd, QCD_LABEL),
+            (MenuAction::Drives, "Drives / volumes (Shift-D)"),
             (MenuAction::Parent, "Parent dir (.)"),
             (MenuAction::Root, "Root (backslash)"),
             (MenuAction::PrevDir, "Previous dir (Ctrl-BS)"),
@@ -230,6 +237,12 @@ pub struct QcdState {
     pub sel: usize,
 }
 
+/// 이동 가능한 드라이브/볼륨 목록. Shift-D 로 열고 Enter 로 바로 이동한다.
+pub struct DrivesState {
+    pub items: Vec<PathBuf>,
+    pub sel: usize,
+}
+
 pub struct HelpState {
     pub top: usize,
 }
@@ -244,6 +257,7 @@ pub enum Modal {
     Zip(ZipState),
     Mcd(McdState),
     Qcd(QcdState),
+    Drives(DrivesState),
     Menu(MenuState),
     Settings(SettingsState),
     Help(HelpState),
@@ -614,6 +628,15 @@ impl App {
 
     pub fn open_qcd(&mut self) {
         self.modal = Modal::Qcd(QcdState { sel: 0 });
+    }
+
+    pub fn open_drives(&mut self) {
+        let items = fsutil::drives();
+        if items.is_empty() {
+            self.status = "No drives found".to_string();
+            return;
+        }
+        self.modal = Modal::Drives(DrivesState { items, sel: 0 });
     }
 
     pub fn open_menu(&mut self) {

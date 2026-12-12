@@ -409,7 +409,9 @@ impl App {
             self.open_zip(&entry.path);
             return;
         }
-        if entry.is_exec {
+        // 실행 비트가 붙은 문서(PDF 등)는 프로그램이 아니므로 셸로 돌리지 않는다.
+        let viewer = fsutil::opens_with_viewer(&entry.ext);
+        if entry.is_exec && !viewer {
             let cmd = fsutil::quote_arg(&entry.path);
             self.run_request = Some(crate::app::RunRequest {
                 cmd,
@@ -417,7 +419,7 @@ impl App {
             });
             return;
         }
-        if fsutil::looks_text(&entry.path) {
+        if !viewer && fsutil::looks_text(&entry.path) {
             match ViewState::from_file(&entry.path) {
                 Ok(v) => self.modal = Modal::View(v),
                 Err(e) => self.open_message("Cannot view", &e.to_string()),
@@ -506,6 +508,7 @@ impl App {
             }
             MenuAction::Mcd => self.open_mcd(),
             MenuAction::Qcd => self.open_qcd(),
+            MenuAction::Drives => self.open_drives(),
             MenuAction::Parent => self.go_parent(),
             MenuAction::Root => self.go_root(),
             MenuAction::PrevDir => self.go_prev(),

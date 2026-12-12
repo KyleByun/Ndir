@@ -3,6 +3,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use std::path::Path;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Modal};
@@ -142,6 +143,10 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
         Modal::Qcd(st) => {
             draw_qcd(app, frame, area, &st);
             app.modal = Modal::Qcd(st);
+        }
+        Modal::Drives(st) => {
+            draw_drives(app, frame, area, &st);
+            app.modal = Modal::Drives(st);
         }
         Modal::Menu(st) => {
             draw_menu(app, frame, area, &st);
@@ -645,6 +650,48 @@ fn draw_mcd(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::mcd::McdSt
     );
 }
 
+fn draw_drives(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::DrivesState) {
+    let rows = st.items.len().clamp(3, 16) as u16;
+    let rect = popup_rect(area, 60.min(area.width), (rows + 3).min(area.height));
+    clear_padded(frame, app, rect);
+    frame.render_widget(frame_block(app, "Drives / Volumes"), rect);
+    let inner = Rect::new(
+        rect.x + 2,
+        rect.y + 1,
+        rect.width.saturating_sub(4),
+        rect.height.saturating_sub(2),
+    );
+    let mut lines = Vec::new();
+    for (i, path) in st.items.iter().enumerate() {
+        let selected = i == st.sel;
+        let label = if path == Path::new("/") {
+            "/ (root)".to_string()
+        } else {
+            crate::fsutil::short_path(path)
+        };
+        let free = match crate::fsutil::free_space(path) {
+            Some(f) => format!("  {}", crate::fsutil::size_with_unit(f)),
+            None => String::new(),
+        };
+        let text = pad_name(&format!(" {label}{free}"), inner.width as usize);
+        let style = if selected { sel_style(app) } else { popup_style(app) };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    let body_h = (inner.height as usize).saturating_sub(1).max(1);
+    let start = st.sel.saturating_sub(body_h - 1);
+    let visible: Vec<Line> = lines.into_iter().skip(start).take(body_h).collect();
+    frame.render_widget(Paragraph::new(visible).style(popup_style(app)), inner);
+    let hint = "Up/Down Enter go  Esc close";
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(hint, inner.width as usize),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
 fn draw_qcd(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::QcdState) {
     let rect = popup_rect(area, 64.min(area.width), 15.min(area.height));
     clear_padded(frame, app, rect);
@@ -969,12 +1016,13 @@ fn help_lines() -> Vec<String> {
         "  Space     Mark file (tag)".to_string(),
         "  .         Parent dir   \\  Root".to_string(),
         "  [ ]       Previous/next drive".to_string(),
+        "  Shift-D   Drives/volumes list (Enter: go, Esc: close)".to_string(),
         "  Letter key  Jump to files starting with that letter (repeat = next)".to_string(),
         String::new(),
         "[Display]".to_string(),
         "  Ctrl-Right / Ctrl-Left  More/fewer columns (2-4)".to_string(),
         "  Ctrl-S            Cycle sort: Name > Ext > Size > Date".to_string(),
-        "  Ctrl-N/E/T        Sort by name/ext/date   Ctrl-O  No sorting".to_string(),
+        "  Ctrl-N/E/T        Sort by name/ext/date (no sorting: F12 > View)".to_string(),
         "  Ctrl--            Ascending/descending".to_string(),
         "  Ctrl-Z            Show hidden files".to_string(),
         "  Ctrl-A            Hidden + attributes".to_string(),
@@ -991,7 +1039,16 @@ fn help_lines() -> Vec<String> {
         String::new(),
         "[Keys]".to_string(),
         "  F1-F9 / Shift-F1-F9 / Ctrl-F1-F9  Run registered hotkey".to_string(),
+        #[cfg(target_os = "macos")]
+        "  Shift-F1  Settings    F10  NCD    Ctrl-Q  QCD    Ctrl-O  Menu".to_string(),
+        #[cfg(not(target_os = "macos"))]
         "  Shift-F1  Settings    F10  NCD    F11  QCD    F12  Menu".to_string(),
+        #[cfg(target_os = "macos")]
+        "  Ctrl-Q  QCD (no need for Fn keys)".to_string(),
+        #[cfg(target_os = "macos")]
+        "  Ctrl-O  Menu (F11/F12 are macOS volume keys)".to_string(),
+        #[cfg(not(target_os = "macos"))]
+        "  Ctrl-O  Menu (same as F12)".to_string(),
         "  Settings and hotkeys are saved to the same config.json".to_string(),
         "  Ctrl-F12  Settings   Ctrl-X  Quit".to_string(),
         "  Empty hotkey: pressing it opens a box to type the command".to_string(),

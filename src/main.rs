@@ -388,6 +388,10 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 fn print_help() {
+    #[cfg(target_os = "macos")]
+    const NAV_KEYS: &str = "  F10 NCD   C-Q QCD   C-O menu   Shift-D drives\n  Shift-F1 settings / command\n  Ctrl-X quit  ? filter";
+    #[cfg(not(target_os = "macos"))]
+    const NAV_KEYS: &str = "  F10 NCD   F11 QCD   F12 menu   Shift-D drives\n  Ctrl-O menu         Shift-F1 settings / command\n  Ctrl-X quit         ? filter";
     let msg = format!(
         "ndir {} - Mdir-style terminal file manager
 
@@ -403,9 +407,7 @@ Main keys:
   Enter open/run    Space mark    Ctrl-Right/Left columns
   Ctrl-C copy       Ctrl-M move (Ctrl-W fallback)
   Ctrl-R rename     Ctrl-D delete   Ctrl-V view
-  F10 NCD           F11 QCD         F12 menu
-  Shift-F1 settings / command       ? filter
-  Ctrl-X quit",
+{NAV_KEYS}",
         version_string()
     );
     println!("{msg}");
