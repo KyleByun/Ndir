@@ -146,10 +146,11 @@ ndir --help          # short key reference
 | `Left` / `Right` | previous / next column |
 | `Home` / `End` | first / last on screen |
 | `PgUp` / `PgDn` | one screen up / down |
-| `Enter` | open directory, run program, view archive or text |
+| `Enter` | open directory, run program, view archive or text (documents open in the OS viewer) |
 | `Space` | mark / unmark the file |
 | `.` / `\` | parent directory / root |
 | `[` / `]` | previous / next drive |
+| `Shift+D` | drives / volumes picker (Enter jumps to it) |
 | letter key | jump to the next file starting with that letter |
 | `Ctrl+Right` / `Ctrl+Left` | more / fewer columns (2–4) |
 | `Ctrl+S` | cycle sort: Name → Ext → Size → Date |
@@ -209,9 +210,10 @@ Windows and macOS use the platform config directory.
   plain delete permanent.
 - `Ctrl+M` is indistinguishable from `Enter` in terminals that do not implement the kitty
   keyboard protocol; `Ctrl+W` always works for move.
+- On macOS, `F11`/`F12` are system volume keys, so `Ctrl+Q` opens QCD and `Ctrl+O` opens
+  the menu. The top and bottom bars show `C-Q` / `C-O` for that reason.
 - Some terminals (Ghostty, for instance) never deliver a bare `Shift`/`Ctrl` press, so the
-  bar switches on key combinations instead. The badge at the right of the action bar shows
-  the mode: `kitty`, `combo`, `legacy` or `bar:off`.
+  bar switches on key combinations instead of on the modifier alone.
 - Tested on Linux (Wayland, Ghostty). Windows and macOS are cross-checked by
   `cargo check` only — the code paths exist but are unverified in a real session.
 - A terminal font whose Hangul glyphs are exactly twice as wide as the Latin ones
@@ -369,6 +371,7 @@ ndir --help          # 간단한 키 안내
 | `Space` | 파일 선택(마킹) |
 | `.` / `\` | 상위 디렉토리 / 루트 |
 | `[` / `]` | 이전 / 다음 드라이브 |
+| `Shift+D` | 드라이브(볼륨) 선택 창 — Enter 로 이동 |
 | 문자키 | 그 글자로 시작하는 다음 파일로 이동 |
 | `Ctrl+→` / `Ctrl+←` | 칸 수 늘리기 / 줄이기 (2~4) |
 | `Ctrl+S` | 정렬 순환: 이름 → 확장자 → 크기 → 날짜 |
@@ -427,9 +430,10 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   영구 삭제가 됩니다.
 - 키티 키보드 프로토콜을 지원하지 않는 터미널에서는 `Ctrl+M` 이 `Enter` 와 구분되지
   않습니다. 이때는 `Ctrl+W` 로 이동하십시오.
+- macOS 에서는 `F11`/`F12` 가 시스템 볼륨 키라서 `Ctrl+Q` 가 QCD, `Ctrl+O` 가 메뉴를
+  엽니다. 상·하단 바에 `C-Q` / `C-O` 로 표시됩니다.
 - Ghostty 처럼 modifier 단독 입력을 전달하지 않는 터미널에서는 상단 바가 조합키를 눌렀을
-  때 바뀝니다. 액션 바 오른쪽 배지가 현재 모드를 알려 줍니다
-  (`kitty` / `combo` / `legacy` / `bar:off`).
+  때 바뀝니다.
 - 실행 검증은 리눅스(Wayland, Ghostty)에서 했습니다. 윈도우와 macOS 는 `cargo check`
   로만 확인했으므로 실제 세션에서의 동작은 아직 검증되지 않았습니다.
 - 한글 글리프 폭이 라틴 글자 폭의 정확히 2배인 고정폭 글꼴(D2Coding 등)을 쓰면 칸이
