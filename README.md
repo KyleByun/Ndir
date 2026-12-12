@@ -8,6 +8,64 @@ across the top, a directory tree on `F10`, and copy/move/archive operations reac
 without leaving the screen. It is written in Rust on top of
 [ratatui](https://ratatui.rs) and runs in any terminal on Linux, macOS and Windows.
 
+## Install (ready-to-run binaries)
+
+The `bin/` folder in this repository contains prebuilt, statically linked binaries — no
+Rust toolchain needed.
+
+| File | Platform | Notes |
+| --- | --- | --- |
+| `bin/ndir-linux-x86_64` | Linux x86-64 | static (musl), runs on any distribution |
+| `bin/ndir-windows-x86_64.exe` | Windows x86-64 | console executable, no DLLs needed |
+| `bin/keytest-linux-x86_64` | Linux x86-64 | keyboard diagnostics tool |
+| `bin/keytest-windows-x86_64.exe` | Windows x86-64 | keyboard diagnostics tool |
+
+### `ndir --install`
+
+One command puts the binary on your `PATH` so that `ndir` works from any directory.
+It copies the running binary, copies `keytest` when it sits next to it, and tells you
+whether the target folder is already on `PATH`.
+
+```sh
+# Linux
+curl -LO https://github.com/KyleByun/Ndir/raw/main/bin/ndir-linux-x86_64
+chmod +x ndir-linux-x86_64
+./ndir-linux-x86_64 --install
+ndir --version        # works from any directory
+```
+
+```powershell
+# Windows (PowerShell)
+curl.exe -LO https://github.com/KyleByun/Ndir/raw/main/bin/ndir-windows-x86_64.exe
+Move-Item ndir-windows-x86_64.exe ndir.exe
+.\ndir.exe --install
+ndir --version        # open a new terminal first
+```
+
+```sh
+# macOS — build from source, then install
+cargo build --release && ./target/release/ndir --install
+```
+
+Where the binary ends up:
+
+| Platform | Default target | On PATH already? |
+| --- | --- | --- |
+| Linux | `~/.local/bin` (or `/usr/local/bin` when it is on `PATH` and writable) | usually yes |
+| macOS | `~/.local/bin` (or `/opt/homebrew/bin` / `/usr/local/bin` when writable) | `~/.local/bin` needs adding |
+| Windows | `%LOCALAPPDATA%\Microsoft\WindowsApps` | **yes** — Windows 10/11 ships it on the user `PATH` |
+
+If the chosen folder is not on `PATH`, `--install` prints the exact line to add — an
+`export PATH=...` for POSIX shells, or a PowerShell command that updates the *user* `PATH`
+without administrator rights. Set `NDIR_BIN_DIR=/some/dir` to install somewhere else, and
+run `--install` again later to upgrade in place.
+
+**Windows without `--install`**: rename the download to `ndir.exe` and put it in any folder
+that is on your `PATH`. The binary needs no DLLs and no console wrapper.
+
+**macOS without `--install`**: build with `cargo build --release`, then either run
+`./target/release/ndir` directly or copy it wherever you like.
+
 ![Main screen](docs/screenshot-1.png)
 
 ## Features
@@ -192,6 +250,64 @@ MIT.
 텍스트만으로 파일을 관리하게 해 주던 그 화면을, 이제 리눅스·macOS·윈도우의 터미널에서
 그대로 씁니다. Rust와 [ratatui](https://ratatui.rs)로 만들어 빠르고, 별도 런타임 없이
 단일 실행 파일로 동작합니다.
+
+## 설치 (바로 실행할 수 있는 실행 파일)
+
+저장소의 `bin/` 폴더에 미리 빌드된, 의존성 없는 실행 파일이 들어 있습니다. Rust를 설치하지
+않아도 됩니다.
+
+| 파일 | 플랫폼 | 비고 |
+| --- | --- | --- |
+| `bin/ndir-linux-x86_64` | 리눅스 x86-64 | 정적 링크(musl) — 배포판 관계없이 실행 |
+| `bin/ndir-windows-x86_64.exe` | 윈도우 x86-64 | 콘솔 실행 파일, DLL 필요 없음 |
+| `bin/keytest-linux-x86_64` | 리눅스 x86-64 | 키 입력 진단 도구 |
+| `bin/keytest-windows-x86_64.exe` | 윈도우 x86-64 | 키 입력 진단 도구 |
+
+### `ndir --install`
+
+한 번 실행하면 바이너리를 `PATH` 에 넣어, 어느 디렉토리에서나 `ndir` 로 실행됩니다.
+실행 중인 파일을 복사하고, 같은 폴더에 `keytest` 가 있으면 함께 복사합니다. 대상 폴더가
+이미 `PATH` 에 들어 있는지도 알려 줍니다.
+
+```sh
+# 리눅스
+curl -LO https://github.com/KyleByun/Ndir/raw/main/bin/ndir-linux-x86_64
+chmod +x ndir-linux-x86_64
+./ndir-linux-x86_64 --install
+ndir --version        # 어느 디렉토리에서나 실행
+```
+
+```powershell
+# 윈도우 (PowerShell)
+curl.exe -LO https://github.com/KyleByun/Ndir/raw/main/bin/ndir-windows-x86_64.exe
+Move-Item ndir-windows-x86_64.exe ndir.exe
+.\ndir.exe --install
+ndir --version        # 새 터미널을 열고 확인
+```
+
+```sh
+# macOS — 소스에서 빌드한 뒤 설치
+cargo build --release && ./target/release/ndir --install
+```
+
+설치 위치:
+
+| 플랫폼 | 기본 대상 | PATH 포함 |
+| --- | --- | --- |
+| 리눅스 | `~/.local/bin` (`/usr/local/bin` 이 PATH 에 있고 쓰기 가능하면 그쪽) | 대부분 이미 포함 |
+| macOS | `~/.local/bin` (`/opt/homebrew/bin`, `/usr/local/bin` 이 쓰기 가능하면 그쪽) | `~/.local/bin` 은 추가 필요 |
+| 윈도우 | `%LOCALAPPDATA%\Microsoft\WindowsApps` | **기본 포함** — 윈도우 10/11 사용자 PATH |
+
+선택한 폴더가 `PATH` 에 없으면 `--install` 이 그대로 붙여 넣을 줄을 출력합니다. POSIX
+셸이면 `export PATH=...`, 윈도우면 관리자 권한 없이 **사용자 PATH** 를 바꾸는 PowerShell
+명령입니다. 다른 곳에 설치하려면 `NDIR_BIN_DIR=/some/dir` 을 지정하고, 나중에 업그레이드할
+때도 `--install` 을 다시 실행하면 됩니다.
+
+**`--install` 없이 윈도우에서**: 받은 파일을 `ndir.exe` 로 이름을 바꿔 `PATH` 에 있는
+폴더에 두면 됩니다. DLL 이나 별도 래퍼가 필요 없습니다.
+
+**`--install` 없이 macOS 에서**: `cargo build --release` 로 빌드한 뒤
+`./target/release/ndir` 를 직접 실행하거나 원하는 곳에 복사하세요.
 
 ![메인 화면](docs/screenshot-1.png)
 

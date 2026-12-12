@@ -179,6 +179,210 @@ pub fn build_stamp() -> String {
     dt.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+/// 설치 후보. `create` 는 없으면 만들어도 되는 디렉토리인지 여부.
+struct Candidate {
+    path: PathBuf,
+    create: bool,
+}
+
+fn install_candidates() -> Vec<Candidate> {
+    let mut v: Vec<Candidate> = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            // Windows 10/11 은 사용자 PATH 에 이 폴더가 기본 포함되어 있다.
+            v.push(Candidate {
+                path: local.join("Microsoft").join("WindowsApps"),
+                create: false,
+            });
+            v.push(Candidate {
+                path: local.join("ndir").join("bin"),
+                create: true,
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            v.push(Candidate {
+                path: home.join(".local").join("bin"),
+                create: true,
+            });
+        }
+        // 이미 PATH 에 있는 시스템 위치도 후보로 둔다(쓰기 가능할 때만 사용).
+        #[cfg(target_os = "macos")]
+        v.push(Candidate {
+            path: PathBuf::from("/opt/homebrew/bin"),
+            create: false,
+        });
+        #[cfg(unix)]
+        v.push(Candidate {
+            path: PathBuf::from("/usr/local/bin"),
+            create: false,
+        });
+    }
+    v
+}
+
+/// 디렉토리에 파일을 만들 수 있는지 실제로 시험한다.
+fn dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(".ndir-write-test");
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 설치 위치 선택 순서
+/// 1) `NDIR_BIN_DIR`
+/// 2) 이미 PATH 에 있고 쓰기 가능한 후보 → 설치 즉시 `ndir` 로 실행된다
+/// 3) 존재하고 쓰기 가능한 후보
+/// 4) 만들 수 있는 기본 위치(사용자가 PATH 를 추가해야 함)
+fn install_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("NDIR_BIN_DIR") {
+        return PathBuf::from(dir);
+    }
+    let cands = install_candidates();
+    for c in &cands {
+        if !c.create && dir_on_path(&c.path) && dir_writable(&c.path) {
+            return c.path.clone();
+        }
+    }
+    for c in &cands {
+        if c.create && dir_on_path(&c.path) {
+            return c.path.clone();
+        }
+    }
+    for c in &cands {
+        if !c.create && c.path.is_dir() && dir_writable(&c.path) {
+            return c.path.clone();
+        }
+    }
+    cands
+        .into_iter()
+        .find(|c| c.create)
+        .map(|c| c.path)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(unix)]
+fn make_executable(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &std::path::Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// 경로 비교용 정규화. Windows 는 대소문자·구분자·끝 슬래시를 무시한다.
+fn path_key(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s.trim_end_matches('/').to_string();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+fn dir_on_path(dir: &std::path::Path) -> bool {
+    let key = path_key(dir);
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|e| path_key(&e) == key))
+        .unwrap_or(false)
+}
+
+fn copy_binary(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+    match std::fs::copy(from, to) {
+        Ok(_) => {
+            make_executable(to)?;
+            println!("installed {} -> {}", from.display(), to.display());
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("could not install {}: {e}", to.display());
+            if cfg!(windows) {
+                eprintln!("(if ndir is running from that folder, close it and run --install again)");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 지금 실행 중인 바이너리를 PATH 디렉토리에 복사해 아무 데서나 실행되게 한다.
+/// 같은 폴더에 keytest 가 있으면 함께 복사한다.
+fn install_binaries() -> io::Result<()> {
+    let dir = install_dir();
+    std::fs::create_dir_all(&dir)?;
+    let exe = std::env::current_exe()?;
+    let exe_name = if cfg!(windows) { "ndir.exe" } else { "ndir" };
+    let target = dir.join(exe_name);
+
+    if same_file(&exe, &target) {
+        println!("already installed at {}", target.display());
+    } else {
+        copy_binary(&exe, &target)?;
+    }
+
+    // keytest 는 배포 파일 이름이 다를 수 있다(bin/keytest-windows-x86_64.exe 등).
+    let kt_name = if cfg!(windows) { "keytest.exe" } else { "keytest" };
+    let siblings: Vec<&str> = if cfg!(windows) {
+        vec!["keytest.exe", "keytest-windows-x86_64.exe"]
+    } else {
+        vec!["keytest", "keytest-linux-x86_64"]
+    };
+    for name in siblings {
+        let sibling = exe.with_file_name(name);
+        if sibling.is_file() {
+            let kt = dir.join(kt_name);
+            if !same_file(&sibling, &kt) {
+                copy_binary(&sibling, &kt)?;
+            }
+            break;
+        }
+    }
+
+    println!();
+    if dir_on_path(&dir) {
+        println!(
+            "{} is on PATH - type `ndir` from any shell (new terminals pick it up).",
+            dir.display()
+        );
+    } else {
+        println!(
+            "{} is not on PATH yet. Add it, then reopen the terminal:",
+            dir.display()
+        );
+        #[cfg(windows)]
+        {
+            println!("  PowerShell (user PATH, no admin needed):");
+            println!(
+                "    [Environment]::SetEnvironmentVariable('Path', '{};' + [Environment]::GetEnvironmentVariable('Path','User'), 'User')",
+                dir.display()
+            );
+            println!("  or use Settings > System > About > Advanced system settings > Environment Variables.");
+        }
+        #[cfg(not(windows))]
+        {
+            println!("  export PATH=\"{}:$PATH\"", dir.display());
+            println!("(put that line in ~/.bashrc or ~/.zshrc)");
+        }
+    }
+    Ok(())
+}
+
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn print_help() {
     let msg = format!(
         "ndir {} - Mdir-style terminal file manager
@@ -186,8 +390,10 @@ fn print_help() {
 Usage: ndir [directory]
 
 Options:
-  -h, --help     this help
-  -V, --version  version
+  -h, --help      this help
+  -V, --version   version
+      --install   copy ndir (and keytest) into ~/.local/bin so it runs anywhere
+                  (override the target with NDIR_BIN_DIR=/some/dir)
 
 Main keys:
   Enter open/run    Space mark    Ctrl-Right/Left columns
@@ -196,7 +402,7 @@ Main keys:
   F10 NCD           F11 QCD         F12 menu
   Shift-F1 settings / command       ? filter
   Ctrl-X quit",
-        env!("CARGO_PKG_VERSION")
+        version_string()
     );
     println!("{msg}");
 }
@@ -224,6 +430,9 @@ fn main() -> io::Result<()> {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ndir {} (build {})", version_string(), build_stamp());
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--install") {
+        return install_binaries();
     }
     if let Some(pos) = args.iter().position(|a| a == "--snapshot") {
         return snap::run(&args[pos + 1..]);
@@ -373,5 +582,36 @@ impl App {
             self.modal,
             app::Modal::Input(_) | app::Modal::ChooseDir(_)
         )
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+
+    #[test]
+    fn path_key_ignores_trailing_separators() {
+        assert_eq!(path_key(std::path::Path::new("/home/a/bin/")), "/home/a/bin");
+        assert_eq!(path_key(std::path::Path::new("/home/a/bin")), "/home/a/bin");
+        // 백슬래시는 슬래시로 정규화된다(윈도우 경로를 리눅스에서도 비교 가능).
+        assert_eq!(path_key(std::path::Path::new("C:\\Users\\a\\bin")), "C:/Users/a/bin");
+    }
+
+    #[test]
+    fn path_key_is_case_insensitive_only_on_windows() {
+        let a = path_key(std::path::Path::new("/Home/A/Bin"));
+        let b = path_key(std::path::Path::new("/home/a/bin"));
+        if cfg!(windows) {
+            assert_eq!(a, b);
+        } else {
+            assert_ne!(a, b);
+        }
+    }
+
+    #[test]
+    fn install_target_name_matches_platform() {
+        let dir = PathBuf::from("/tmp/x");
+        let name = if cfg!(windows) { "ndir.exe" } else { "ndir" };
+        assert_eq!(dir.join(name).file_name().unwrap(), name);
     }
 }
