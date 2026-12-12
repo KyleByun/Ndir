@@ -102,6 +102,8 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let h: u16 = h.parse().unwrap_or(30);
 
     let mut app = App::new(Config::load(), dir);
+    // 스냅샷은 최신 터미널(키티 프로토콜 지원)을 가정한다.
+    app.keyboard_enhanced = true;
     // 실제 레이아웃과 같아지도록 칸 수/목록 크기를 계산한다(하드코딩 금지).
     app.hits.list_height = h.saturating_sub(4);
     app.hits.col_w = w / app.cols() as u16;

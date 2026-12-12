@@ -288,7 +288,7 @@ fn draw_choose_dir(
         .filter(|c| c.kind == crate::app::ChoiceKind::Recent)
         .count();
     lines.push(Line::from(Span::styled(
-        pad_name(&format!("Recent targets ({recent_n}/15)"), text_w),
+        pad_name(&format!(" Recent targets ({recent_n}/15)"), text_w),
         Style::default()
             .fg(color(app.cfg.theme.fkey_key))
             .add_modifier(Modifier::BOLD),
@@ -299,7 +299,7 @@ fn draw_choose_dir(
         {
             lines.push(Line::from(" ".repeat(text_w)));
             lines.push(Line::from(Span::styled(
-                pad_name("Drives", text_w),
+                pad_name(" Drives", text_w),
                 Style::default()
                     .fg(color(app.cfg.theme.fkey_key))
                     .add_modifier(Modifier::BOLD),
