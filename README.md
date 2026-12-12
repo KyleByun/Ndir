@@ -17,14 +17,12 @@ Rust toolchain needed.
 | --- | --- | --- |
 | `bin/ndir-linux-x86_64` | Linux x86-64 | static (musl), runs on any distribution |
 | `bin/ndir-windows-x86_64.exe` | Windows x86-64 | console executable, no DLLs needed |
-| `bin/keytest-linux-x86_64` | Linux x86-64 | keyboard diagnostics tool |
-| `bin/keytest-windows-x86_64.exe` | Windows x86-64 | keyboard diagnostics tool |
 
 ### `ndir --install`
 
 One command puts the binary on your `PATH` so that `ndir` works from any directory.
-It copies the running binary, copies `keytest` when it sits next to it, and tells you
-whether the target folder is already on `PATH`.
+It copies the running binary and tells you whether the target folder is already on
+`PATH`.
 
 ```sh
 # Linux
@@ -204,25 +202,6 @@ hotkeys, recent targets, QCD slots — is stored in one file:
 
 Windows and macOS use the platform config directory.
 
-### Diagnostics
-
-`keytest` (built alongside `ndir`) shows exactly what the terminal sends and which
-keyboard protocol features it supports — handy when a key does not behave.
-
-```sh
-./target/release/keytest            # parsed key events
-./target/release/keytest --raw      # raw bytes, hex and ASCII
-./target/release/keytest --log k.log
-```
-
-The screenshots in this README are rendered from `--snapshot` output by
-`tools/render_snapshot.py`, so they can be regenerated:
-
-```sh
-./target/release/ndir --snapshot 116x30:/tmp/s.json --dir ~/somewhere
-python3 tools/render_snapshot.py /tmp/s.json shot.png
-```
-
 ## Notes and limits
 
 - Archives: **zip only**, built in. `rar`, `7z`, `lzh` and friends are not supported.
@@ -260,14 +239,11 @@ MIT.
 | --- | --- | --- |
 | `bin/ndir-linux-x86_64` | 리눅스 x86-64 | 정적 링크(musl) — 배포판 관계없이 실행 |
 | `bin/ndir-windows-x86_64.exe` | 윈도우 x86-64 | 콘솔 실행 파일, DLL 필요 없음 |
-| `bin/keytest-linux-x86_64` | 리눅스 x86-64 | 키 입력 진단 도구 |
-| `bin/keytest-windows-x86_64.exe` | 윈도우 x86-64 | 키 입력 진단 도구 |
 
 ### `ndir --install`
 
 한 번 실행하면 바이너리를 `PATH` 에 넣어, 어느 디렉토리에서나 `ndir` 로 실행됩니다.
-실행 중인 파일을 복사하고, 같은 폴더에 `keytest` 가 있으면 함께 복사합니다. 대상 폴더가
-이미 `PATH` 에 들어 있는지도 알려 줍니다.
+실행 중인 파일을 복사하고, 대상 폴더가 이미 `PATH` 에 들어 있는지 알려 줍니다.
 
 ```sh
 # 리눅스
@@ -443,25 +419,6 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
 ```
 
 윈도우와 macOS 에서는 각 플랫폼의 설정 디렉토리를 사용합니다.
-
-### 진단 도구
-
-`keytest` 는 터미널이 실제로 어떤 키를 보내는지, 키티 키보드 프로토콜을 지원하는지
-보여 줍니다. 특정 키가 이상하게 동작할 때 유용합니다.
-
-```sh
-./target/release/keytest            # 해석된 키 이벤트
-./target/release/keytest --raw      # 들어온 바이트(16진수·ASCII)
-./target/release/keytest --log k.log
-```
-
-이 문서의 스크린샷은 `--snapshot` 결과를 `tools/render_snapshot.py` 로 그린 것이라
-언제든 다시 만들 수 있습니다.
-
-```sh
-./target/release/ndir --snapshot 116x30:/tmp/s.json --dir ~/somewhere
-python3 tools/render_snapshot.py /tmp/s.json shot.png
-```
 
 ## 참고 및 한계
 

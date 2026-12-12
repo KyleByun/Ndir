@@ -304,6 +304,29 @@ fn copy_binary(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
             println!("installed {} -> {}", from.display(), to.display());
             Ok(())
         }
+        // 실행 중인 파일은 덮어쓸 수 없다(ETXTBSY). 유닉스에서는 임시 파일에 쓴 뒤
+        // rename 으로 교체하면 실행 중이어도 안전하게 갱신된다.
+        Err(first) if cfg!(unix) => {
+            let tmp = to.with_file_name(format!(
+                ".{}.new",
+                to.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            let fallback = std::fs::copy(from, &tmp)
+                .and_then(|_| make_executable(&tmp))
+                .and_then(|_| std::fs::rename(&tmp, to));
+            match fallback {
+                Ok(()) => {
+                    println!("updated {} -> {}", from.display(), to.display());
+                    println!("(the running instance keeps the old binary until you restart it)");
+                    Ok(())
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    eprintln!("could not install {}: {first}", to.display());
+                    Err(first)
+                }
+            }
+        }
         Err(e) => {
             eprintln!("could not install {}: {e}", to.display());
             if cfg!(windows) {
@@ -315,7 +338,6 @@ fn copy_binary(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
 }
 
 /// 지금 실행 중인 바이너리를 PATH 디렉토리에 복사해 아무 데서나 실행되게 한다.
-/// 같은 폴더에 keytest 가 있으면 함께 복사한다.
 fn install_binaries() -> io::Result<()> {
     let dir = install_dir();
     std::fs::create_dir_all(&dir)?;
@@ -327,24 +349,6 @@ fn install_binaries() -> io::Result<()> {
         println!("already installed at {}", target.display());
     } else {
         copy_binary(&exe, &target)?;
-    }
-
-    // keytest 는 배포 파일 이름이 다를 수 있다(bin/keytest-windows-x86_64.exe 등).
-    let kt_name = if cfg!(windows) { "keytest.exe" } else { "keytest" };
-    let siblings: Vec<&str> = if cfg!(windows) {
-        vec!["keytest.exe", "keytest-windows-x86_64.exe"]
-    } else {
-        vec!["keytest", "keytest-linux-x86_64"]
-    };
-    for name in siblings {
-        let sibling = exe.with_file_name(name);
-        if sibling.is_file() {
-            let kt = dir.join(kt_name);
-            if !same_file(&sibling, &kt) {
-                copy_binary(&sibling, &kt)?;
-            }
-            break;
-        }
     }
 
     println!();
@@ -392,7 +396,7 @@ Usage: ndir [directory]
 Options:
   -h, --help      this help
   -V, --version   version
-      --install   copy ndir (and keytest) into ~/.local/bin so it runs anywhere
+      --install   copy ndir into ~/.local/bin so it runs anywhere
                   (override the target with NDIR_BIN_DIR=/some/dir)
 
 Main keys:
