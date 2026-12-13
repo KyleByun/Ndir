@@ -233,7 +233,13 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         BarMod::Plain => {
             for n in 1..=9 {
                 let cmd = app.cfg.hotkeys.get(n - 1).cloned().unwrap_or_default();
-                items.push((format!("F{n}"), hotkey_label(&cmd), KeyHit::Plain(n)));
+                let label = if n == 2 {
+                    // F2 는 내부 뷰어로 고정.
+                    "View".to_string()
+                } else {
+                    hotkey_label(&cmd)
+                };
+                items.push((format!("F{n}"), label, KeyHit::Plain(n)));
             }
             items.push(("F10".into(), "NCD".into(), KeyHit::Mcd));
             // 맥에서는 F11/F12 가 시스템 볼륨 키라서 Ctrl 조합으로 안내한다.
@@ -275,7 +281,7 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         BarMod::Plain => String::new(),
         BarMod::Shift => " [SHIFT]".to_string(),
         BarMod::Ctrl => " [CTRL]".to_string(),
-        BarMod::Alt => " [ALT] Alt is not assigned - Ctrl-F1..F9 work".to_string(),
+        BarMod::Alt => " [ALT] Alt-F find history   Ctrl-F1..F9 run hotkeys".to_string(),
     };
     if !tag.is_empty() {
         let style = Style::default()
@@ -486,6 +492,7 @@ const ACTIONS: &[(ActionHit, &str, &str)] = &[
     (ActionHit::Rename, "R", "Rename"),
     (ActionHit::Delete, "D", "Del"),
     (ActionHit::View, "V", "View"),
+    (ActionHit::Compress, "Z", "Compress"),
     (ActionHit::Filter, "?", "Filter"),
     (ActionHit::Columns, "\u{2192}/\u{2190}", "Cols"),
 ];

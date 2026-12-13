@@ -35,6 +35,13 @@ fn popup_rect(area: Rect, w: u16, h: u16) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// 포커스가 없는 영역의 선택 항목 표시.
+fn unfocused_style() -> Style {
+    Style::default()
+        .fg(Color::LightCyan)
+        .add_modifier(Modifier::BOLD)
+}
+
 /// 팝업 주변 1칸까지 같은 배경으로 덮는다.
 ///
 /// 아래 레이어에 2칸 글리프(한글 등)가 있으면 ratatui 의 diff 가 넓은 글리프의
@@ -63,6 +70,16 @@ fn inner_of(rect: Rect) -> Rect {
         rect.width.saturating_sub(2),
         rect.height.saturating_sub(2),
     )
+}
+
+/// 팝업 제목 규칙 — `[ 이름 ]  Key: action  Key: action`.
+/// 모든 팝업이 같은 모양을 쓰도록 이 함수만 거친다(2026-12-13 사용자 요청).
+fn popup_title(name: &str, keys: &[(&str, &str)]) -> String {
+    let mut s = format!("[ {name} ]");
+    for (key, action) in keys {
+        s.push_str(&format!("  {key}: {action}"));
+    }
+    s
 }
 
 fn frame_block<'a>(app: &App, title: &'a str) -> Block<'a> {
@@ -136,6 +153,24 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_zip(app, frame, area, &st);
             app.modal = Modal::Zip(st);
         }
+        Modal::Find(st) => {
+            draw_find(app, frame, area, &st);
+            app.modal = Modal::Find(st);
+        }
+        Modal::FindResults(mut st) => {
+            let before = st.hits.len();
+            st.pump();
+            // 결과 개수를 찾기 기록에 반영한다(완료된 순간 한 번만).
+            if st.done && before != st.hits.len() {
+                app.sync_find_hits(&st);
+            }
+            draw_find_results(app, frame, area, &st);
+            app.modal = Modal::FindResults(st);
+        }
+        Modal::FindHistory(st) => {
+            draw_find_history(app, frame, area, &st);
+            app.modal = Modal::FindHistory(st);
+        }
         Modal::Mcd(mut st) => {
             draw_mcd(app, frame, area, &mut st);
             app.modal = Modal::Mcd(st);
@@ -170,6 +205,22 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
 
 fn draw_input(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::InputState) {
     if area.height == 0 {
+        return;
+    }
+    // 검색어·압축 이름 입력은 화면 가운데 작은 상자로 띄운다.
+    let boxed_title = match &st.kind {
+        crate::app::InputKind::ViewSearch => Some(popup_title(
+            "Search",
+            &[("Enter", "find"), ("Esc", "close")],
+        )),
+        crate::app::InputKind::ZipName { .. } => Some(popup_title(
+            "Compress",
+            &[("Enter", "compress"), ("Esc", "cancel")],
+        )),
+        _ => None,
+    };
+    if let Some(title) = boxed_title {
+        draw_center_box(app, frame, area, st, &title);
         return;
     }
     let hint = match st.kind {
@@ -219,6 +270,26 @@ fn draw_input(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::InputSt
     }
 }
 
+/// 화면 가운데의 한 줄 입력 상자(뷰어 검색·압축 이름).
+fn draw_center_box(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::InputState, title: &str) {
+    let w = 58.min(area.width.saturating_sub(4)).max(20);
+    let rect = popup_rect(area, w, 3);
+    clear_padded(frame, app, rect);
+    frame.render_widget(frame_block(app, title), rect);
+    let inner = Rect::new(rect.x + 1, rect.y + 1, rect.width.saturating_sub(2), 1);
+    let style = popup_style(app);
+    frame.render_widget(Paragraph::new("").style(style), inner);
+    let shown = trunc(&st.text, inner.width as usize);
+    if !shown.is_empty() {
+        frame.buffer_mut().set_string(inner.x, inner.y, &shown, style);
+    }
+    let before: String = st.text.chars().take(st.cursor).collect();
+    let cx = inner.x + before.width() as u16;
+    if cx < inner.x + inner.width {
+        frame.set_cursor_position((cx, inner.y));
+    }
+}
+
 fn draw_confirm(
     app: &App,
     frame: &mut Frame,
@@ -230,7 +301,8 @@ fn draw_confirm(
     let h = (lines + 5).min(area.height);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
-    frame.render_widget(frame_block(app, &st.title), rect);
+    let title = popup_title(&st.title, &[("Enter", "yes"), ("Esc", "no")]);
+    frame.render_widget(frame_block(app, &title), rect);
     let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width.saturating_sub(4), rect.height.saturating_sub(2));
     let body = Paragraph::new(st.message.clone())
         .style(popup_style(app))
@@ -273,12 +345,28 @@ fn draw_choose_dir(
     let h = want.min(area.height.saturating_sub(2)).max(6).min(area.height);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
-    let title = if st.move_mode {
-        "Select move destination"
-    } else {
-        "Select copy destination"
+    let title = match &st.mode {
+        crate::app::ChooseDirMode::Copy => {
+            popup_title("Copy To", &[("Enter", "start"), ("Esc", "cancel")])
+        }
+        crate::app::ChooseDirMode::Move => {
+            popup_title("Move To", &[("Enter", "start"), ("Esc", "cancel")])
+        }
+        crate::app::ChooseDirMode::ExtractZip { archive, .. } => popup_title(
+            &format!(
+                "Extract {}",
+                trunc(
+                    &archive
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    (w as usize).saturating_sub(30)
+                )
+            ),
+            &[("Enter", "extract"), ("Esc", "back")],
+        ),
     };
-    frame.render_widget(frame_block(app, title), rect);
+    frame.render_widget(frame_block(app, &title), rect);
     let inner = inner_of(rect);
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -376,7 +464,12 @@ fn draw_choose_dir(
         input_y,
     ));
 
-    let hint = "Up/Down select  Enter start  Esc cancel";
+    let hint = match &st.mode {
+        crate::app::ChooseDirMode::ExtractZip { .. } => {
+            "Up/Down select  Enter extract  Esc back to the archive"
+        }
+        _ => "Up/Down select  Enter start  Esc cancel",
+    };
     frame.render_widget(
         Paragraph::new(Span::styled(
             trunc(hint, text_w),
@@ -396,7 +489,10 @@ fn draw_conflict(
 ) {
     let rect = popup_rect(area, 68.min(area.width), 14.min(area.height));
     clear_padded(frame, app, rect);
-    frame.render_widget(frame_block(app, "A file with the same name exists"), rect);
+    frame.render_widget(
+        frame_block(app, &popup_title("Conflict", &[("Up/Down", "choose"), ("Enter", "apply"), ("Esc", "cancel")])),
+        rect,
+    );
     let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width.saturating_sub(4), rect.height.saturating_sub(2));
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled("Source", Style::default().fg(color(app.cfg.theme.fkey_key)))));
@@ -420,30 +516,49 @@ fn draw_conflict(
 fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::ViewState) {
     clear_padded(frame, app, area);
     frame.render_widget(
-        frame_block(app, &format!("View: {}", trunc(&st.title, area.width as usize - 12))),
+        frame_block(
+            app,
+            &popup_title(
+                &format!("Viewer {}", trunc(&st.title, area.width as usize - 26)),
+                &[("Esc", "close")],
+            ),
+        ),
         area,
     );
     let inner = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), area.height.saturating_sub(3));
-    let lines: Vec<Line> = st
-        .lines
-        .iter()
-        .skip(st.top)
-        .take(inner.height as usize)
-        .map(|l| {
-            let text = if st.hscroll < l.chars().count() {
-                l.chars().skip(st.hscroll).collect::<String>()
-            } else {
-                String::new()
-            };
-            Line::from(Span::styled(trunc(&text, inner.width as usize), Style::default().fg(Color::White)))
+    let gutter_w = line_number_width(st.lines.len()).min(inner.width);
+    let gutter = Rect::new(inner.x, inner.y, gutter_w, inner.height);
+    let text_area = Rect::new(
+        inner.x + gutter_w,
+        inner.y,
+        inner.width.saturating_sub(gutter_w),
+        inner.height,
+    );
+    draw_line_numbers(frame, gutter, st.top, st.lines.len());
+    let lines: Vec<Line> = (0..text_area.height as usize)
+        .filter_map(|i| {
+            let line_no = st.top + i;
+            st.lines
+                .get(line_no)
+                .map(|_| styled_view_line(app, st, line_no, text_area.width as usize))
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
-    let footer = format!(
-        " line {} / {}  Up/Down PgUp/PgDn  Left/Right  Esc close",
-        st.top + 1,
-        st.lines.len()
-    );
+    frame.render_widget(Paragraph::new(lines).style(popup_style(app)), text_area);
+    let position = if st.hex {
+        format!(" hex line {} / {}", st.top + 1, st.lines.len())
+    } else {
+        format!(" line {} / {}", st.top + 1, st.lines.len())
+    };
+    let footer = if st.query.is_empty() {
+        format!("{position}  Ctrl-F search  Up/Down PgUp/PgDn  Left/Right  Esc close")
+    } else {
+        let found = if st.hits.is_empty() {
+            format!("  /{}/  no match", st.query)
+        } else {
+            format!("  /{}/  {} of {}", st.query, st.cur + 1, st.hits.len())
+        };
+        format!("{position}{found}  F3 next  F4 prev  Ctrl-F find")
+    };
     frame.render_widget(
         Paragraph::new(Span::styled(
             trunc(&footer, area.width as usize - 2),
@@ -454,12 +569,86 @@ fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::ViewS
     );
 }
 
+/// 라인번호 바의 폭: 자리수 + 양쪽 여백 한 칸.
+fn line_number_width(total: usize) -> u16 {
+    let digits = total.max(1).to_string().chars().count().max(3);
+    (digits + 2) as u16
+}
+
+/// 왼쪽 라인번호 바. 진한 회색 배경에 흰 숫자를 오른쪽 정렬로 그린다.
+fn draw_line_numbers(frame: &mut Frame, rect: Rect, top: usize, total: usize) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let style = Style::default().bg(Color::DarkGray).fg(Color::White);
+    let width = rect.width as usize;
+    let lines: Vec<Line> = (0..rect.height as usize)
+        .map(|i| {
+            let n = top + i + 1;
+            let text = if n <= total {
+                format!("{:>width$} ", n, width = width.saturating_sub(1))
+            } else {
+                " ".repeat(width)
+            };
+            Line::from(Span::styled(text, style))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).style(style), rect);
+}
+
+/// 뷰어 한 줄을 화면 폭에 맞춰 자르고, 검색 결과는 색으로 표시한다.
+fn styled_view_line(app: &App, st: &crate::viewer::ViewState, line_no: usize, width: usize) -> Line<'static> {
+    let base = Style::default().fg(Color::White);
+    let hit_style = Style::default()
+        .fg(color(app.cfg.theme.marked))
+        .add_modifier(Modifier::BOLD);
+    let current_style = Style::default()
+        .bg(color(app.cfg.theme.sel_bg))
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    let chars: Vec<char> = st.lines[line_no].chars().skip(st.hscroll).collect();
+    let total = chars.len().min(width);
+    let text_of = |a: usize, b: usize| -> String {
+        chars[a.min(chars.len())..b.min(chars.len())].iter().collect()
+    };
+    let first = st.hits.partition_point(|h| h.line < line_no);
+    let end = st.hits.partition_point(|h| h.line <= line_no);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut pos = 0usize;
+    for (k, hit) in st.hits[first..end].iter().enumerate() {
+        let start = hit.start.saturating_sub(st.hscroll);
+        if start >= total {
+            break;
+        }
+        let start = start.max(pos);
+        let stop = (hit.start + hit.len).saturating_sub(st.hscroll).min(total);
+        if start > pos {
+            spans.push(Span::styled(text_of(pos, start), base));
+        }
+        if stop > start {
+            let style = if first + k == st.cur { current_style } else { hit_style };
+            spans.push(Span::styled(text_of(start, stop), style));
+        }
+        pos = stop.max(pos);
+    }
+    if pos < total {
+        spans.push(Span::styled(text_of(pos, total), base));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base));
+    }
+    Line::from(spans)
+}
+
 fn draw_zip(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::ZipState) {
     clear_padded(frame, app, area);
-    let title = format!(
-        "Archive: {} ({} entries)",
-        trunc(&st.path.display().to_string(), area.width as usize - 24),
-        st.entries.len()
+    let title = popup_title(
+        &format!(
+            "Archive {} ({} entries)",
+            trunc(&st.path.display().to_string(), area.width as usize - 34),
+            st.entries.len()
+        ),
+        &[("e", "extract"), ("Esc", "close")],
     );
     frame.render_widget(frame_block(app, &title), area);
     // 아래 두 줄은 선택 요약과 키 안내가 쓴다.
@@ -524,10 +713,10 @@ fn draw_zip(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::ZipSta
 
     let (count, bytes) = st.marked_summary();
     let summary = if st.marked.is_empty() {
-        format!(" Selected: 0  (Space marks, a = all, x extracts everything) ")
+        format!(" Selected: 0  (Space marks, a = all, e extracts everything) ")
     } else {
         format!(
-            " Selected: {} file(s)  Size: {}  (x extracts only these) ",
+            " Selected: {} file(s)  Size: {}  (e extracts only these) ",
             count,
             size_with_unit(bytes)
         )
@@ -548,7 +737,7 @@ fn draw_zip(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::ZipSta
         Rect::new(area.x + 1, area.y + area.height - 3, area.width.saturating_sub(2), 1),
     );
 
-    let hint = " Up/Down move   Space mark   a all   x extract marked (or all)   Esc close ";
+    let hint = " Up/Down move   Space mark   a all   e extract (pick folder)   Esc close ";
     frame.render_widget(
         Paragraph::new(Span::styled(
             trunc(hint, area.width as usize - 2),
@@ -575,7 +764,29 @@ fn draw_mcd(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::mcd::McdSt
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Gray))
         .title(Span::styled(
-            format!(" NCD  {} ", trunc(&st.root.display().to_string(), area.width as usize - 10)),
+            if st.pick {
+                format!(
+                    " {} ",
+                    popup_title(
+                        &format!(
+                            "Select Folder {}",
+                            trunc(&st.root.display().to_string(), area.width as usize - 30)
+                        ),
+                        &[("Enter", "move here"), ("Esc", "cancel")],
+                    )
+                )
+            } else {
+                format!(
+                    " {} ",
+                    popup_title(
+                        &format!(
+                            "NCD {}",
+                            trunc(&st.root.display().to_string(), area.width as usize - 20)
+                        ),
+                        &[("Enter", "go"), ("Esc", "close")],
+                    )
+                )
+            },
             Style::default()
                 .fg(color(app.cfg.theme.fkey_key))
                 .add_modifier(Modifier::BOLD),
@@ -605,10 +816,14 @@ fn draw_mcd(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::mcd::McdSt
             "  "
         };
         let name = r
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| r.path.display().to_string());
+            .label
+            .clone()
+            .unwrap_or_else(|| {
+                r.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| r.path.display().to_string())
+            });
         let text_w = inner.width as usize;
         let prefix_w = r.prefix.width() + 2;
         let name = trunc(&name, text_w.saturating_sub(prefix_w));
@@ -640,10 +855,16 @@ fn draw_mcd(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::mcd::McdSt
         Paragraph::new(lines).style(Style::default().bg(Color::Black)),
         inner,
     );
-    let hint = "Up/Down move  Left collapse  Right expand  Enter go  F2 rescan  F6 rename  F7 mkdir  F8 delete  F9 size  Esc close";
+    let hint = if !st.status.is_empty() {
+        st.status.clone()
+    } else if st.pick {
+        "Up/Down move  Left up  Right expand  Enter select folder  Esc cancel".to_string()
+    } else {
+        "Up/Down move  Left collapse  Right expand  Enter go  F2 rescan  F3 drive  F6 rename  F7 mkdir  F8 delete  F9 size  Esc close".to_string()
+    };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            trunc(hint, area.width as usize - 2),
+            trunc(&hint, area.width as usize - 2),
             Style::default().fg(Color::Gray),
         )),
         Rect::new(area.x + 1, area.y + area.height - 2, area.width.saturating_sub(2), 1),
@@ -654,7 +875,10 @@ fn draw_drives(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::Drives
     let rows = st.items.len().clamp(3, 16) as u16;
     let rect = popup_rect(area, 60.min(area.width), (rows + 3).min(area.height));
     clear_padded(frame, app, rect);
-    frame.render_widget(frame_block(app, "Drives / Volumes"), rect);
+    frame.render_widget(
+        frame_block(app, &popup_title("Drives", &[("Enter", "go"), ("Esc", "close")])),
+        rect,
+    );
     let inner = Rect::new(
         rect.x + 2,
         rect.y + 1,
@@ -695,7 +919,13 @@ fn draw_drives(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::Drives
 fn draw_qcd(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::QcdState) {
     let rect = popup_rect(area, 64.min(area.width), 15.min(area.height));
     clear_padded(frame, app, rect);
-    frame.render_widget(frame_block(app, "QCD - Quick Change Directory"), rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title("QCD", &[("Up/Down", "slot"), ("Enter", "go"), ("a", "assign"), ("d", "clear"), ("Esc", "close")]),
+        ),
+        rect,
+    );
     let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width.saturating_sub(4), rect.height.saturating_sub(2));
     let mut lines = Vec::new();
     for i in 0..10 {
@@ -749,7 +979,13 @@ fn draw_menu(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::MenuStat
     let y = area.y + 1;
     let rect = Rect::new(x, y, w, h);
     clear_padded(frame, app, rect);
-    frame.render_widget(frame_block(app, "Menu  Left/Right category  Up/Down item"), rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title("Menu", &[("Left/Right", "category"), ("Up/Down", "item"), ("Enter", "run"), ("Esc", "close")]),
+        ),
+        rect,
+    );
     let inner = Rect::new(
         rect.x + 2,
         rect.y + 1,
@@ -801,7 +1037,16 @@ fn draw_settings(app: &App, frame: &mut Frame, area: Rect, st: &crate::settings:
     let h = area.height.saturating_sub(2).max(12);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
-    frame.render_widget(frame_block(app, "Settings  Tab move  Enter change  Esc close"), rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                "Settings",
+                &[("Left/Right", "pane"), ("Up/Down", "move"), ("Enter", "change"), ("Esc", "close")],
+            ),
+        ),
+        rect,
+    );
     let inner = Rect::new(
         rect.x + 2,
         rect.y + 1,
@@ -820,12 +1065,34 @@ fn draw_settings(app: &App, frame: &mut Frame, area: Rect, st: &crate::settings:
     );
     let mut tabs = Vec::new();
     for (i, tab) in SettingsTab::ALL.iter().enumerate() {
-        let style = if i == st.tab { sel_style(app) } else { popup_style(app) };
+        let style = if i != st.tab {
+            popup_style(app)
+        } else if st.pane == crate::settings::SettingsPane::Menu {
+            sel_style(app)
+        } else {
+            unfocused_style()
+        };
         tabs.push(Line::from(Span::styled(format!(" {} ", tab.label()), style)));
     }
     frame.render_widget(Paragraph::new(tabs).style(popup_style(app)), left);
 
-    let rows = settings_rows(app, st, right.width, right.height);
+    // 두 영역 사이 구분선
+    if body_h > 0 {
+        let div_x = inner.x + menu_w;
+        for y in inner.y..inner.y + body_h {
+            frame
+                .buffer_mut()
+                .set_string(div_x, y, "│", Style::default().fg(Color::DarkGray));
+        }
+    }
+
+    let rows = settings_rows(
+        app,
+        st,
+        right.width,
+        right.height,
+        st.pane == crate::settings::SettingsPane::Content,
+    );
     frame.render_widget(
         Paragraph::new(rows).style(popup_style(app)),
         Rect::new(right.x, right.y, right.width, right.height),
@@ -876,13 +1143,22 @@ fn settings_rows(
     st: &crate::settings::SettingsState,
     width: u16,
     height: u16,
+    focused: bool,
 ) -> Vec<Line<'static>> {
     let rows_h = height.max(1) as usize;
     let mut lines: Vec<Line> = Vec::new();
+    // 포커스가 없는 영역의 선택 줄은 배경 없이 색만 바꿔 구분한다.
+    let sel = if focused {
+        sel_style(app)
+    } else {
+        Style::default()
+            .fg(Color::LightCyan)
+            .add_modifier(Modifier::BOLD)
+    };
     match st.current_tab() {
         SettingsTab::Display => {
             for (i, item) in DisplayItem::ALL.iter().enumerate() {
-                let style = if i == st.row { sel_style(app) } else { popup_style(app) };
+                let style = if i == st.row { sel } else { popup_style(app) };
                 let text = format!(
                     " {} {}",
                     pad_name(item.label(), 22),
@@ -897,7 +1173,7 @@ fn settings_rows(
         SettingsTab::Colors => {
             let off = st.row.saturating_sub(rows_h.saturating_sub(1));
             for (i, target) in ColorTarget::ALL.iter().enumerate().skip(off).take(rows_h) {
-                let style = if i == st.row { sel_style(app) } else { popup_style(app) };
+                let style = if i == st.row { sel } else { popup_style(app) };
                 let c = target.get(&app.cfg);
                 let text = format!(" {}", pad_name(target.label(), 23));
                 let swatch = format!(" {}", pad_name(c.label(), 12));
@@ -913,11 +1189,11 @@ fn settings_rows(
             let off = st.row.saturating_sub(rows_h.saturating_sub(1));
             let slots = crate::config::HOTKEY_SLOTS;
             for (i, _) in (0..slots).enumerate().skip(off).take(rows_h) {
-                let style = if i == st.row { sel_style(app) } else { popup_style(app) };
+                let style = if i == st.row { sel } else { popup_style(app) };
                 let label = st.hotkey_label(i);
                 let cmd = app.cfg.hotkeys.get(i).cloned().unwrap_or_default();
-                let shown = if i == 9 {
-                    "(fixed: settings)".to_string()
+                let shown = if let Some(fixed) = crate::config::fixed_hotkey(i) {
+                    format!("(fixed: {fixed})")
                 } else if cmd.is_empty() {
                     "(empty)".to_string()
                 } else {
@@ -964,7 +1240,10 @@ fn draw_color_pick(
 ) {
     let pick = popup_rect(area, 30, 20);
     clear_padded(frame, app, pick);
-    frame.render_widget(frame_block(app, "Pick a color"), pick);
+    frame.render_widget(
+        frame_block(app, &popup_title("Color", &[("Up/Down", "color"), ("Enter", "pick"), ("Esc", "close")])),
+        pick,
+    );
     let pin = Rect::new(
         pick.x + 2,
         pick.y + 1,
@@ -990,7 +1269,10 @@ fn draw_color_pick(
 
 fn draw_help(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::HelpState) {
     clear_padded(frame, app, area);
-    frame.render_widget(frame_block(app, "Help  Up/Down PgUp/PgDn  Esc close"), area);
+    frame.render_widget(
+        frame_block(app, &popup_title("Help", &[("Up/Down", "scroll"), ("PgUp/PgDn", "page"), ("Esc", "close")])),
+        area,
+    );
     let inner = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), area.height.saturating_sub(2));
     let mut lines: Vec<Line> = Vec::new();
     for l in help_lines() {
@@ -1003,6 +1285,11 @@ fn draw_help(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::HelpStat
     frame.render_widget(Paragraph::new(visible).style(popup_style(app)), inner);
 }
 
+/// 도움말 전체 줄 수. 화면 밖으로 스크롤되지 않도록 입력 쪽에서 참고한다.
+pub(crate) fn help_line_count() -> usize {
+    help_lines().len()
+}
+
 fn help_lines() -> Vec<String> {
     let mut v = vec![
         "Ndir help".to_string(),
@@ -1013,27 +1300,36 @@ fn help_lines() -> Vec<String> {
         "  Home/End  First/last on screen".to_string(),
         "  PgUp/PgDn One screen up/down".to_string(),
         "  Enter     Open dir/run/view archive".to_string(),
+        "  Tab       Jump between the current folder and the picked one".to_string(),
+        "            (first Tab opens NCD so you can pick that folder)".to_string(),
+        "  Shift-F   Select folder: pick one in the NCD tree and move there".to_string(),
         "  Space     Mark file (tag)".to_string(),
         "  .         Parent dir   \\  Root".to_string(),
         "  [ ]       Previous/next drive".to_string(),
         "  Shift-D   Drives/volumes list (Enter: go, Esc: close)".to_string(),
-        "  Letter key  Jump to files starting with that letter (repeat = next)".to_string(),
+        "  Letter key  Jump to files starting with that letter (lowercase)".to_string(),
+        "  Esc       Open the menu (Exit > Quit asks before quitting)".to_string(),
         String::new(),
         "[Display]".to_string(),
         "  Ctrl-Right / Ctrl-Left  More/fewer columns (2-4)".to_string(),
         "  Ctrl-S            Cycle sort: Name > Ext > Size > Date".to_string(),
-        "  Ctrl-N/E/T        Sort by name/ext/date (no sorting: F12 > View)".to_string(),
-        "  Ctrl--            Ascending/descending".to_string(),
-        "  Ctrl-Z            Show hidden files".to_string(),
-        "  Ctrl-A            Hidden + attributes".to_string(),
-        "  Ctrl-G            Executables only".to_string(),
-        "  Ctrl-L            Lowercase names".to_string(),
-        "  Ctrl-U            Select/deselect all".to_string(),
+        "  Shift-N/E/S/T     Sort by name/ext/size/date (no sorting: F12 > View)".to_string(),
+        "  Shift--           Ascending/descending".to_string(),
+        "  Shift-R           Refresh this folder (also Ctrl-Shift-R)".to_string(),
+        "  Shift-Z           Show hidden files".to_string(),
+        "  Shift-A           Hidden + attributes".to_string(),
+        "  Shift-G           Executables only".to_string(),
+        "  Shift-L           Lowercase names".to_string(),
+        "  Ctrl-A            Select/deselect all".to_string(),
         String::new(),
         "[File operations]".to_string(),
         "  Ctrl-C copy  Ctrl-M move (Ctrl-W fallback)  Ctrl-R rename".to_string(),
         "  Ctrl-D / Del  Move to Trash   Shift-Del  Delete immediately".to_string(),
-        "  Ctrl-V view  Ctrl-F path/mask  Ctrl-X quit".to_string(),
+        "  Ctrl-Z  Compress marked (or current) into a .zip (name is editable)".to_string(),
+        "  Ctrl-E  Extract the selected .zip (pick the target folder)".to_string(),
+        "  Ctrl-F  Find files below this folder (name and text)".to_string(),
+        "  Alt-F  Find history: last 10 finds - Enter runs one again".to_string(),
+        "  Ctrl-V view  Ctrl-X quit".to_string(),
         "  /  Run command  ?  Filter (live)".to_string(),
         "  Ctrl-Backspace  Previous dir".to_string(),
         String::new(),
@@ -1065,11 +1361,31 @@ fn help_lines() -> Vec<String> {
         String::new(),
         "[Inside NCD]".to_string(),
         "  Up/Down move  Left collapse/parent  Right expand/child".to_string(),
-        "  Enter go  F2 rescan  F6 rename  F7 mkdir  F8 delete  F9 size".to_string(),
+        "  Enter go  F2 rescan  F3 next drive  F6 rename  F7 mkdir  F8 delete  F9 size".to_string(),
+        "  With 2+ drives the top rows are drives: Home jumps up, Right expands one".to_string(),
+        "  Opened by Shift-F or Tab it picks a folder: Enter moves there, Esc cancels".to_string(),
         String::new(),
         "[Mouse]".to_string(),
         "  Click select, double-click open, wheel scroll, right-click cancel".to_string(),
         "  Click the bottom action bar or the top hotkey bar to run them.".to_string(),
+        String::new(),
+        "[Viewer]".to_string(),
+        "  F2 / Ctrl-V  Open the built-in viewer (F2 is fixed)".to_string(),
+        "  Text files show line numbers; binary files open as a hex dump".to_string(),
+        "  Ctrl-F search (centered box): F3 next match, F4 or Shift-F3 previous".to_string(),
+        "  Ubuntu's default terminal cannot send Shift-F3, so use F4 there".to_string(),
+        "  Up/Down PgUp/PgDn scroll, Left/Right columns, Esc close".to_string(),
+        String::new(),
+        "[Find files]".to_string(),
+        "  Ctrl-F opens the find box: name pattern + optional text search".to_string(),
+        "  Alt-F lists the last 10 finds (time, hits, condition); Enter reruns one".to_string(),
+        "  Tab/Up/Down switch fields, Space toggles the box, Enter starts".to_string(),
+        "  Enter in the results goes to the file's folder and selects it".to_string(),
+        String::new(),
+        "[Archive viewer]".to_string(),
+        "  Space marks an entry, a marks all".to_string(),
+        "  e extracts the marked entries (or everything) - pick the folder, Enter runs".to_string(),
+        "  Esc in the folder picker returns to the archive, Esc closes the viewer".to_string(),
     ];
     v.push(String::new());
     v.push("A modern terminal file manager inspired by the Mdir III manual.".to_string());
@@ -1079,7 +1395,7 @@ fn help_lines() -> Vec<String> {
 fn draw_message(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::MessageState) {
     let rect = popup_rect(area, area.width.saturating_sub(8).min(90), area.height.saturating_sub(4));
     clear_padded(frame, app, rect);
-    frame.render_widget(frame_block(app, &st.title), rect);
+    frame.render_widget(frame_block(app, &format!("[ {} ]", st.title)), rect);
     let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width.saturating_sub(4), rect.height.saturating_sub(2));
     let lines: Vec<Line> = st
         .lines
@@ -1103,7 +1419,16 @@ pub fn draw_progress(frame: &mut Frame, app: &App, task: &TaskHandle) {
     let area = frame.area();
     let rect = popup_rect(area, 66.min(area.width), 6.min(area.height));
     clear_padded(frame, app, rect);
-    frame.render_widget(frame_block(app, &format!("{} in progress...", task.title)), rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                &format!("{} in progress", task.title),
+                &[("Esc", "cancel")],
+            ),
+        ),
+        rect,
+    );
     let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width.saturating_sub(4), 4);
     let current = if task.current.is_empty() {
         "Preparing".to_string()
@@ -1136,7 +1461,7 @@ pub fn draw_progress(frame: &mut Frame, app: &App, task: &TaskHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::popup_title;
     use crate::app::{
         App, ChoiceKind, ChooseDirState, DirChoice, HelpState, MenuState, Modal, QcdState,
     };
@@ -1165,6 +1490,46 @@ mod tests {
         (0..height)
             .map(|y| (0..width).map(|x| buf[(x, y)].symbol().to_string()).collect())
             .collect()
+    }
+
+    #[test]
+    fn every_popup_title_uses_the_same_shape() {
+        // `[ 이름 ]  Key: action` — 대괄호와 콜론 표기를 모든 팝업이 지킨다.
+        let t = popup_title(
+            "Find History",
+            &[("Enter", "run"), ("Esc", "close")],
+        );
+        assert_eq!(t, "[ Find History ]  Enter: run  Esc: close");
+        let t = popup_title("Viewer /tmp/a.txt", &[("Esc", "close")]);
+        assert!(t.starts_with("[ Viewer /tmp/a.txt ]"), "{t}");
+        // 실제로 그려진 제목들도 같은 모양인지 본다.
+        let rows = render_modal(100, 24, |app| {
+            app.modal = Modal::Help(HelpState { top: 0 });
+        });
+        let title = rows
+            .iter()
+            .map(|r| r.concat())
+            .find(|r| r.contains("┌ [ "))
+            .expect("도움말 제목");
+        assert!(title.contains("┌ [ Help ]"), "{title}");
+        assert!(title.contains("Esc: close"), "{title}");
+        // 충돌 창도 같은 모양.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let rows = render_modal(100, 24, move |app| {
+            app.modal = Modal::Conflict(crate::app::ConflictState {
+                src: std::path::PathBuf::from("/tmp/a.txt"),
+                dst: std::path::PathBuf::from("/tmp/b.txt"),
+                reply: tx.clone(),
+                sel: 0,
+            });
+        });
+        let title = rows
+            .iter()
+            .map(|r| r.concat())
+            .find(|r| r.contains("┌ [ "))
+            .expect("충돌 창 제목");
+        assert!(title.contains("[ Conflict ]"), "{title}");
+        assert!(title.contains("Up/Down: choose"), "{title}");
     }
 
     fn box_of(rows: &[Vec<String>]) -> Option<(usize, usize, usize, usize)> {
@@ -1207,7 +1572,7 @@ mod tests {
             // 복사/이동 대상 선택
             let rows = render_modal(w, h, |app| {
                 app.modal = Modal::ChooseDir(ChooseDirState {
-                    move_mode: false,
+                    mode: crate::app::ChooseDirMode::Copy,
                     sources: vec![],
                     choices: vec![
                         DirChoice {
@@ -1264,5 +1629,262 @@ mod tests {
                 assert_frame(&rows, &format!("{tag} {w}x{h}"));
             }
         }
+    }
+}
+
+/// Ctrl-F 찾기 입력창. 화면 가운데에 무늬·체크박스·문자열 칸을 세로로 놓는다.
+fn draw_find(app: &App, frame: &mut Frame, area: Rect, st: &crate::find::FindState) {
+    use crate::find::FindField;
+    let w = 62.min(area.width.saturating_sub(4)).max(28);
+    let rect = popup_rect(area, w, 8);
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                "Find Files",
+                &[("Tab", "switch"), ("Enter", "find"), ("Esc", "close")],
+            ),
+        ),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let dim = Style::default().fg(Color::Gray);
+    let hot = Style::default()
+        .bg(color(app.cfg.theme.fkey_key))
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD);
+    let label_style = |f: FindField| {
+        if st.focus == f {
+            hot
+        } else {
+            Style::default().fg(Color::White)
+        }
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        pad_name(&format!(" Name : {}", st.pattern), width),
+        label_style(FindField::Pattern),
+    )));
+    let mark = if st.content { "[x]" } else { "[ ]" };
+    lines.push(Line::from(Span::styled(
+        pad_name(
+            &format!(" {mark} Search inside files   (Space toggles)"),
+            width,
+        ),
+        label_style(FindField::Toggle),
+    )));
+    // 문자열 칸은 체크박스를 켰을 때만 보여 준다.
+    if st.content {
+        lines.push(Line::from(Span::styled(
+            pad_name(&format!(" Text : {}", st.text), width),
+            label_style(FindField::Text),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        pad_name(&format!(" Folder: {}", crate::fsutil::short_path(&app.cwd)), width),
+        dim,
+    )));
+    if inner.height >= 6 {
+        lines.push(Line::from(Span::styled(
+            pad_name(" *.log, report*, *.txt;*.md   (case-insensitive)", width),
+            dim,
+        )));
+    }
+    let shown = lines.len().min(inner.height as usize) as u16;
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, shown),
+    );
+    // 커서는 지금 칸 끝에 둔다.
+    let row = match st.focus {
+        FindField::Pattern => 0,
+        FindField::Toggle => 1,
+        FindField::Text => 2,
+    };
+    if st.focus != FindField::Toggle && row < shown {
+        let lead = match st.focus {
+            FindField::Pattern => " Name : ".width(),
+            _ => " Text : ".width(),
+        };
+        let cx = inner.x + (lead + st.cursor) as u16;
+        if cx < inner.x + inner.width {
+            frame.set_cursor_position((cx, inner.y + row));
+        }
+    }
+}
+
+/// 찾기 결과 목록. 고른 항목에서 Enter 를 누르면 그 파일이 있는 폴더로 간다.
+fn draw_find_results(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::find::FindResultsState,
+) {
+    clear_padded(frame, app, area);
+    let query = match (st.pattern.is_empty(), st.text.is_empty()) {
+        (_, true) => format!("/{}/", st.pattern),
+        (true, false) => format!("\"{}\"", st.text),
+        (false, false) => format!("/{}/ in \"{}\"", st.pattern, st.text),
+    };
+    let title = format!(
+        " Find: {}  ({} found{}) ",
+        trunc(&query, 40),
+        st.hits.len(),
+        if st.done { "" } else { ", searching..." }
+    );
+    frame.render_widget(frame_block(app, &title), area);
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(4),
+    );
+    let h = inner.height.max(1) as usize;
+    let mut offset = st.offset;
+    adjust_offset(st.sel, &mut offset, h);
+    let rows: Vec<Line> = (0..h)
+        .filter_map(|i| {
+            let idx = offset + i;
+            let hit = st.hits.get(idx)?;
+            let text = trunc(&st.line_text(idx), inner.width as usize);
+            let style = if idx == st.sel {
+                sel_style(app)
+            } else if hit.line > 0 {
+                Style::default().fg(color(app.cfg.theme.marked))
+            } else {
+                Style::default().fg(Color::White)
+            };
+            Some(Line::from(Span::styled(text, style)))
+        })
+        .collect();
+    let _ = st.offset;
+    frame.render_widget(
+        Paragraph::new(rows).style(popup_style(app)),
+        inner,
+    );
+    let summary = if st.hits.is_empty() {
+        if st.done {
+            " no match".to_string()
+        } else {
+            format!(" searching... {} entries scanned", st.scanned)
+        }
+    } else {
+        format!(
+            " {} / {}  ({} scanned{})",
+            st.sel + 1,
+            st.hits.len(),
+            st.scanned,
+            if st.truncated { ", list truncated" } else { "" }
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(&summary, area.width as usize - 2),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(area.x + 1, area.y + area.height - 3, area.width.saturating_sub(2), 1),
+    );
+    let hint = " Enter go to file   Up/Down move   Esc close ";
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(hint, area.width as usize - 2),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(area.x + 1, area.y + area.height - 2, area.width.saturating_sub(2), 1),
+    );
+}
+
+/// Alt-F: 최근 찾기 기록 목록.
+fn draw_find_history(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::app::FindHistoryState,
+) {
+    let w = area.width.saturating_sub(6).clamp(40, 96).min(area.width);
+    let want = (st.entries.len() as u16).saturating_add(6).clamp(8, 18);
+    let h = want.min(area.height.saturating_sub(2)).max(6);
+    let rect = popup_rect(area, w, h);
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(app, &popup_title("Find History", &[("Enter", "run"), ("Esc", "close")])),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let view_h = inner.height.saturating_sub(2).max(1) as usize;
+    let mut offset = 0usize;
+    if st.sel >= view_h {
+        offset = st.sel + 1 - view_h;
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, e) in st.entries.iter().enumerate().skip(offset).take(view_h) {
+        let style = if i == st.sel {
+            sel_style(app)
+        } else {
+            popup_style(app)
+        };
+        let when = format_epoch(e.at);
+        let cond = match (e.pattern.is_empty(), e.text.is_empty()) {
+            (false, false) => format!("{} + \"{}\"", e.pattern, e.text),
+            (false, true) => e.pattern.clone(),
+            (true, false) => format!("\"{}\"", e.text),
+            (true, true) => "(empty)".to_string(),
+        };
+        let head = format!(" {when}  {:<3}", e.hits);
+        let text = pad_name(
+            &format!(
+                "{head} {cond}",
+                head = head,
+                cond = trunc(&cond, width.saturating_sub(head.width() + 1))
+            ),
+            width,
+        );
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, view_h as u16),
+    );
+    let foot = format!(
+        " {}/{}  (time, hits, condition)  folder: {} ",
+        st.sel + 1,
+        st.entries.len(),
+        trunc(
+            &crate::fsutil::short_path(&st.entries[st.sel.min(st.entries.len() - 1)].root),
+            width.saturating_sub(28)
+        )
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(&foot, width),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+/// 유닉스 초를 `MM-DD HH:MM` 로 줄여 보여 준다(올해가 아니면 연도까지).
+fn format_epoch(at: u64) -> String {
+    use chrono::{Datelike, Local, TimeZone};
+    let Some(dt) = Local.timestamp_opt(at as i64, 0).single() else {
+        return "-".to_string();
+    };
+    let now = Local::now();
+    if dt.year() == now.year() {
+        dt.format("%m-%d %H:%M").to_string()
+    } else {
+        dt.format("%Y-%m-%d %H:%M").to_string()
     }
 }

@@ -264,9 +264,19 @@ impl ColorTarget {
     }
 }
 
+/// 설정 창의 두 영역. 어느 쪽이 키 입력을 받는지 나타낸다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPane {
+    /// 왼쪽 분류 메뉴
+    Menu,
+    /// 오른쪽 설정 항목
+    Content,
+}
+
 pub struct SettingsState {
     pub tab: usize,
     pub row: usize,
+    pub pane: SettingsPane,
     pub color_pick: Option<(ColorTarget, usize)>,
     pub status: String,
 }
@@ -276,6 +286,7 @@ impl SettingsState {
         SettingsState {
             tab: 0,
             row: 0,
+            pane: SettingsPane::Menu,
             color_pick: None,
             status: String::new(),
         }
@@ -283,6 +294,32 @@ impl SettingsState {
 
     pub fn current_tab(&self) -> SettingsTab {
         SettingsTab::ALL[self.tab.min(SettingsTab::ALL.len() - 1)]
+    }
+
+    /// 왼쪽 메뉴로 포커스를 옮긴다.
+    pub fn focus_menu(&mut self) {
+        self.pane = SettingsPane::Menu;
+    }
+
+    /// 오른쪽 설정 항목으로 포커스를 옮긴다.
+    pub fn focus_content(&mut self) {
+        self.pane = SettingsPane::Content;
+    }
+
+    /// 위로 이동. 메뉴면 분류를, 내용이면 항목을 옮긴다.
+    pub fn move_up(&mut self) {
+        match self.pane {
+            SettingsPane::Menu => self.move_tab(-1),
+            SettingsPane::Content => self.move_row(-1),
+        }
+    }
+
+    /// 아래로 이동. 메뉴면 분류를, 내용이면 항목을 옮긴다.
+    pub fn move_down(&mut self) {
+        match self.pane {
+            SettingsPane::Menu => self.move_tab(1),
+            SettingsPane::Content => self.move_row(1),
+        }
     }
 
     pub fn rows_len(&self) -> usize {
@@ -373,19 +410,30 @@ pub fn about_help(enhanced: bool, bar_switch: bool) -> Vec<String> {
         "Main shortcuts".to_string(),
         "  Enter       Open dir / run / view archive".to_string(),
         "  Space       Mark file (tag)".to_string(),
+        "  Tab         Jump between the current folder and the picked one".to_string(),
+        "  Shift-F     Select folder (NCD tree, Enter moves there)".to_string(),
         "  Ctrl+Right/Left  More/fewer columns (2-4)".to_string(),
         "  Ctrl-C      Copy            Ctrl-M  Move".to_string(),
         "  Ctrl-R      Rename          Ctrl-D  Trash (Shift-Del: delete now)".to_string(),
-        "  Ctrl-V      View            Ctrl-F  Path/mask".to_string(),
-        "  Ctrl-A      Hidden+attrs    Ctrl-Z  Hidden files".to_string(),
+        "  Ctrl-V      View            Ctrl-F  Find files (name/text)".to_string(),
+        "  Shift-A     Hidden+attrs    Shift-Z  Hidden files".to_string(),
         "  Ctrl-S      Cycle sort Name>Ext>Size>Date".to_string(),
-        "  Ctrl-N/E/T  Sort by name/ext/date".to_string(),
-        "  Ctrl-G      Executables only  Ctrl-U  Select all".to_string(),
+        "  Shift-N/E/S/T  Sort by name/ext/size/date".to_string(),
+        "  Shift-G     Executables only  Shift-L  Lowercase".to_string(),
+        "  Shift--     Reverse order   Ctrl-A   Select all".to_string(),
+        "  Shift-R     Refresh folder (also Ctrl-Shift-R)".to_string(),
+        "  Ctrl-Z      Compress to .zip (name is editable)  Ctrl-E  Extract archive".to_string(),
+        "  Alt-F       Find history (last 10), Enter runs one again".to_string(),
         "  Ctrl-BS     Previous dir    Ctrl-X  Quit".to_string(),
         "  F1-F9, Shift-F1-F9, Ctrl-F1-F9  Run hotkey".to_string(),
         "  Hold Ctrl/Shift  Top bar shows that set".to_string(),
         nav_line,
         "  /           Run command     ?   Filter".to_string(),
-        "  Letter key  Jump to file starting with that letter".to_string(),
+        "  Letter key  Jump to file starting with that letter (lowercase)".to_string(),
+        "  Esc         Open the menu (Exit > Quit asks first)".to_string(),
+        "  Settings    Left/Right switch pane, Up/Down move, Enter change".to_string(),
+        "  NCD         F3 next drive, 2+ drives are listed at the top".to_string(),
+        "  F2          Viewer (fixed) - text lines or hex dump".to_string(),
+        "  Ctrl-F      In the viewer: search, F3 next, F4 previous".to_string(),
     ]
 }

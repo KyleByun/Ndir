@@ -9,13 +9,23 @@ use crate::app::App;
 use crate::config::Config;
 
 fn parse_key(spec: &str) -> Option<KeyEvent> {
-    let (mods, name) = if let Some(rest) = spec.strip_prefix("S-") {
-        (KeyModifiers::SHIFT, rest)
-    } else if let Some(rest) = spec.strip_prefix("C-") {
-        (KeyModifiers::CONTROL, rest)
-    } else {
-        (KeyModifiers::NONE, spec)
-    };
+    // S-, C-, A- 접두는 순서와 개수를 가리지 않는다(예: S-C-r = Ctrl+Shift+R).
+    let mut mods = KeyModifiers::NONE;
+    let mut name = spec;
+    loop {
+        if let Some(rest) = name.strip_prefix("S-") {
+            mods |= KeyModifiers::SHIFT;
+            name = rest;
+        } else if let Some(rest) = name.strip_prefix("C-") {
+            mods |= KeyModifiers::CONTROL;
+            name = rest;
+        } else if let Some(rest) = name.strip_prefix("A-") {
+            mods |= KeyModifiers::ALT;
+            name = rest;
+        } else {
+            break;
+        }
+    }
     let code = match name {
         "ModShift" => {
             return Some(KeyEvent::new(
@@ -50,7 +60,7 @@ fn parse_key(spec: &str) -> Option<KeyEvent> {
         "BS" => KeyCode::Backspace,
         "Del" => KeyCode::Delete,
         "Ins" => KeyCode::Insert,
-        n if n.starts_with('F') => {
+        n if n.starts_with('F') && n.len() > 1 => {
             let num: u8 = n[1..].parse().ok()?;
             KeyCode::F(num)
         }

@@ -266,6 +266,15 @@ impl HotkeyKind {
     }
 }
 
+/// 설정에서 바꿀 수 없는 고정 핫키 슬롯. 1 = F2(내부 뷰어), 9 = Shift-F1(설정).
+pub fn fixed_hotkey(idx: usize) -> Option<&'static str> {
+    match idx {
+        1 => Some("view"),
+        9 => Some("settings"),
+        _ => None,
+    }
+}
+
 pub fn slot_index(kind: HotkeyKind, n: usize) -> usize {
     let base = match kind {
         HotkeyKind::Plain => 0,
@@ -349,6 +358,29 @@ pub struct Config {
     pub last_dir: Option<PathBuf>,
     #[serde(default = "default_cmd_history")]
     pub cmd_history: Vec<String>,
+    /// Ctrl-Shift-F 로 다시 여는 찾기 기록(최신이 앞). 최대 10개.
+    #[serde(default)]
+    pub find_history: Vec<FindHistoryEntry>,
+}
+
+/// 찾기 기록 한 건.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct FindHistoryEntry {
+    /// 파일 이름 무늬(`*.log` 등). 비어도 된다.
+    #[serde(default)]
+    pub pattern: String,
+    /// 파일 안에서 찾은 문자열. 비어 있으면 이름만 찾은 것이다.
+    #[serde(default)]
+    pub text: String,
+    /// 찾기 시작 위치.
+    #[serde(default)]
+    pub root: PathBuf,
+    /// 시행 시각(유닉스 초).
+    #[serde(default)]
+    pub at: u64,
+    /// 찾은 항목 수.
+    #[serde(default)]
+    pub hits: usize,
 }
 
 fn default_cmd_history() -> Vec<String> {
@@ -357,6 +389,9 @@ fn default_cmd_history() -> Vec<String> {
 
 /// 설정 구조가 바뀔 때 올린다. 낮은 버전은 테마를 새 기본값으로 되돌린다.
 pub const CONFIG_VERSION: u32 = 2;
+
+/// Ctrl-Shift-F 기록은 최근 10건만 남기고 나머지는 자동으로 지운다.
+pub const FIND_HISTORY_MAX: usize = 10;
 
 impl Default for Config {
     fn default() -> Self {
@@ -379,6 +414,7 @@ impl Default for Config {
             qcd: vec![None; 10],
             last_dir: None,
             cmd_history: Vec::new(),
+            find_history: Vec::new(),
         }
     }
 }
@@ -411,6 +447,9 @@ impl Config {
         if cfg.recent_dest.len() > 15 {
             cfg.recent_dest.truncate(15);
         }
+        if cfg.find_history.len() > FIND_HISTORY_MAX {
+            cfg.find_history.truncate(FIND_HISTORY_MAX);
+        }
         cfg
     }
 
@@ -428,11 +467,66 @@ impl Config {
         self.recent_dest.insert(0, dir.to_path_buf());
         self.recent_dest.truncate(15);
     }
+
+    /// 찾기 한 건을 기록한다. 같은 조건(root+무늬+문자열)은 하나로 합치고,
+    /// 최근 10건만 남긴 뒤 나머지는 지운다.
+    pub fn push_find(&mut self, entry: FindHistoryEntry) {
+        self.find_history.retain(|e| {
+            !(e.root == entry.root && e.pattern == entry.pattern && e.text == entry.text)
+        });
+        self.find_history.insert(0, entry);
+        self.find_history.truncate(FIND_HISTORY_MAX);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_history_keeps_only_the_last_ten() {
+        let mut cfg = Config::default();
+        for i in 0..14 {
+            cfg.push_find(FindHistoryEntry {
+                pattern: format!("p{i}.log"),
+                text: String::new(),
+                root: PathBuf::from("/tmp"),
+                at: 100 + i,
+                hits: i as usize,
+            });
+        }
+        assert_eq!(cfg.find_history.len(), FIND_HISTORY_MAX, "10건만 남는다");
+        assert_eq!(cfg.find_history[0].pattern, "p13.log", "최신이 앞");
+        assert_eq!(cfg.find_history[9].pattern, "p4.log", "가장 오래된 것이 마지막");
+    }
+
+    #[test]
+    fn same_find_condition_is_merged() {
+        let mut cfg = Config::default();
+        for hits in [1usize, 2, 3] {
+            cfg.push_find(FindHistoryEntry {
+                pattern: "*.log".to_string(),
+                text: "ERROR".to_string(),
+                root: PathBuf::from("/tmp"),
+                at: hits as u64,
+                hits,
+            });
+        }
+        assert_eq!(cfg.find_history.len(), 1, "같은 조건은 하나로 합친다");
+        assert_eq!(cfg.find_history[0].hits, 3, "마지막 결과 수가 남는다");
+    }
+
+    #[test]
+    fn fixed_hotkeys_cover_f2_and_shift_f1() {
+        assert_eq!(fixed_hotkey(slot_index(HotkeyKind::Plain, 2)), Some("view"), "F2 는 뷰어 고정");
+        assert_eq!(
+            fixed_hotkey(slot_index(HotkeyKind::Shift, 1)),
+            Some("settings"),
+            "Shift-F1 은 설정 고정"
+        );
+        assert_eq!(fixed_hotkey(slot_index(HotkeyKind::Ctrl, 2)), None);
+        assert_eq!(fixed_hotkey(slot_index(HotkeyKind::Plain, 1)), None);
+    }
 
     #[test]
     fn slot_mapping_roundtrip() {

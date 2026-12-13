@@ -1,15 +1,16 @@
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use std::path::PathBuf;
 
 use crate::app::{
-    ActionHit, App, BarMod, ChooseDirState, ConfirmAction, ConflictState, DrivesState, HelpState,
+    ActionHit, App, BarMod, ChooseDirState, ConflictState, DrivesState, HelpState,
     InputKind, KeyHit, MenuState, Modal, QcdState,
 };
+use std::path::Path;
 use crate::config::HotkeyKind;
+use crate::find::FindState;
 use crate::fsutil::{self, SortKey};
-use crate::settings::{ColorTarget, DisplayItem, SettingsTab};
+use crate::settings::{ColorTarget, DisplayItem, SettingsPane, SettingsTab};
 use crate::task::ConflictChoice;
 use crate::viewer::{MessageState, ViewState, ZipState};
 
@@ -224,6 +225,9 @@ impl App {
             Modal::Conflict(st) => self.key_conflict(st, key),
             Modal::View(st) => self.key_view(st, key),
             Modal::Zip(st) => self.key_zip(st, key),
+            Modal::Find(st) => self.key_find(st, key),
+            Modal::FindResults(st) => self.key_find_results(st, key),
+            Modal::FindHistory(st) => self.key_find_history(st, key),
             Modal::Mcd(st) => self.key_mcd(st, key),
             Modal::Qcd(st) => self.key_qcd(st, key),
             Modal::Drives(st) => self.key_drives(st, key),
@@ -243,6 +247,16 @@ impl App {
     fn key_browse(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Alt+글자: 지금은 Alt-F(찾기 기록)만 쓴다. 다른 Alt 조합은 무시한다.
+        if alt {
+            if let KeyCode::Char(c) = key.code {
+                if c.eq_ignore_ascii_case(&'f') && !ctrl {
+                    self.open_find_history();
+                }
+            }
+            return;
+        }
         if ctrl {
             match key.code {
                 KeyCode::Left => {
@@ -257,6 +271,10 @@ impl App {
             }
         }
         match key.code {
+            // Ctrl-Shift-R 도 다시 읽기(터미널에 따라 'R'+Ctrl 로 오기도 한다).
+            KeyCode::Char(c) if ctrl && shift && c.eq_ignore_ascii_case(&'r') => self.reload_view(),
+            // Ctrl-Shift-F: 최근 찾기 기록.
+            KeyCode::Char(c) if ctrl && shift && c.eq_ignore_ascii_case(&'f') => self.open_find_history(),
             KeyCode::Char(c) if ctrl => self.ctrl_char(c),
             KeyCode::Char('?') => {
                 let text = self.filter.clone().unwrap_or_default();
@@ -268,19 +286,30 @@ impl App {
             KeyCode::Char('[') => self.cycle_drive(false),
             KeyCode::Char(']') => self.cycle_drive(true),
             KeyCode::Char(' ') => self.toggle_mark(),
-            // Shift-D: 드라이브/볼륨 목록. Shift 조합을 안 보내는 터미널에서는 대문자 'D' 로도 열린다.
-            KeyCode::Char('D') => self.open_drives(),
-            KeyCode::Char('d') if shift => self.open_drives(),
+            // Shift+글자: 정렬·표시 토글. Shift 조합을 안 보내는 터미널에서는 대문자로 오므로 둘 다 받는다.
+            KeyCode::Char(c) if c.is_ascii_uppercase() => {
+                if !self.shift_char(c) {
+                    self.jump_letter(c);
+                }
+            }
+            KeyCode::Char(c) if shift && c.is_ascii_lowercase() => {
+                self.shift_char(c);
+            }
+            // Shift-- 는 터미널에서 '_' 로 들어오거나 '-' + Shift 로 온다.
+            KeyCode::Char('_') => self.toggle_desc(),
+            KeyCode::Char('-') if shift => self.toggle_desc(),
             KeyCode::Char(c) if !ctrl => self.jump_letter(c),
             KeyCode::Enter => self.open_current(),
-            KeyCode::Tab => self.open_current(),
+            // Tab: 두 폴더 사이를 빠르게 오가며 작업한다.
+            KeyCode::Tab | KeyCode::BackTab => self.toggle_dir(),
+            // 바깥 화면의 Esc: 걸러 보기 중이면 먼저 풀고, 아니면 메뉴를 연다(종료는 Exit 메뉴).
             KeyCode::Esc => {
                 if self.filter.is_some() {
                     self.filter = None;
                     self.status = "Filter cleared".to_string();
                     self.rebuild_view();
                 } else {
-                    self.marked.clear();
+                    self.open_menu();
                 }
             }
             KeyCode::Up => self.move_sel(-1),
@@ -325,6 +354,7 @@ impl App {
                 }
             }
             13 => self.open_settings(),
+            2 if !shift && !ctrl => self.view_current(),
             14..=21 => self.run_hotkey(HotkeyKind::Shift, (n - 12) as usize),
             1..=9 => {
                 let kind = if ctrl {
@@ -341,7 +371,14 @@ impl App {
     }
 
     /// Alt 계열 기능은 모두 Ctrl 조합으로 옮겼다.
+    /// 정렬·표시 토글은 Shift+글자로 옮겼다(2026-12-13) — 여기에는 복사·이름변경처럼
+    /// 파일을 다루는 Ctrl 키만 남긴다.
+    /// 대문자로 오면 Ctrl+Shift 조합이다(터미널이 shift 비트를 빼고 보내는 경우 대비).
     fn ctrl_char(&mut self, c: char) {
+        if c.is_ascii_uppercase() {
+            self.ctrl_shift_char(c);
+            return;
+        }
         match c.to_ascii_lowercase() {
             'c' => self.start_transfer(false),
             'm' => self.start_transfer(true),
@@ -355,38 +392,18 @@ impl App {
                 self.confirm_and_delete(paths, false);
             }
             'v' => self.view_current(),
-            'f' => {
-                let text = self.filter.clone().unwrap_or_else(|| "*".to_string());
-                self.open_input(InputKind::PathMask, "Path/mask", &text);
-            }
-            'a' => {
-                self.cfg.show_hidden = !self.cfg.show_hidden;
-                self.cfg.show_attrs = self.cfg.show_hidden;
-                self.refresh();
-            }
-            'z' => {
-                self.cfg.show_hidden = !self.cfg.show_hidden;
-                self.refresh();
-            }
-            'g' => {
-                self.cfg.exes_only = !self.cfg.exes_only;
-                self.rebuild_view();
-            }
-            'u' => self.toggle_all_marks(),
-            'l' => self.cfg.lowercase = !self.cfg.lowercase,
-            'n' => self.sort_quick(SortKey::Name),
-            'e' => self.sort_quick(SortKey::Ext),
+            'f' => self.open_find(),
+            'a' => self.toggle_all_marks(),
+            // Ctrl-Z: 고른 파일을 zip 하나로 묶는다(이름 입력창을 띄운다).
+            'z' => self.begin_zip_create(),
+            // Ctrl-E: 현재 zip 파일의 압축을 풀 대상 폴더를 고른다.
+            'e' => self.begin_zip_extract_current(),
             's' => self.cycle_sort(),
-            't' => self.sort_quick(SortKey::Time),
             // Ctrl-O: 메뉴를 연다 (기존 '정렬 안 함'은 F12 메뉴 > View 에서 선택).
             'o' => self.open_menu(),
             'x' => {
                 self.save_config();
                 self.should_quit = true;
-            }
-            '-' => {
-                self.cfg.descending = !self.cfg.descending;
-                self.refresh();
             }
             'w' => self.start_transfer(true),
             'k' => self.begin_mkdir(self.cwd.clone(), false),
@@ -395,6 +412,34 @@ impl App {
             'q' => self.open_qcd(),
             _ => {}
         }
+    }
+
+    /// Ctrl+Shift+글자 동작. 지금은 R(새로 읽기)과 F(찾기 기록)만 쓴다.
+    fn ctrl_shift_char(&mut self, c: char) {
+        match c.to_ascii_uppercase() {
+            'R' => self.reload_view(),
+            'F' => self.open_find_history(),
+            _ => {}
+        }
+    }
+
+    /// Shift+글자 동작(정렬·표시 토글). 처리했으면 true, 아니면 false.
+    fn shift_char(&mut self, c: char) -> bool {
+        match c.to_ascii_lowercase() {
+            'a' => self.toggle_attrs(),
+            'd' => self.open_drives(),
+            'e' => self.sort_quick(SortKey::Ext),
+            'f' => self.open_mcd_pick(),
+            'g' => self.toggle_exes(),
+            'l' => self.toggle_lowercase(),
+            'n' => self.sort_quick(SortKey::Name),
+            'r' => self.reload_view(),
+            's' => self.sort_quick(SortKey::Size),
+            't' => self.sort_quick(SortKey::Time),
+            'z' => self.toggle_hidden(),
+            _ => return false,
+        }
+        true
     }
 
     fn cycle_drive(&mut self, forward: bool) {
@@ -558,8 +603,9 @@ impl App {
     fn key_choose_dir(&mut self, mut st: ChooseDirState, key: KeyEvent) -> Option<Modal> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            // Esc: 아래에 있던 화면으로 돌아간다(압축 내용 보기 → 그 화면, 목록 → 목록).
             KeyCode::Esc => {
-                self.modal = Modal::None;
+                self.restore_return_modal();
                 None
             }
             KeyCode::Enter => {
@@ -656,8 +702,32 @@ impl App {
 
     fn key_view(&mut self, mut st: ViewState, key: KeyEvent) -> Option<Modal> {
         let h = self.hits.list_height.max(1) as usize;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => None,
+            KeyCode::Esc | KeyCode::Char('q') if !ctrl => None,
+            // Ctrl-F: 검색어 입력창을 띄운다. 이전 검색어를 채워 두어 Enter 로 반복할 수 있게 한다.
+            KeyCode::Char('f') if ctrl => {
+                let text = st.query.clone();
+                self.return_modal = Some(Box::new(Modal::View(st)));
+                self.open_input(InputKind::ViewSearch, "Search  Enter find  Esc cancel", &text);
+                None
+            }
+            // F3: 다음 결과, Shift-F3 / F4: 이전 결과. 검색어가 없으면 먼저 입력창을 연다.
+            // 우분투 기본 터미널(VTE)은 Shift-F3 을 CSI 1;2R 로 보내는데 이는 커서 위치
+            // 응답과 구분되지 않아 crossterm 이 버린다. 그래서 F4 를 같은 역할로 둔다.
+            KeyCode::F(3) | KeyCode::F(4) => {
+                if st.query.is_empty() {
+                    self.return_modal = Some(Box::new(Modal::View(st)));
+                    self.open_input(InputKind::ViewSearch, "Search  Enter find  Esc cancel", "");
+                    return None;
+                }
+                let forward = key.code == KeyCode::F(3) && !shift;
+                if !st.find(forward, h) {
+                    self.status = format!("Not found: {}", st.query);
+                }
+                Some(Modal::View(st))
+            }
             KeyCode::Up => {
                 st.scroll(-1, h);
                 Some(Modal::View(st))
@@ -733,28 +803,11 @@ impl App {
                 }
                 Some(Modal::Zip(st))
             }
-            KeyCode::Char('x') | KeyCode::Char('X') => {
-                let (count, bytes) = st.marked_summary();
-                let scope = if st.marked.is_empty() {
-                    format!("all {} entries", st.entries.len())
-                } else {
-                    format!(
-                        "{} selected ({})",
-                        count,
-                        crate::fsutil::size_with_unit(bytes)
-                    )
-                };
-                self.modal = Modal::Confirm(crate::app::ConfirmState {
-                    title: "Extract".to_string(),
-                    message: format!(
-                        "Extract {scope} into the current directory?\n\n{}\n\nExisting files are overwritten.",
-                        self.cwd.display()
-                    ),
-                    action: ConfirmAction::ZipExtract {
-                        path: st.path.clone(),
-                        selected: st.marked.iter().cloned().collect(),
-                    },
-                });
+            // e: 고른 항목(없으면 전체)을 풀 폴더를 고른다. Enter 로 실행, Esc 면 이 화면으로 돌아온다.
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                let archive = st.path.clone();
+                let selected: Vec<String> = st.marked.iter().cloned().collect();
+                self.start_extract(archive, selected, Some(Modal::Zip(st)));
                 None
             }
             _ => Some(Modal::Zip(st)),
@@ -781,9 +834,14 @@ impl App {
                 st.expand_or_child();
                 Some(Modal::Mcd(st))
             }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Tab => {
                 if let Some(p) = st.selected_path() {
-                    self.chdir(p);
+                    if st.pick {
+                        // 폴더 선택 모드: 이동하기 전 위치를 기억해 두었다가 Tab 으로 왔다갔다 한다.
+                        self.chdir_to_pick(p);
+                    } else {
+                        self.chdir(p);
+                    }
                 }
                 None
             }
@@ -808,11 +866,8 @@ impl App {
                 Some(Modal::Mcd(st))
             }
             KeyCode::F(3) => {
-                let drives = fsutil::drives();
-                if !drives.is_empty() {
-                    let cur = drives.iter().position(|d| *d == st.root).unwrap_or(0);
-                    st.set_root(drives[(cur + 1) % drives.len()].clone());
-                }
+                // 최상단의 드라이브 항목 사이를 돈다(드라이브가 2개 이상일 때만 움직인다).
+                st.cycle_drive(true);
                 Some(Modal::Mcd(st))
             }
             KeyCode::F(6) => {
@@ -831,8 +886,8 @@ impl App {
             }
             KeyCode::F(8) => {
                 if let Some(p) = st.selected_path() {
-                    if p == st.root || p == PathBuf::from("/") {
-                        self.status = "Cannot delete the root".to_string();
+                    if st.is_drive_root(&p) {
+                        st.status = "Cannot delete a drive root".to_string();
                         return Some(Modal::Mcd(st));
                     }
                     self.return_modal = Some(Box::new(Modal::Mcd(st)));
@@ -994,28 +1049,41 @@ impl App {
             st.color_pick = Some((target, idx));
             return Some(Modal::Settings(st));
         }
+        // 두 영역 모델: 좌/우는 왼쪽 메뉴과 오른쪽 내용 사이를 옮기고,
+        // 위/아래는 현재 영역 안에서만 움직인다.
         match key.code {
             KeyCode::Esc => {
                 self.close_settings();
                 None
             }
-            KeyCode::Tab | KeyCode::Right => {
-                st.move_tab(1);
+            KeyCode::Right => {
+                if st.pane == SettingsPane::Menu {
+                    st.focus_content();
+                }
                 Some(Modal::Settings(st))
             }
-            KeyCode::BackTab | KeyCode::Left => {
-                st.move_tab(-1);
+            KeyCode::Left => {
+                if st.pane == SettingsPane::Content {
+                    st.focus_menu();
+                }
                 Some(Modal::Settings(st))
             }
             KeyCode::Up => {
-                st.move_row(-1);
+                st.move_up();
                 Some(Modal::Settings(st))
             }
             KeyCode::Down => {
-                st.move_row(1);
+                st.move_down();
                 Some(Modal::Settings(st))
             }
-            KeyCode::Enter | KeyCode::Char(' ') => {
+            // Tab 은 Enter 와 같은 역할이다.
+            KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char(' ') => {
+                if st.pane == SettingsPane::Menu {
+                    // 메뉴에서 결정하면 오른쪽 내용으로 들어가 실제 값을 바꾼다.
+                    st.focus_content();
+                    st.status.clear();
+                    return Some(Modal::Settings(st));
+                }
                 match st.current_tab() {
                     SettingsTab::Display => {
                         let item = DisplayItem::ALL[st.row.min(DisplayItem::ALL.len() - 1)];
@@ -1032,8 +1100,8 @@ impl App {
                         st.color_pick = Some((target, idx));
                     }
                     SettingsTab::Hotkeys => {
-                        if st.row == 9 {
-                            st.status = "Shift-F1 (settings) is fixed".to_string();
+                        if let Some(fixed) = crate::config::fixed_hotkey(st.row) {
+                            st.status = format!("{} is fixed ({fixed})", st.hotkey_label(st.row));
                         } else {
                             let idx = st.row;
                             let cur = self.cfg.hotkeys.get(idx).cloned().unwrap_or_default();
@@ -1052,9 +1120,9 @@ impl App {
                 Some(Modal::Settings(st))
             }
             KeyCode::Delete => {
-                if st.current_tab() == SettingsTab::Hotkeys {
-                    if let Some(slot) = self.cfg.hotkeys.get_mut(st.row) {
-                        if st.row != 9 {
+                if st.pane == SettingsPane::Content && st.current_tab() == SettingsTab::Hotkeys {
+                    if crate::config::fixed_hotkey(st.row).is_none() {
+                        if let Some(slot) = self.cfg.hotkeys.get_mut(st.row) {
                             slot.clear();
                             st.status = "Hotkey cleared".to_string();
                         }
@@ -1066,12 +1134,185 @@ impl App {
         }
     }
 
+    /// Ctrl-F 입력창 — 무늬(이름)와 문자열, 문자열 찾기 체크박스를 다룬다.
+    fn key_find(&mut self, mut st: FindState, key: KeyEvent) -> Option<Modal> {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc => None,
+            KeyCode::Enter => {
+                self.start_find(&st);
+                None
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                st.cycle_field(!shift && key.code != KeyCode::Up);
+                Some(Modal::Find(st))
+            }
+            KeyCode::Char(' ') if st.focus == crate::find::FindField::Toggle => {
+                st.content = !st.content;
+                if !st.content {
+                    st.text.clear();
+                }
+                Some(Modal::Find(st))
+            }
+            KeyCode::Left => {
+                st.cursor = st.cursor.saturating_sub(1);
+                Some(Modal::Find(st))
+            }
+            KeyCode::Right => {
+                let len = match st.focus {
+                    crate::find::FindField::Pattern => st.pattern.chars().count(),
+                    crate::find::FindField::Text => st.text.chars().count(),
+                    crate::find::FindField::Toggle => 0,
+                };
+                st.cursor = (st.cursor + 1).min(len);
+                Some(Modal::Find(st))
+            }
+            KeyCode::Home => {
+                st.cursor = 0;
+                Some(Modal::Find(st))
+            }
+            KeyCode::End => {
+                st.cursor = match st.focus {
+                    crate::find::FindField::Pattern => st.pattern.chars().count(),
+                    crate::find::FindField::Text => st.text.chars().count(),
+                    crate::find::FindField::Toggle => 0,
+                };
+                Some(Modal::Find(st))
+            }
+            KeyCode::Backspace => {
+                if let Some((buf, cursor)) = st.buffer_mut() {
+                    *cursor = remove_before(buf, *cursor);
+                }
+                Some(Modal::Find(st))
+            }
+            KeyCode::Delete => {
+                if let Some((buf, cursor)) = st.buffer_mut() {
+                    remove_at(buf, *cursor);
+                }
+                Some(Modal::Find(st))
+            }
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some((buf, cursor)) = st.buffer_mut() {
+                    buf.clear();
+                    *cursor = 0;
+                }
+                Some(Modal::Find(st))
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some((buf, cursor)) = st.buffer_mut() {
+                    *cursor = insert_at(buf, *cursor, c);
+                }
+                Some(Modal::Find(st))
+            }
+            _ => Some(Modal::Find(st)),
+        }
+    }
+
+    /// 찾기 결과 목록 — Enter 로 그 파일이 있는 폴더로 가서 고른다.
+    fn key_find_results(
+        &mut self,
+        mut st: crate::find::FindResultsState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        let h = self.hits.list_height.max(1) as usize;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                st.stop();
+                None
+            }
+            KeyCode::Up => {
+                st.sel = st.sel.saturating_sub(1);
+                Some(Modal::FindResults(st))
+            }
+            KeyCode::Down => {
+                if st.sel + 1 < st.hits.len() {
+                    st.sel += 1;
+                }
+                Some(Modal::FindResults(st))
+            }
+            KeyCode::PageUp => {
+                st.sel = st.sel.saturating_sub(h);
+                Some(Modal::FindResults(st))
+            }
+            KeyCode::PageDown => {
+                st.sel = (st.sel + h).min(st.hits.len().saturating_sub(1));
+                Some(Modal::FindResults(st))
+            }
+            KeyCode::Home => {
+                st.sel = 0;
+                Some(Modal::FindResults(st))
+            }
+            KeyCode::End => {
+                st.sel = st.hits.len().saturating_sub(1);
+                Some(Modal::FindResults(st))
+            }
+            KeyCode::Enter => {
+                let Some(hit) = st.hits.get(st.sel).cloned() else {
+                    return Some(Modal::FindResults(st));
+                };
+                st.stop();
+                let parent = hit.path.parent().map(Path::to_path_buf);
+                let name = hit
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if let Some(parent) = parent {
+                    self.chdir(parent);
+                    self.select_name(&name);
+                }
+                None
+            }
+            _ => Some(Modal::FindResults(st)),
+        }
+    }
+
+    /// 찾기 기록 목록 — Enter 로 그 조건을 다시 실행한다.
+    fn key_find_history(
+        &mut self,
+        mut st: crate::app::FindHistoryState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        let len = st.entries.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => None,
+            KeyCode::Up => {
+                st.sel = st.sel.saturating_sub(1);
+                Some(Modal::FindHistory(st))
+            }
+            KeyCode::Down => {
+                if st.sel + 1 < len {
+                    st.sel += 1;
+                }
+                Some(Modal::FindHistory(st))
+            }
+            KeyCode::Home => {
+                st.sel = 0;
+                Some(Modal::FindHistory(st))
+            }
+            KeyCode::End => {
+                st.sel = len.saturating_sub(1);
+                Some(Modal::FindHistory(st))
+            }
+            KeyCode::Enter => {
+                let Some(entry) = st.entries.get(st.sel).cloned() else {
+                    return None;
+                };
+                let content = !entry.text.is_empty();
+                self.start_find_with(entry.pattern, entry.text, content, entry.root);
+                None
+            }
+            _ => Some(Modal::FindHistory(st)),
+        }
+    }
+
     fn key_help(&mut self, mut st: HelpState, key: KeyEvent) -> Option<Modal> {
         let h = self.hits.list_height.max(1) as usize;
+        let max_top = crate::ui_dialogs::help_line_count().saturating_sub(h);
         match key.code {
             KeyCode::Esc => None,
             KeyCode::Down => {
-                st.top += 1;
+                st.top = (st.top + 1).min(max_top);
                 Some(Modal::Help(st))
             }
             KeyCode::Up => {
@@ -1079,7 +1320,7 @@ impl App {
                 Some(Modal::Help(st))
             }
             KeyCode::PageDown => {
-                st.top += h;
+                st.top = (st.top + h).min(max_top);
                 Some(Modal::Help(st))
             }
             KeyCode::PageUp => {
@@ -1234,6 +1475,7 @@ impl App {
                 self.confirm_and_delete(paths, false);
             }
             ActionHit::View => self.view_current(),
+            ActionHit::Compress => self.begin_zip_create(),
             ActionHit::Filter => self.open_input(InputKind::Filter, "Filter (ESC to cancel)", ""),
             ActionHit::Columns => {
                 let n = if self.cfg.columns >= 4 { 2 } else { self.cfg.columns + 1 };

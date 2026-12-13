@@ -406,6 +406,104 @@ pub fn spawn_transfer(sources: Vec<PathBuf>, dest: PathBuf, move_mode: bool) -> 
     }
 }
 
+/// 고른 항목들을 zip 하나로 묶는 작업을 백그라운드에서 시작한다.
+/// 압축 파일 안의 이름은 항목 이름부터 시작하는 상대 경로다(디렉토리는 하위까지).
+pub fn spawn_zip(sources: Vec<PathBuf>, archive: PathBuf) -> TaskHandle {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let total = count_items(&sources, &worker_cancel);
+    let title = "Compress".to_string();
+    let title2 = title.clone();
+    std::thread::spawn(move || {
+        let progress = |done: u64, current: &str| TaskMsg::Progress {
+            done,
+            total,
+            current: current.to_string(),
+        };
+        let file = match fs::File::create(&archive) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.send(TaskMsg::Done {
+                    summary: format!("Compress failed: {e}"),
+                });
+                return;
+            }
+        };
+        let mut zw = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut done = 0u64;
+        let mut errors = 0usize;
+        // (실제 경로, 압축 안에 넣을 이름) 쌍을 깊이 우선으로 처리한다.
+        let mut stack: Vec<(PathBuf, String)> = Vec::new();
+        for src in &sources {
+            let base = src
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            stack.push((src.clone(), base));
+        }
+        while let Some((path, name)) = stack.pop() {
+            if worker_cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(TaskMsg::Done {
+                    summary: format!("{title2} cancelled"),
+                });
+                return;
+            }
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                errors += 1;
+                continue;
+            };
+            if md.is_dir() {
+                if zw.add_directory(format!("{name}/"), options).is_err() {
+                    errors += 1;
+                }
+                if let Ok(rd) = fs::read_dir(&path) {
+                    for e in rd.flatten() {
+                        let child = format!("{name}/{}", e.file_name().to_string_lossy());
+                        stack.push((e.path(), child));
+                    }
+                }
+                continue;
+            }
+            match fs::File::open(&path) {
+                Ok(mut f) => {
+                    if zw.start_file(name.clone(), options).is_err()
+                        || std::io::copy(&mut f, &mut zw).is_err()
+                    {
+                        errors += 1;
+                    }
+                }
+                Err(_) => errors += 1,
+            }
+            done += 1;
+            let _ = tx.send(progress(done, &name));
+        }
+        let finished = zw.finish();
+        let summary = match finished {
+            Err(e) => format!("{title2} failed: {e}"),
+            Ok(_) if errors > 0 => format!(
+                "{title2} done with {errors} error(s): {}",
+                archive.display()
+            ),
+            Ok(_) => format!(
+                "{title2}ed {done} file(s) into {}",
+                archive.display()
+            ),
+        };
+        let _ = tx.send(TaskMsg::Done { summary });
+    });
+    TaskHandle {
+        title,
+        rx,
+        cancel,
+        done: 0,
+        total,
+        current: String::new(),
+    }
+}
+
 /// 삭제 작업을 백그라운드 스레드에서 시작한다.
 pub fn spawn_delete(paths: Vec<PathBuf>) -> TaskHandle {
     let (tx, rx) = channel();
@@ -480,6 +578,42 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn spawn_zip_writes_a_readable_archive() {
+        let dir = tmpdir("zip");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(dir.join("a.txt"), "aaaa").unwrap();
+        fs::write(sub.join("c.txt"), "cccc").unwrap();
+        let archive = dir.join("out.zip");
+        let sources = vec![dir.join("a.txt"), sub.clone()];
+        let task = spawn_zip(sources, archive.clone());
+        // 작업이 끝날 때까지 메시지를 읽는다.
+        let mut summary = String::new();
+        for msg in task.rx.iter() {
+            if let TaskMsg::Done { summary: s } = msg {
+                summary = s;
+                break;
+            }
+        }
+        assert!(summary.contains("out.zip"), "완료 요약: {summary}");
+        let file = fs::File::open(&archive).unwrap();
+        let mut ar = zip::ZipArchive::new(file).unwrap();
+        let mut names: Vec<String> = (0..ar.len())
+            .filter_map(|i| ar.by_index(i).ok().map(|f| f.name().unwrap_or_default().to_string()))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["a.txt", "sub/", "sub/c.txt"],
+            "항목 이름은 선택한 이름부터 시작하는 상대 경로"
+        );
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut ar.by_name("sub/c.txt").unwrap(), &mut text).unwrap();
+        assert_eq!(text, "cccc");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

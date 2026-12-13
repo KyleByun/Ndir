@@ -93,7 +93,12 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
 **Navigation**
 
 - `F10` **NCD** — a directory tree with box-drawing guides, expand/collapse, rename,
-  mkdir and delete from inside the tree
+  mkdir and delete from inside the tree. With two or more drives the drive list sits
+  at the top of the tree, so you pick a drive first and walk down from there
+- `Shift+F` **Select folder** — opens the same tree in pick mode; `Enter` moves to the
+  chosen folder
+- `Tab` **Folder toggle** — the first `Tab` opens the tree so you pick the partner
+  folder, afterwards every `Tab` jumps back and forth between the two folders
 - `F11` **QCD** — ten quick-access directory slots
 - `F12` **Menu** — the same operations as a menu, with check marks showing current state
 
@@ -129,6 +134,24 @@ Optionally put it on your `PATH`:
 install -Dm755 target/release/ndir ~/.local/bin/ndir
 ```
 
+### Cross-compiling the release binaries
+
+The binaries in `bin/` are built from a Linux host:
+
+```sh
+rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
+sudo apt install gcc-mingw-w64-x86-64      # provides x86_64-w64-mingw32-gcc and dlltool
+
+cargo build --release --target x86_64-unknown-linux-musl   # static, any distribution
+cargo build --release --target x86_64-pc-windows-gnu
+cp target/x86_64-unknown-linux-musl/release/ndir bin/ndir-linux-x86_64
+cp target/x86_64-pc-windows-gnu/release/ndir.exe bin/ndir-windows-x86_64.exe
+```
+
+The Windows target needs the mingw-w64 toolchain (`x86_64-w64-mingw32-dlltool` in
+particular); the build stops with `error calling dlltool` when it is missing.
+The macOS binary has to be built on macOS.
+
 ## Usage
 
 ```sh
@@ -154,11 +177,15 @@ ndir --help          # short key reference
 | letter key | jump to the next file starting with that letter |
 | `Ctrl+Right` / `Ctrl+Left` | more / fewer columns (2–4) |
 | `Ctrl+S` | cycle sort: Name → Ext → Size → Date |
-| `Ctrl+N` / `E` / `T` / `O` | sort by name / ext / date / none |
-| `Ctrl+Z` / `Ctrl+A` | show hidden files / show hidden + attributes |
-| `Ctrl+G` / `Ctrl+L` / `Ctrl+U` | executables only / lowercase names / select all |
+| `Shift+N` / `E` / `S` / `T` | sort by name / ext / size / date |
+| `Shift+Z` / `Shift+A` | show hidden files / show hidden + attributes |
+| `Shift+G` / `Shift+L` | executables only / lowercase names |
+| `Shift+-` | reverse the sort order |
+| `Shift+R` | refresh this folder (also `Ctrl+Shift+R`) |
+| `Ctrl+A` | select / deselect all |
 | `?` | live filter (type to narrow, `Esc` clears) |
 | `/` | run a shell command, result in a popup |
+| `Esc` | open the menu (`Exit > Quit` asks before quitting) |
 
 ### File operations
 
@@ -170,7 +197,9 @@ ndir --help          # short key reference
 | `Ctrl+D` / `Del` | move to trash |
 | `Shift+Del` | delete permanently, no confirmation |
 | `Ctrl+V` | view |
-| `Ctrl+F` | path or wildcard mask |
+| `F2` | view (fixed — cannot be reassigned) |
+| `Ctrl+F` | find files below this folder |
+| `Alt+F` | find history — last 10 finds, `Enter` runs one again |
 | `Ctrl+Backspace` | previous directory |
 | `Ctrl+X` | quit |
 
@@ -179,6 +208,8 @@ ndir --help          # short key reference
 | Key | Action |
 | --- | --- |
 | `Shift+F1` | settings (fixed, cannot be reassigned) |
+| `Shift+F` | select folder (NCD pick mode) |
+| `Tab` | jump between the current folder and the picked one |
 | `F10` | NCD directory tree |
 | `F11` | QCD quick directory slots |
 | `F12` | menu |
@@ -186,16 +217,69 @@ ndir --help          # short key reference
 
 Inside NCD: `Up`/`Down` move, `Left` collapse or go to parent, `Right` expand,
 `Enter` jump, `F2` rescan, `F3` change drive, `F6` rename, `F7` mkdir, `F8` delete
-(`Shift+F8` permanent), `F9` directory size.
+(`Shift+F8` permanent), `F9` directory size. When the machine has two or more drives
+each drive is a top-level row (`Home` jumps to them); in pick mode (`Shift+F`, `Tab`)
+`Enter` moves to the selected folder and `Esc` cancels.
 
-Inside the archive viewer: `Space` marks an entry, `a` marks all, `x` extracts the
-marked entries (or everything when nothing is marked).
+Inside the archive viewer: `Space` marks an entry, `a` marks all, and `e` extracts the
+marked entries (or everything when nothing is marked). Extraction asks for the target
+folder first — `Enter` extracts, `Esc` returns to the archive listing.
+
+`Ctrl+Z` compresses the marked files (or the current one) into a single zip. A box in
+the middle of the screen shows the archive name taken from the first item, editable
+before `Enter` starts the job. `Ctrl+E` on a `.zip` entry extracts that archive: the
+folder picker appears, `Enter` extracts, `Esc` returns to the file list.
+
+### Find files (Ctrl+F)
+
+`Ctrl+F` searches everything below the current folder, in the background:
+
+- **Name pattern** — `*.log`, `report*`, `*.txt;*.md` (semicolons separate alternatives,
+  matching is case-insensitive; a fragment without wildcards matches as a substring).
+- **Search inside files** — tick the box (`Tab` to the box, `Space` to toggle) and type
+  the text to look for. Results then show `path:line  <line text>` for every matching
+  line (up to 50 lines per file, 4 MB per file, binary files skipped).
+- The box shows `Name :` for the pattern, the `Search inside files` box, `Text :` (only
+  while the box is ticked) and `Folder:` (where the search starts).
+- `Tab` / `Shift+Tab` (or `Up`/`Down`) move between the fields, `Enter` starts the
+  search, `Esc` closes the box.
+- In the results `Up`/`Down`/`PgUp`/`PgDn` move, `Enter` goes to that file's folder and
+  selects it, `Esc` closes the list. The search stops as soon as you leave the list.
+- Every search is remembered: `Alt+F` lists the **last 10** finds with the time,
+  the number of hits and the condition (pattern and/or text). `Enter` runs the chosen
+  one again; older entries beyond ten are dropped automatically. The list is stored in
+  the config file, so it survives a restart. `Alt+F` reaches the app in every terminal;
+  `Ctrl+Shift+F` is accepted too when the terminal reports the Shift bit.
+
+### Viewer
+
+`F2` (fixed) or `Ctrl+V` opens the built-in viewer; `Enter` opens text files in it as
+well.
+
+- Text files are shown line by line with a line-number bar on the left (dark gray
+  background, white numbers aligned right).
+- Binary files (NUL bytes, control characters or broken UTF-8) open as a hex dump:
+  offset, sixteen hex bytes, then the printable characters. Files above 4 MB are shown
+  from the first 4 MB with a truncation note.
+- `Ctrl+F` opens a search box in the middle of the screen. Lowercase queries ignore
+  case, queries containing an uppercase letter match exactly (smart case).
+- Matches are colored in the text (all matches magenta, the current one on a red bar)
+  and the footer shows `n of m`. `F3` jumps to the next match, `F4` (or `Shift+F3` in
+  terminals that report it) to the previous one, and both wrap around. `Ctrl+F` reopens
+  the box with the last query.
+- Why `F4`: Ubuntu's default terminal sends `Shift+F3` as `CSI 1;2R`, which is
+  byte-identical to a cursor-position response, so the event library drops it. `F4`
+  works in every terminal; `Shift+F3` also works in terminals with the kitty keyboard
+  protocol (Ghostty, kitty, WezTerm).
 
 ### Settings
 
 `Shift+F1` opens the settings dialog: display options, the color theme (24 slots,
-16 colors each), hotkey slots, font guidance and the About box. Everything — theme,
-hotkeys, recent targets, QCD slots — is stored in one file:
+16 colors each), hotkey slots, font guidance and the About box. `Left`/`Right` move
+the focus between the menu and the settings pane, `Up`/`Down` move inside the focused
+pane, and `Enter` opens the selected menu entry or changes the selected setting
+(`Del` resets a hotkey). Everything — theme, hotkeys, recent targets, QCD slots — is
+stored in one file:
 
 ```
 ~/.config/ndir/config.json      # or $XDG_CONFIG_HOME/ndir/config.json
@@ -314,7 +398,11 @@ cargo build --release && ./target/release/ndir --install
 **이동**
 
 - `F10` **NCD** — `├─ └─ │` 연결선이 있는 디렉토리 트리. 펼치기/접기, 이름 변경,
-  생성, 삭제까지 트리 안에서 처리
+  생성, 삭제까지 트리 안에서 처리. 드라이브가 2개 이상이면 트리 최상단에 드라이브
+  목록이 나와, 드라이브를 먼저 고르고 그 아래로 내려가며 폴더를 고릅니다
+- `Shift+F` **폴더 선택** — 같은 트리를 선택 모드로 열어 `Enter` 로 그 폴더로 이동
+- `Tab` **폴더 토글** — 처음 누르면 트리가 열려 짝이 될 폴더를 고르고, 그 다음부터는
+  `Tab` 한 번에 두 폴더 사이를 오갑니다
 - `F11` **QCD** — 자주 쓰는 디렉토리 10개를 지정해 두고 바로 이동
 - `F12` **메뉴** — 같은 기능을 메뉴로. 현재 상태가 `[x]` 로 표시됩니다
 
@@ -350,6 +438,23 @@ cargo build --release
 install -Dm755 target/release/ndir ~/.local/bin/ndir
 ```
 
+### 배포 바이너리 크로스 빌드
+
+`bin/` 의 바이너리는 리눅스에서 빌드합니다.
+
+```sh
+rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
+sudo apt install gcc-mingw-w64-x86-64      # x86_64-w64-mingw32-gcc, dlltool 제공
+
+cargo build --release --target x86_64-unknown-linux-musl   # 정적 링크, 배포판 무관
+cargo build --release --target x86_64-pc-windows-gnu
+cp target/x86_64-unknown-linux-musl/release/ndir bin/ndir-linux-x86_64
+cp target/x86_64-pc-windows-gnu/release/ndir.exe bin/ndir-windows-x86_64.exe
+```
+
+윈도우 타겟은 mingw-w64 툴체인(특히 `x86_64-w64-mingw32-dlltool`)이 필요하고, 없으면
+`error calling dlltool` 로 빌드가 멈춥니다. macOS 바이너리는 macOS 에서 빌드해야 합니다.
+
 ## 실행
 
 ```sh
@@ -375,11 +480,15 @@ ndir --help          # 간단한 키 안내
 | 문자키 | 그 글자로 시작하는 다음 파일로 이동 |
 | `Ctrl+→` / `Ctrl+←` | 칸 수 늘리기 / 줄이기 (2~4) |
 | `Ctrl+S` | 정렬 순환: 이름 → 확장자 → 크기 → 날짜 |
-| `Ctrl+N` / `E` / `T` / `O` | 이름 / 확장자 / 날짜 / 정렬 안 함 |
-| `Ctrl+Z` / `Ctrl+A` | 숨김 파일 표시 / 숨김 + 속성 표시 |
-| `Ctrl+G` / `Ctrl+L` / `Ctrl+U` | 실행 파일만 / 소문자 표시 / 전체 선택 |
+| `Shift+N` / `E` / `S` / `T` | 이름 / 확장자 / 크기 / 날짜로 정렬 |
+| `Shift+Z` / `Shift+A` | 숨김 파일 표시 / 숨김 + 속성 표시 |
+| `Shift+G` / `Shift+L` | 실행 파일만 / 소문자 표시 |
+| `Shift+-` | 정렬 순서 뒤집기 |
+| `Shift+R` | 현재 폴더 다시 읽기 (`Ctrl+Shift+R` 도 동작) |
+| `Ctrl+A` | 전체 선택 / 해제 |
 | `?` | 실시간 필터 (입력하는 대로 좁혀지고 `Esc` 로 해제) |
 | `/` | 셸 명령 실행, 결과는 팝업으로 |
+| `Esc` | 메뉴 열기 (종료는 `Exit > Quit`) |
 
 ### 파일 작업
 
@@ -391,7 +500,9 @@ ndir --help          # 간단한 키 안내
 | `Ctrl+D` / `Del` | 휴지통으로 이동 |
 | `Shift+Del` | 확인 없이 즉시 영구 삭제 |
 | `Ctrl+V` | 보기 |
-| `Ctrl+F` | 경로 / 와일드카드 마스크 |
+| `F2` | 보기 (고정 — 다른 키로 바꿀 수 없음) |
+| `Ctrl+F` | 이 폴더 아래에서 파일 찾기 |
+| `Alt+F` | 찾기 기록 — 최근 10건, `Enter` 로 다시 실행 |
 | `Ctrl+Backspace` | 이전 디렉토리 |
 | `Ctrl+X` | 종료 |
 
@@ -400,6 +511,8 @@ ndir --help          # 간단한 키 안내
 | 키 | 동작 |
 | --- | --- |
 | `Shift+F1` | 설정 (고정, 다른 키로 바꿀 수 없음) |
+| `Shift+F` | 폴더 선택 (NCD 선택 모드) |
+| `Tab` | 현재 폴더와 선택해 둔 폴더를 오가기 |
 | `F10` | NCD 디렉토리 트리 |
 | `F11` | QCD 빠른 디렉토리 |
 | `F12` | 메뉴 |
@@ -407,15 +520,67 @@ ndir --help          # 간단한 키 안내
 
 NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `Enter` 이동,
 `F2` 다시 읽기, `F3` 드라이브 전환, `F6` 이름 변경, `F7` 생성, `F8` 삭제
-(`Shift+F8` 은 영구 삭제), `F9` 디렉토리 크기.
+(`Shift+F8` 은 영구 삭제), `F9` 디렉토리 크기. 드라이브가 2개 이상이면 드라이브마다
+최상단 항목이 생기고(`Home` 으로 바로 위로), 선택 모드(`Shift+F`, `Tab`)에서는
+`Enter` 가 그 폴더로 이동, `Esc` 가 취소입니다.
 
-압축 보기 안에서는 `Space` 로 항목을 지정하고 `a` 로 전체 지정, `x` 로 지정한 항목만
-(지정이 없으면 전체) 풉니다.
+압축 보기 안에서는 `Space` 로 항목을 지정하고 `a` 로 전체 지정, `e` 로 지정한 항목만
+(지정이 없으면 전체) 풉니다. 풀기 전에 대상 폴더를 묻고, `Enter` 면 풀고 `Esc` 면
+압축 내용 화면으로 돌아옵니다.
+
+`Ctrl+Z` 는 지정한 파일들(없으면 현재 파일)을 zip 하나로 묶습니다. 화면 가운데 입력
+상자에 첫 항목 이름에서 딴 압축 파일 이름이 채워지고, 고친 뒤 `Enter` 를 누르면
+압축이 시작됩니다. 목록에서 `.zip` 을 고르고 `Ctrl+E` 를 누르면 그 압축을 풀 폴더를
+묻고, `Enter` 면 풀고 `Esc` 면 파일 목록으로 돌아옵니다.
+
+### 파일 찾기 (Ctrl+F)
+
+`Ctrl+F` 는 현재 폴더 아래 전체를 백그라운드에서 찾습니다.
+
+- **이름 무늬** — `*.log`, `report*`, `*.txt;*.md` 처럼 씁니다(세미콜론은 OR, 대소문자
+  무시, 와일드카드가 없는 조각은 부분 문자열).
+- **파일 안 문자열 찾기** — `Tab` 으로 체크박스로 가 `Space` 로 켜고 문자열을 넣습니다.
+  그러면 결과가 `경로:줄번호  줄 내용` 으로 나옵니다(파일당 50줄, 파일 크기 4MB 까지,
+  이진 파일은 건너뜀).
+- 상자에는 `Name :`(무늬), `Search inside files` 체크박스, `Text :`(체크했을 때만),
+  `Folder:`(찾기 시작 위치)가 나옵니다.
+- `Tab` / `Shift+Tab`(또는 `Up`/`Down`)으로 칸 이동, `Enter` 로 찾기 시작, `Esc` 로 닫기.
+- 결과 목록에서 `Up`/`Down`/`PgUp`/`PgDn` 이동, `Enter` 는 그 파일이 있는 폴더로 가서
+  파일을 골라 줍니다, `Esc` 는 목록을 닫습니다. 목록을 닫으면 찾기도 멈춥니다.
+- 찾기는 모두 기록됩니다. `Alt+F` 를 누르면 **최근 10건**이 시행 시각·찾은 갯수·
+  조건(무늬와/또는 문자열)과 함께 뜨고, 고른 항목에서 `Enter` 를 누르면 그 찾기를 다시
+  실행합니다. 10건을 넘은 기록은 자동으로 지워지며, 기록은 설정 파일에 저장되어
+  다시 실행해도 남습니다. `Alt+F` 는 어느 터미널에서나 전달되고, Shift 비트를 알려 주는
+  터미널에서는 `Ctrl+Shift+F` 도 함께 동작합니다.
+
+### 뷰어
+
+`F2`(고정) 또는 `Ctrl+V` 로 내장 뷰어를 엽니다. `Enter` 도 텍스트 파일은 뷰어로
+엽니다.
+
+- 텍스트 파일은 줄마다 왼쪽 라인번호 바와 함께 보여 줍니다(진한 회색 바탕, 흰 숫자를
+  오른쪽 정렬).
+- 이진 파일(NUL 바이트·제어문자·깨진 UTF-8)은 hex 덤프로 보여 줍니다. 오프셋, 16바이트
+  16진수, 출력 가능 문자 순서입니다. 4MB 를 넘는 파일은 앞 4MB 만 보여 주고 잘렸다고
+  알립니다.
+- `Ctrl-F` 는 화면 가운데에 검색 입력창을 띄웁니다. 소문자만 입력하면 대소문자를
+  무시하고, 대문자가 섞이면 정확히 일치하는 것만 찾습니다(스마트 케이스).
+- 찾은 글자는 색으로 표시되고(모든 결과는 자홍색, 현재 결과는 빨간 바탕의 흰 글자),
+  하단에 `n of m` 이 나옵니다. `F3` 은 다음 결과, `F4`(또는 Shift-F3을 보내는
+  터미널에서는 `Shift+F3`)는 이전 결과이며 양 끝에서 순환합니다. `Ctrl-F` 를 다시 열면
+  마지막 검색어가 채워져 있습니다.
+- `F4` 를 함께 둔 이유: 우분투 기본 터미널은 `Shift+F3` 을 `CSI 1;2R` 로 보내는데,
+  이는 커서 위치 응답과 바이트가 같아 이벤트 라이브러리가 버립니다. `F4` 는 모든
+  터미널에서 동작하고, `Shift+F3` 은 kitty 키보드 프로토콜을 쓰는 터미널(Ghostty,
+  kitty, WezTerm)에서 동작합니다.
 
 ### 설정
 
 `Shift+F1` 설정 창에서 표시 옵션, 색상 테마(24개 항목 × 16색), 기능키, 글꼴 안내,
-정보를 볼 수 있습니다. 테마·핫키·최근 대상·QCD 슬롯은 모두 한 파일에 저장됩니다.
+정보를 볼 수 있습니다. `←`/`→` 로 메뉴와 설정 내용 사이의 포커스를 옮기고, `↑`/`↓`
+는 포커스가 있는 쪽 안에서 이동합니다. `Enter` 는 메뉴 항목을 열거나 선택한 설정을
+바꾸고, `Del` 은 핫키를 지웁니다. 테마·핫키·최근 대상·QCD 슬롯은 모두 한 파일에
+저장됩니다.
 
 ```
 ~/.config/ndir/config.json      # 또는 $XDG_CONFIG_HOME/ndir/config.json

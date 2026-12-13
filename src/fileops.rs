@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::app::{
-    App, ChooseDirState, ConfirmAction, ConfirmState, DirChoice, InputKind, InputState, MenuAction,
-    Modal, ChoiceKind,
+    App, ChooseDirMode, ChooseDirState, ConfirmAction, ConfirmState, DirChoice, InputKind,
+    InputState, MenuAction, Modal, ChoiceKind,
 };
 use crate::fsutil::{self, SortKey};
 use crate::mcd::McdState;
@@ -11,13 +11,8 @@ use crate::task;
 use crate::viewer::{ViewState, ZipState};
 
 impl App {
-    /// 복사/이동 대상을 고르는 창을 연다.
-    pub fn start_transfer(&mut self, move_mode: bool) {
-        let sources = self.sources();
-        if sources.is_empty() {
-            self.status = "Nothing selected".to_string();
-            return;
-        }
+    /// 폴더 선택 창에 보여 줄 후보(최근 대상 + 드라이브).
+    fn dir_choices(&self) -> Vec<DirChoice> {
         let mut choices = Vec::new();
         for p in self.cfg.recent_dest.iter().take(15) {
             if p.is_dir() {
@@ -30,22 +25,75 @@ impl App {
         for d in fsutil::drives() {
             if !choices.iter().any(|c| c.path == d) {
                 choices.push(DirChoice {
-                    path: d,
+                    path: d.clone(),
                     kind: ChoiceKind::Drive,
                 });
             }
         }
+        choices
+    }
+
+    /// 복사/이동 대상을 고르는 창을 연다.
+    pub fn start_transfer(&mut self, move_mode: bool) {
+        let sources = self.sources();
+        if sources.is_empty() {
+            self.status = "Nothing selected".to_string();
+            return;
+        }
         self.modal = Modal::ChooseDir(ChooseDirState {
-            move_mode,
+            mode: if move_mode {
+                ChooseDirMode::Move
+            } else {
+                ChooseDirMode::Copy
+            },
             sources,
-            choices,
+            choices: self.dir_choices(),
+            sel: 0,
+            input: String::new(),
+            cursor: 0,
+        });
+        self.return_modal = None;
+    }
+
+    /// zip 을 풀 대상 폴더를 고르는 창을 연다.
+    /// `back` 이 있으면 Esc 로 그 화면(압축 내용 보기 등)에 돌아간다.
+    pub fn start_extract(&mut self, archive: PathBuf, selected: Vec<String>, back: Option<Modal>) {
+        self.return_modal = back.map(Box::new);
+        self.modal = Modal::ChooseDir(ChooseDirState {
+            mode: ChooseDirMode::ExtractZip { archive, selected },
+            sources: Vec::new(),
+            choices: self.dir_choices(),
             sel: 0,
             input: String::new(),
             cursor: 0,
         });
     }
 
-    /// 선택한 대상으로 실제 복사/이동 작업을 시작한다.
+    /// Ctrl-Z: 지금 고른 항목을 zip 하나로 묶는다. 이름 입력창을 띄운다.
+    pub fn begin_zip_create(&mut self) {
+        let sources = self.sources();
+        if sources.is_empty() {
+            self.status = "Nothing selected".to_string();
+            return;
+        }
+        let name = default_zip_name(&sources);
+        self.return_modal = None;
+        self.open_input(InputKind::ZipName { sources }, "Archive name", &name);
+    }
+
+    /// Ctrl-E: 목록에서 고른 zip 파일의 압축을 풀 폴더를 고른다.
+    pub fn begin_zip_extract_current(&mut self) {
+        let Some(entry) = self.current_entry().cloned() else {
+            return;
+        };
+        if entry.is_dir || entry.ext != "zip" {
+            self.status = "Ctrl-E extracts a .zip file".to_string();
+            return;
+        }
+        self.start_extract(entry.path, Vec::new(), None);
+    }
+
+    /// 선택한 대상으로 실제 작업(복사/이동/압축 풀기)을 시작한다.
     pub fn choose_dir_accept(&mut self) {
         let Modal::ChooseDir(st) = &mut self.modal else {
             return;
@@ -63,14 +111,19 @@ impl App {
             self.status = format!("Not a directory: {}", dest.display());
             return;
         }
-        let move_mode = st.move_mode;
+        let mode = st.mode.clone();
+        if let ChooseDirMode::ExtractZip { archive, selected } = mode {
+            self.extract_zip_to(&archive, &selected, &dest);
+            return;
+        }
+        let move_mode = matches!(mode, ChooseDirMode::Move);
         // 같은 폴더로의 복사는 허용하고 _1, _2 이름을 자동으로 붙인다.
         // 이동은 자기 자신을 옮길 수 없으므로 제외하고, 디렉토리를 자기 하위로 옮기는 것도 막는다.
         let sources: Vec<PathBuf> = st
             .sources
             .iter()
             .filter(|src| {
-                if st.move_mode {
+                if move_mode {
                     let name = src.file_name().map(PathBuf::from).unwrap_or_default();
                     dest.join(&name) != **src && !(src.is_dir() && dest.starts_with(src))
                 } else {
@@ -80,7 +133,7 @@ impl App {
             .cloned()
             .collect();
         if sources.is_empty() {
-            self.status = if st.move_mode {
+            self.status = if move_mode {
                 "Cannot move a folder into itself or onto itself".to_string()
             } else {
                 "Cannot copy a folder into itself".to_string()
@@ -99,6 +152,32 @@ impl App {
         self.modal = Modal::None;
     }
 
+    /// zip 을 지정한 폴더에 푼다(선택이 비면 전체).
+    fn extract_zip_to(&mut self, archive: &Path, selected: &[String], dest: &Path) {
+        let Ok(zip) = ZipState::open(archive) else {
+            self.open_message("Cannot open archive", &archive.display().to_string());
+            return;
+        };
+        let mut zip = zip;
+        zip.marked = selected.iter().cloned().collect();
+        match zip.extract_marked(dest) {
+            Ok(n) => {
+                self.status = format!(
+                    "Extracted {n} file(s) from {} into {}",
+                    archive.display(),
+                    dest.display()
+                );
+                self.return_modal = None;
+                self.modal = Modal::None;
+                self.refresh();
+            }
+            Err(e) => {
+                self.status = format!("Extract failed: {e}");
+                self.return_modal = None;
+                self.modal = Modal::None;
+            }
+        }
+    }
     /// 삭제 확인 후 백그라운드 작업을 시작한다.
     /// permanent=false 면 휴지통으로 이동한다(설정으로 기본값 결정).
     pub fn confirm_and_delete(&mut self, paths: Vec<PathBuf>, mcd: bool) {
@@ -233,22 +312,9 @@ impl App {
                     self.do_delete(paths, permanent);
                 }
             }
-            ConfirmAction::ZipExtract { path, selected } => {
-                match ZipState::open(&path) {
-                    Ok(mut z) => {
-                        z.marked = selected.into_iter().collect();
-                        match z.extract_marked(&self.cwd) {
-                            Ok(n) => {
-                                self.status =
-                                    format!("Extracted {n} file(s) from {}", path.display());
-                                self.modal = Modal::None;
-                                self.refresh();
-                            }
-                            Err(e) => self.open_message("Extract failed", &e),
-                        }
-                    }
-                    Err(e) => self.open_message("Cannot open archive", &e),
-                }
+            ConfirmAction::Quit => {
+                self.save_config();
+                self.should_quit = true;
             }
         }
     }
@@ -326,18 +392,6 @@ impl App {
                 self.rebuild_view();
                 self.modal = Modal::None;
             }
-            InputKind::PathMask => {
-                let target = fsutil::resolve_path(&self.cwd, &text);
-                if target.is_dir() {
-                    self.chdir(target);
-                    self.modal = Modal::None;
-                } else {
-                    self.filter = if text.is_empty() { None } else { Some(text) };
-                    self.sel = 0;
-                    self.rebuild_view();
-                    self.modal = Modal::None;
-                }
-            }
             InputKind::Rename { path, mcd } => {
                 let Some(parent) = path.parent() else { return };
                 let target = parent.join(&text);
@@ -381,7 +435,48 @@ impl App {
                     Err(e) => self.status = format!("Create failed: {e}"),
                 }
             }
+            InputKind::ViewSearch => {
+                // 뷰어로 돌아가 검색어를 적용하고 첫 결과로 이동한다.
+                let height = self.hits.list_height.max(1) as usize;
+                let restored = self.return_modal.take().map(|m| *m);
+                match restored {
+                    Some(Modal::View(mut st)) => {
+                        st.set_query(&text);
+                        if text.is_empty() {
+                            self.status = "Search cleared".to_string();
+                        } else if !st.find_from_view(height) {
+                            self.status = format!("Not found: {text}");
+                        }
+                        self.modal = Modal::View(st);
+                    }
+                    Some(other) => self.modal = other,
+                    None => self.modal = Modal::None,
+                }
+            }
+            InputKind::ZipName { sources } => {
+                // 이름을 비우거나 취소하면 아무것도 하지 않는다.
+                if text.is_empty() {
+                    self.modal = Modal::None;
+                    return;
+                }
+                let name = if text.to_lowercase().ends_with(".zip") {
+                    text.clone()
+                } else {
+                    format!("{text}.zip")
+                };
+                let target = task::unique_target(&self.cwd, Path::new(&name), false);
+                self.task = Some(task::spawn_zip(sources.clone(), target.clone()));
+                self.marked.clear();
+                self.modal = Modal::None;
+                self.status = format!("Compressing into {}", target.display());
+            }
             InputKind::Hotkey(idx) => {
+                // 고정 슬롯(F2, Shift-F1)은 저장하지 않는다.
+                if crate::config::fixed_hotkey(*idx).is_some() {
+                    self.restore_return_modal();
+                    self.status = "This key is fixed".to_string();
+                    return;
+                }
                 if let Some(slot) = self.cfg.hotkeys.get_mut(*idx) {
                     *slot = text.clone();
                 }
@@ -426,11 +521,23 @@ impl App {
             }
             return;
         }
-        let cmd = fsutil::open_command(&entry.path);
-        self.run_request = Some(crate::app::RunRequest {
-            cmd,
-            capture: false,
-        });
+        // 이미지·미디어·문서는 운영체제 앱으로 넘기고, 그 밖의 이진 파일은 hex 로 보여 준다.
+        let handed_to_app = matches!(
+            entry.category(),
+            fsutil::Category::Image | fsutil::Category::Media | fsutil::Category::Doc
+        );
+        if handed_to_app {
+            let cmd = fsutil::open_command(&entry.path);
+            self.run_request = Some(crate::app::RunRequest {
+                cmd,
+                capture: false,
+            });
+            return;
+        }
+        match ViewState::from_file(&entry.path) {
+            Ok(v) => self.modal = Modal::View(v),
+            Err(e) => self.open_message("Cannot view", &e.to_string()),
+        }
     }
 
     pub fn open_zip(&mut self, path: &Path) {
@@ -474,37 +581,22 @@ impl App {
                 self.confirm_and_delete(paths, false);
             }
             MenuAction::View => self.view_current(),
+            MenuAction::Compress => self.begin_zip_create(),
+            MenuAction::Extract => self.begin_zip_extract_current(),
             MenuAction::Mkdir => self.begin_mkdir(self.cwd.clone(), false),
             MenuAction::Sort(k) => self.set_sort(k),
             MenuAction::CycleSort => self.cycle_sort(),
-            MenuAction::ToggleDesc => {
-                self.cfg.descending = !self.cfg.descending;
-                self.refresh();
-            }
-            MenuAction::ToggleHidden => {
-                self.cfg.show_hidden = !self.cfg.show_hidden;
-                self.refresh();
-            }
-            MenuAction::ToggleAttrs => {
-                self.cfg.show_hidden = true;
-                self.cfg.show_attrs = !self.cfg.show_attrs;
-                self.refresh();
-            }
-            MenuAction::ToggleExes => {
-                self.cfg.exes_only = !self.cfg.exes_only;
-                self.rebuild_view();
-            }
-            MenuAction::ToggleLower => {
-                self.cfg.lowercase = !self.cfg.lowercase;
-            }
+            MenuAction::ToggleDesc => self.toggle_desc(),
+            MenuAction::ToggleHidden => self.toggle_hidden(),
+            MenuAction::ToggleAttrs => self.toggle_attrs(),
+            MenuAction::ToggleExes => self.toggle_exes(),
+            MenuAction::ToggleLower => self.toggle_lowercase(),
             MenuAction::Columns(n) => self.set_columns(n),
+            MenuAction::Find => self.open_find(),
+            MenuAction::FindHistory => self.open_find_history(),
             MenuAction::Filter => {
                 let text = self.filter.clone().unwrap_or_default();
                 self.open_input(InputKind::Filter, "Filter (ESC to cancel)", &text);
-            }
-            MenuAction::Mask => {
-                let text = self.filter.clone().unwrap_or_else(|| "*".to_string());
-                self.open_input(InputKind::PathMask, "Path/mask", &text);
             }
             MenuAction::Mcd => self.open_mcd(),
             MenuAction::Qcd => self.open_qcd(),
@@ -521,7 +613,13 @@ impl App {
                 &crate::settings::about_help(self.keyboard_enhanced, self.cfg.bar_modifier_switch)
                     .join("\n"),
             ),
-            MenuAction::Quit => self.should_quit = true,
+            MenuAction::Quit => {
+                self.modal = Modal::Confirm(ConfirmState {
+                    title: "Quit".to_string(),
+                    message: "Quit Ndir?".to_string(),
+                    action: ConfirmAction::Quit,
+                });
+            }
         }
     }
 
@@ -568,6 +666,42 @@ impl App {
         self.refresh();
     }
 
+    /// 오름/내림차순을 뒤집는다(Shift--).
+    pub fn toggle_desc(&mut self) {
+        self.cfg.descending = !self.cfg.descending;
+        self.refresh();
+    }
+
+    /// 숨김 파일 표시를 뒤집는다(Shift-Z).
+    pub fn toggle_hidden(&mut self) {
+        self.cfg.show_hidden = !self.cfg.show_hidden;
+        self.refresh();
+    }
+
+    /// 숨김 + 속성 표시를 뒤집는다(Shift-A).
+    pub fn toggle_attrs(&mut self) {
+        self.cfg.show_hidden = true;
+        self.cfg.show_attrs = !self.cfg.show_attrs;
+        self.refresh();
+    }
+
+    /// 실행 파일만 보기를 뒤집는다(Shift-G).
+    pub fn toggle_exes(&mut self) {
+        self.cfg.exes_only = !self.cfg.exes_only;
+        self.rebuild_view();
+    }
+
+    /// 소문자 표시를 뒤집는다(Shift-L).
+    pub fn toggle_lowercase(&mut self) {
+        self.cfg.lowercase = !self.cfg.lowercase;
+    }
+
+    /// Shift-R / Ctrl-Shift-R: 지금 폴더를 다시 읽는다(외부에서 바뀐 목록 반영).
+    pub fn reload_view(&mut self) {
+        self.refresh();
+        self.status = format!("Refreshed: {}", self.cwd.display());
+    }
+
     /// Ctrl-S: Name → Ext → Size → Date 순서로 정렬 기준을 돌린다.
     pub fn cycle_sort(&mut self) {
         self.cfg.sort = match self.cfg.sort {
@@ -587,5 +721,32 @@ impl App {
             crate::settings::on_off(self.cfg.show_hidden),
             crate::settings::on_off(self.cfg.exes_only)
         )
+    }
+}
+
+/// 압축 파일의 기본 이름 — 첫 항목의 확장자를 뗀 이름에 .zip 을 붙인다.
+fn default_zip_name(sources: &[PathBuf]) -> String {
+    let first = sources
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "archive".to_string());
+    let stem = Path::new(&first)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(first);
+    format!("{stem}.zip")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_zip_name;
+
+    #[test]
+    fn zip_default_name_uses_first_item_stem() {
+        let paths = vec!["/tmp/보고서_최종본.txt".into(), "/tmp/other.doc".into()];
+        assert_eq!(default_zip_name(&paths), "보고서_최종본.zip");
+        assert_eq!(default_zip_name(&["/tmp/photos".into()]), "photos.zip");
     }
 }
