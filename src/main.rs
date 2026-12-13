@@ -408,7 +408,7 @@ Main keys:
   Enter open/run    Space mark    Ctrl-Right/Left columns
   Tab   toggle folder   Shift-F select folder (NCD pick)
   F2 view (fixed)   Ctrl-V view   Ctrl-F find files below (Esc menu)
-  Shift-N/E/S/T sort   Shift-Z/A/G/L shows   Shift-- reverse   Shift-R refresh
+  Shift-N/E/S/T sort   Shift-Z/A/G/L shows   Shift-- reverse   Alt-R refresh
   Ctrl-A select all  Ctrl-Z compress to zip  Ctrl-E extract archive
   Alt-F recent finds (last 10)   Ctrl-F find files
   Ctrl-C copy       Ctrl-M move (Ctrl-W fallback)

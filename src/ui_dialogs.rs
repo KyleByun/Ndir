@@ -1315,7 +1315,7 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-S            Cycle sort: Name > Ext > Size > Date".to_string(),
         "  Shift-N/E/S/T     Sort by name/ext/size/date (no sorting: F12 > View)".to_string(),
         "  Shift--           Ascending/descending".to_string(),
-        "  Shift-R           Refresh this folder (also Ctrl-Shift-R)".to_string(),
+        "  Alt-R             Refresh this folder (also Ctrl-Shift-R)".to_string(),
         "  Shift-Z           Show hidden files".to_string(),
         "  Shift-A           Hidden + attributes".to_string(),
         "  Shift-G           Executables only".to_string(),

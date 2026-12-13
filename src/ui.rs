@@ -281,7 +281,7 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         BarMod::Plain => String::new(),
         BarMod::Shift => " [SHIFT]".to_string(),
         BarMod::Ctrl => " [CTRL]".to_string(),
-        BarMod::Alt => " [ALT] Alt-F find history   Ctrl-F1..F9 run hotkeys".to_string(),
+        BarMod::Alt => " [ALT] Alt-F find history   Alt-R refresh   Ctrl-F1..F9 hotkeys".to_string(),
     };
     if !tag.is_empty() {
         let style = Style::default()

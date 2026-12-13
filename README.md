@@ -181,7 +181,7 @@ ndir --help          # short key reference
 | `Shift+Z` / `Shift+A` | show hidden files / show hidden + attributes |
 | `Shift+G` / `Shift+L` | executables only / lowercase names |
 | `Shift+-` | reverse the sort order |
-| `Shift+R` | refresh this folder (also `Ctrl+Shift+R`) |
+| `Alt+R` | refresh this folder (also `Ctrl+Shift+R`) |
 | `Ctrl+A` | select / deselect all |
 | `?` | live filter (type to narrow, `Esc` clears) |
 | `/` | run a shell command, result in a popup |
@@ -484,7 +484,7 @@ ndir --help          # 간단한 키 안내
 | `Shift+Z` / `Shift+A` | 숨김 파일 표시 / 숨김 + 속성 표시 |
 | `Shift+G` / `Shift+L` | 실행 파일만 / 소문자 표시 |
 | `Shift+-` | 정렬 순서 뒤집기 |
-| `Shift+R` | 현재 폴더 다시 읽기 (`Ctrl+Shift+R` 도 동작) |
+| `Alt+R` | 현재 폴더 다시 읽기 (`Ctrl+Shift+R` 도 동작) |
 | `Ctrl+A` | 전체 선택 / 해제 |
 | `?` | 실시간 필터 (입력하는 대로 좁혀지고 `Esc` 로 해제) |
 | `/` | 셸 명령 실행, 결과는 팝업으로 |

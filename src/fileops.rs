@@ -696,7 +696,7 @@ impl App {
         self.cfg.lowercase = !self.cfg.lowercase;
     }
 
-    /// Shift-R / Ctrl-Shift-R: 지금 폴더를 다시 읽는다(외부에서 바뀐 목록 반영).
+    /// Alt-R / Ctrl-Shift-R: 지금 폴더를 다시 읽는다(외부에서 바뀐 목록 반영).
     pub fn reload_view(&mut self) {
         self.refresh();
         self.status = format!("Refreshed: {}", self.cwd.display());

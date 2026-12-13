@@ -421,7 +421,7 @@ pub fn about_help(enhanced: bool, bar_switch: bool) -> Vec<String> {
         "  Shift-N/E/S/T  Sort by name/ext/size/date".to_string(),
         "  Shift-G     Executables only  Shift-L  Lowercase".to_string(),
         "  Shift--     Reverse order   Ctrl-A   Select all".to_string(),
-        "  Shift-R     Refresh folder (also Ctrl-Shift-R)".to_string(),
+        "  Alt-R       Refresh folder (also Ctrl-Shift-R)".to_string(),
         "  Ctrl-Z      Compress to .zip (name is editable)  Ctrl-E  Extract archive".to_string(),
         "  Alt-F       Find history (last 10), Enter runs one again".to_string(),
         "  Ctrl-BS     Previous dir    Ctrl-X  Quit".to_string(),

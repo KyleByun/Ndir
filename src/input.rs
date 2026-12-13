@@ -248,11 +248,15 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        // Alt+글자: 지금은 Alt-F(찾기 기록)만 쓴다. 다른 Alt 조합은 무시한다.
+        // Alt+글자: Alt-F = 찾기 기록, Alt-R = 새로 읽기. 다른 Alt 조합은 무시한다.
         if alt {
             if let KeyCode::Char(c) = key.code {
-                if c.eq_ignore_ascii_case(&'f') && !ctrl {
-                    self.open_find_history();
+                if !ctrl {
+                    if c.eq_ignore_ascii_case(&'f') {
+                        self.open_find_history();
+                    } else if c.eq_ignore_ascii_case(&'r') {
+                        self.reload_view();
+                    }
                 }
             }
             return;

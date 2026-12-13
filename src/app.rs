@@ -190,7 +190,7 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
             (MenuAction::Parent, "Parent dir (.)"),
             (MenuAction::Root, "Root (backslash)"),
             (MenuAction::PrevDir, "Previous dir (Ctrl-BS)"),
-            (MenuAction::Refresh, "Refresh (F5)"),
+            (MenuAction::Refresh, "Refresh (Alt-R)"),
         ],
     ),
     (
@@ -1049,14 +1049,14 @@ mod tests {
     }
 
     #[test]
-    fn shift_r_and_ctrl_shift_r_refresh_the_folder() {
+    fn alt_r_and_ctrl_shift_r_refresh_the_folder() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = demo_app("refresh");
         // 다른 곳에서 파일이 생긴 상황을 만든다.
         std::fs::write(app.cwd.join("new.txt"), "x").unwrap();
         app.status.clear();
-        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::SHIFT));
-        assert!(app.status.starts_with("Refreshed"), "Shift-R = 새로 읽기: {}", app.status);
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT));
+        assert!(app.status.starts_with("Refreshed"), "Alt-R = 새로 읽기: {}", app.status);
         assert!(
             app.view.iter().any(|i| app.all[*i].name == "new.txt"),
             "새 파일이 목록에 들어와야 한다"
