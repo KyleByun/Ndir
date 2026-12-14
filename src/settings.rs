@@ -71,7 +71,7 @@ impl DisplayItem {
             DisplayItem::DirsFirst => "Directories first",
             DisplayItem::ConfirmDelete => "Confirm delete",
             DisplayItem::DeleteToTrash => "Delete to Trash",
-            DisplayItem::BarModifierSwitch => "Bar follows Ctrl/Shift",
+            DisplayItem::BarModifierSwitch => "Bar shows held Ctrl/Shift",
         }
     }
 
@@ -279,9 +279,37 @@ pub struct SettingsState {
     pub pane: SettingsPane,
     pub color_pick: Option<(ColorTarget, usize)>,
     pub status: String,
+    /// 상태 메시지를 언제까지 보여 줄지(지나면 안내문으로 돌아간다).
+    pub status_until: Option<std::time::Instant>,
 }
 
+/// 설정 창 상태 메시지를 보여 주는 시간(초).
+const STATUS_SECONDS: u64 = 4;
+
 impl SettingsState {
+    /// 상태 메시지를 띄운다(몇 초 뒤 사라지고 안내문이 돌아온다).
+    pub fn set_status(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_until = Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(STATUS_SECONDS),
+        );
+    }
+
+    /// 지금 보여 줄 상태 메시지 — 만료됐으면 지우고 None.
+    pub fn active_status(&mut self) -> Option<&str> {
+        if self.status.is_empty() {
+            return None;
+        }
+        if let Some(until) = self.status_until {
+            if std::time::Instant::now() >= until {
+                self.status.clear();
+                self.status_until = None;
+                return None;
+            }
+        }
+        Some(&self.status)
+    }
+
     pub fn new() -> SettingsState {
         SettingsState {
             tab: 0,
@@ -289,6 +317,7 @@ impl SettingsState {
             pane: SettingsPane::Menu,
             color_pick: None,
             status: String::new(),
+            status_until: None,
         }
     }
 
@@ -385,12 +414,34 @@ pub fn font_help() -> Vec<String> {
     ]
 }
 
-pub fn about_help(enhanced: bool, bar_switch: bool) -> Vec<String> {
-    let nav_line = if cfg!(target_os = "macos") {
-        "  Shift-F1    Settings (fixed)  F10 NCD  Ctrl-Q QCD  Ctrl-O Menu".to_string()
-    } else {
-        "  Shift-F1    Settings (fixed)  F10 NCD  F11 QCD  F12 Menu".to_string()
-    };
+/// About 창에 적는 저자 정보.
+pub const AUTHOR_NAME: &str = "Kyle Byun";
+pub const AUTHOR_EMAIL: &str = "byunhy69@gmail.com";
+pub const AUTHOR_SITE: &str = "https://geeknnerd.com/";
+pub const AUTHOR_GITHUB: &str = "https://github.com/KyleByun/Ndir";
+
+/// About 본문에서 클릭할 수 있는 줄을 찾는다 — (줄 번호, 열 URL).
+/// 주소는 `https://…` 그대로, 전자우편은 `mailto:` 로 연다.
+pub fn about_links(lines: &[String]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        for token in line.split_whitespace() {
+            let t = token.trim_matches(|c: char| "<>()[],;".contains(c));
+            if t.starts_with("https://") || t.starts_with("http://") {
+                out.push((i, t.to_string()));
+                break;
+            }
+            if t == AUTHOR_EMAIL {
+                out.push((i, format!("mailto:{t}")));
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn about_help(enhanced: bool, bar_switch: bool, saw_modifier: bool) -> Vec<String> {
+    // 단축키 목록은 F1 Help 에 있다 — 여기서는 중복을 피하고 프로그램 정보만 적는다.
     vec![
         format!(
             "Ndir {}  (build {})",
@@ -399,41 +450,27 @@ pub fn about_help(enhanced: bool, bar_switch: bool) -> Vec<String> {
         ),
         "Mdir-style terminal file manager (Rust + ratatui)".to_string(),
         String::new(),
-        format!("Config file: {} (theme + hotkeys + recent + QCD)", Config::path().display()),
+        "Author".to_string(),
+        format!("  {AUTHOR_NAME} <{AUTHOR_EMAIL}>"),
+        format!("  Homepage   {AUTHOR_SITE}"),
+        format!("  GitHub     {AUTHOR_GITHUB}"),
+        String::new(),
+        format!("Config file: {}", Config::path().display()),
+        "  theme + hotkeys + recent + QCD + find history".to_string(),
         format!(
-            "Modifier bar: {}  (terminal protocol: {}, Ctrl/Shift switch: {})",
-            if enhanced && bar_switch { "active" } else { "unavailable" },
+            "Modifier bar: {}  (protocol: {}, bare Ctrl/Shift events: {})",
+            if enhanced && bar_switch { "on" } else { "off" },
             if enhanced { "kitty" } else { "legacy" },
-            if bar_switch { "on" } else { "off" }
+            if !enhanced || !bar_switch {
+                "off"
+            } else if saw_modifier {
+                "seen"
+            } else {
+                "not seen yet"
+            }
         ),
         String::new(),
-        "Main shortcuts".to_string(),
-        "  Enter       Open dir / run / view archive".to_string(),
-        "  Space       Mark file (tag)".to_string(),
-        "  Tab         Jump between the current folder and the picked one".to_string(),
-        "  Shift-F     Select folder (NCD tree, Enter moves there)".to_string(),
-        "  Ctrl+Right/Left  More/fewer columns (2-4)".to_string(),
-        "  Ctrl-C      Copy            Ctrl-M  Move".to_string(),
-        "  Ctrl-R      Rename          Ctrl-D  Trash (Shift-Del: delete now)".to_string(),
-        "  Ctrl-V      View            Ctrl-F  Find files (name/text)".to_string(),
-        "  Shift-A     Hidden+attrs    Shift-Z  Hidden files".to_string(),
-        "  Ctrl-S      Cycle sort Name>Ext>Size>Date".to_string(),
-        "  Shift-N/E/S/T  Sort by name/ext/size/date".to_string(),
-        "  Shift-G     Executables only  Shift-L  Lowercase".to_string(),
-        "  Shift--     Reverse order   Ctrl-A   Select all".to_string(),
-        "  Alt-R       Refresh folder (also Ctrl-Shift-R)".to_string(),
-        "  Ctrl-Z      Compress to .zip (name is editable)  Ctrl-E  Extract archive".to_string(),
-        "  Alt-F       Find history (last 10), Enter runs one again".to_string(),
-        "  Ctrl-BS     Previous dir    Ctrl-X  Quit".to_string(),
-        "  F1-F9, Shift-F1-F9, Ctrl-F1-F9  Run hotkey".to_string(),
-        "  Hold Ctrl/Shift  Top bar shows that set".to_string(),
-        nav_line,
-        "  /           Run command     ?   Filter".to_string(),
-        "  Letter key  Jump to file starting with that letter (lowercase)".to_string(),
-        "  Esc         Open the menu (Exit > Quit asks first)".to_string(),
-        "  Settings    Left/Right switch pane, Up/Down move, Enter change".to_string(),
-        "  NCD         F3 next drive, 2+ drives are listed at the top".to_string(),
-        "  F2          Viewer (fixed) - text lines or hex dump".to_string(),
-        "  Ctrl-F      In the viewer: search, F3 next, F4 previous".to_string(),
+        "Keys and commands: F1 Help, F12 Menu > Help".to_string(),
+        "This window: click a coloured line to open it, Esc closes".to_string(),
     ]
 }

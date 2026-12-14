@@ -70,7 +70,11 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
 
 **Screen**
 
-- Hotkey bar, Path bar, file list, status bar and action bar — the classic Mdir layout
+- Hotkey bar, Path bar, file list, status bar and action bar — the classic Mdir layout.
+  The bottom bar writes the chord once (`Ctrl`) and highlights the key letter inside the
+  action word — `Ctrl Copy`, `Ctrl Move`; keys that are not in the word (`Ctrl Z` for
+  compress) stay in front. The letters are yellow, and turn **red while `Ctrl` is held**
+  (in terminals that report a bare `Ctrl` press)
 - **2 to 4 columns** of the same directory (`Ctrl+Right` / `Ctrl+Left`), flowing top to
   bottom like the original
 - Extension-based colors: directories red, executables green, batch/scripts yellow,
@@ -99,7 +103,11 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
   chosen folder
 - `Tab` **Folder toggle** — the first `Tab` opens the tree so you pick the partner
   folder, afterwards every `Tab` jumps back and forth between the two folders
-- `F11` **QCD** — ten quick-access directory slots
+- `F11` / `Ctrl+Q` **QCD** — ten quick-access directory slots. `a` saves the folder you
+  are in, `d` clears a slot, `Enter` jumps to a filled slot — and on an **empty** slot
+  `Enter` opens the NCD picker, where `Enter` stores the chosen folder in that slot
+  (no jump). `Up`/`Down` moves between slots, `Enter` jumps. The number keys jump
+  straight to a slot (`1`–`9`, `0` for slot ten); an empty slot opens the picker
 - `F12` **Menu** — the same operations as a menu, with check marks showing current state
 
 ![NCD directory tree](docs/screenshot-2.png)
@@ -110,12 +118,39 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
   pressing an empty slot opens a prompt to type one
 - Command variables: `%F` selected file, `%D` current directory (shell-quoted),
   `%f` / `%d` the same without quoting
-- The top bar switches to the `Shift` or `Ctrl` set while a modifier is held, with a
-  fallback for terminals that do not report bare modifier keys
+- The function-key bar paints `F3`–`F9` and `Setup` as white cells with black text, divided
+  by a thin `│` one column wide; `F1`/`F2` keep the theme look. `F10`–`F12` are not repeated
+  there because the bottom action bar already shows NCD / QCD / Menu
+- The top bar switches to the `Shift` or `Ctrl` set while a modifier is held — only in
+  terminals that actually report a bare `Shift`/`Ctrl` press (kitty protocol). Terminals
+  that never send it (Ghostty, for example) leave the bar on the plain set, so nothing
+  ever changes behind your back. The `[CTRL]` / `[SHIFT]` badge marks the chord once on
+  the left, so the keys read `F1`…`F9` (not `C-F1`), and the badge clears as soon as the
+  chord is used (`Ctrl-N`), so it never lingers after you let go
 - Kitty keyboard protocol is used when available and released while an external program
   (editor, pager) runs
 
 ![Copy destination picker](docs/screenshot-3.png)
+
+## Version rule
+
+`MAJOR.MINOR.PATCH` (for example `0.10.1`):
+
+| digit | goes up when | how |
+| --- | --- | --- |
+| `MAJOR` | you decide | `scripts/bump_version.sh major` (manual, never automatic) |
+| `MINOR` | every push to GitHub | `scripts/pre-push` bumps it, commits it and pushes that commit |
+| `PATCH` | every build that compiles a new binary | `build.rs` counts `.buildnum`; it restarts at 1 when the middle digit changes |
+
+- Install the hook once per clone: `./scripts/install_hooks.sh`. `.git/hooks` is not
+  versioned, so a fresh clone needs it. `scripts/pre-push` is the tracked copy.
+- The hook commits only `Cargo.toml`/`Cargo.lock` and pushes the bumped commit itself.
+  Git picks the refspec before running the hook, so the plain push is superseded — the
+  `failed to push` line it prints afterwards is expected and harmless.
+- `cargo build` with nothing changed reuses the cache and produces no new binary, so the
+  patch stays the same; that is not a build. `scripts/build_release.sh` touches `build.rs`
+  before each target so every shipped binary gets a fresh number.
+- `scripts/bump_version.sh show` prints the current version.
 
 ## Build
 
@@ -178,7 +213,7 @@ ndir --help          # short key reference
 | `Ctrl+Right` / `Ctrl+Left` | more / fewer columns (2–4) |
 | `Ctrl+S` | cycle sort: Name → Ext → Size → Date |
 | `Shift+N` / `E` / `S` / `T` | sort by name / ext / size / date |
-| `Shift+Z` / `Shift+A` | show hidden files / show hidden + attributes |
+| `.` / `Shift+Z` / `Shift+A` | toggle hidden files (off by default) / show hidden + attributes |
 | `Shift+G` / `Shift+L` | executables only / lowercase names |
 | `Shift+-` | reverse the sort order |
 | `Alt+R` | refresh this folder (also `Ctrl+Shift+R`) |
@@ -194,6 +229,8 @@ ndir --help          # short key reference
 | `Ctrl+C` | copy to a chosen directory |
 | `Ctrl+M` | move (`Ctrl+W` where the terminal cannot distinguish it) |
 | `Ctrl+R` | rename |
+| `Ctrl+N` | new folder (type a name, `Enter`) |
+| `Ctrl+T` | new empty file (type a name, `Enter`) |
 | `Ctrl+D` / `Del` | move to trash |
 | `Shift+Del` | delete permanently, no confirmation |
 | `Ctrl+V` | view |
@@ -203,6 +240,30 @@ ndir --help          # short key reference
 | `Ctrl+Backspace` | previous directory |
 | `Ctrl+X` | quit |
 
+### Copy progress
+
+Copy, move and delete run in a popup with a progress bar. **The bar is measured in
+bytes, not in files**, so one 1.9 GB file among ten small ones immediately shows how much
+of that file is already written (`784M / 3.8G (1/11 files)`), instead of sitting at 90 %
+until the end. Files are copied in 1 MiB chunks with the progress refreshed several times
+a second, `Esc` cancels mid-file, and permissions are preserved. Tasks that have no
+useful size (moving to the trash, compressing) fall back to an item count.
+
+### Choosing a destination folder
+
+`Ctrl+C` (copy), `Ctrl+M` (move) and `Ctrl+E` / `e` (extract) open the destination
+picker. It has two parts:
+
+- **Top — folder tree** (same shape and keys as NCD): `Up`/`Down` move, `Right` expands a
+  folder, `Left` collapses it or goes to the parent, `Home` jumps to the drives, letters
+  jump to a folder. `Enter` accepts the highlighted folder.
+- **Bottom — `Target:` line**: press `Tab` to move the focus there and type any path
+  (`~`, relative or absolute). `Enter` uses the typed path.
+- Typing does nothing while the tree has the focus, so the destination cannot change by
+  accident; when `Target:` is empty it shows the folder `Enter` would use in gray.
+- `Tab` switches between the two, `Esc` cancels (`Ctrl+E` returns to the file list,
+  extract-from-archive returns to the archive listing).
+
 ### Windows and dialogs
 
 | Key | Action |
@@ -211,13 +272,42 @@ ndir --help          # short key reference
 | `Shift+F` | select folder (NCD pick mode) |
 | `Tab` | jump between the current folder and the picked one |
 | `F10` | NCD directory tree |
-| `F11` | QCD quick directory slots |
+| `F11` / `Ctrl+Q` | QCD quick directory slots |
 | `F12` | menu |
 | `F1` | help |
 
+`.` toggles hidden entries **separately** for the file list and for the folder tree —
+flipping it in one leaves the other unchanged (`h` stays free for jump-to-letter).
+Copying writes to a freshly created temporary file next to the target and only swaps it
+in when the whole file arrived, so cancelling (`Esc`) or a write error never truncates an
+existing destination nor leaves a partial file behind. A folder sitting where the new file
+should go is never deleted — the copy fails with the reason instead; when the overwrite is
+wanted, the old file is kept aside under a unique backup name and only removed once every
+byte arrived, so a failure or cancel puts it back. A move deletes the source only when the
+copy finished without a single error (an unreadable sub-folder keeps the source), and an
+overwrite you approved is not asked again when the move falls back to copying. Moving keeps the same
+guarantee: `rename` replaces the old entry atomically, and when it has to fall back to a
+copy (another filesystem) the old entry survives until the new one is complete. Failures
+are reported as `Copy failed: …` with the first few reasons, not as a cancel.
+
+The NCD window covers 85% of the screen in both directions. Windows that exist to pick
+a *destination* (copy, move, extract, registering a QCD slot) open next to the cursor
+instead: if the highlighted row sits in the upper half the tree grows downward from it,
+otherwise it grows upward, so the list you came from stays visible. Width stays at 85%.
+
 Inside NCD: `Up`/`Down` move, `Left` collapse or go to parent, `Right` expand,
-`Enter` jump, `F2` rescan, `F3` change drive, `F6` rename, `F7` mkdir, `F8` delete
-(`Shift+F8` permanent), `F9` directory size. When the machine has two or more drives
+`Enter` jump, `.` show hidden folders, `F2` rescan, `F3` change drive, `F6` rename, `F7` mkdir, `F8` delete
+(`Shift+F8` permanent), `F9` directory size. `F9` runs in the background (the window keeps
+responding even on `/`; `Esc` cancels) and shows a progress bar on the bottom line — bar,
+percent, elapsed time and folder count, so you can decide whether to wait — and walks the
+whole subtree in one pass, recording
+the size of **every folder inside it** (not only the one you picked), so expanding
+a sub-folder shows its size too. Results go to `ncd_sizes.json` next to `config.json`, and
+each row shows its size at the right edge (`1.5M`); the saved sizes appear as soon as NCD
+opens, and pressing `F9` again re-measures. Measuring is I/O-bound and fast (20 000 files in about 40 ms): the walker
+uses `d_type` and skips symlinks, the index is a tab-separated file loaded once into
+memory at start-up (later NCD opens do no file I/O at all), and it is rewritten through a
+temp file plus rename so a crash never leaves it half-written. When the machine has two or more drives
 each drive is a top-level row (`Home` jumps to them); in pick mode (`Shift+F`, `Tab`)
 `Enter` moves to the selected folder and `Esc` cancels.
 
@@ -296,12 +386,23 @@ Windows and macOS use the platform config directory.
   keyboard protocol; `Ctrl+W` always works for move.
 - On macOS, `F11`/`F12` are system volume keys, so `Ctrl+Q` opens QCD and `Ctrl+O` opens
   the menu. The top and bottom bars show `C-Q` / `C-O` for that reason.
-- Some terminals (Ghostty, for instance) never deliver a bare `Shift`/`Ctrl` press, so the
-  bar switches on key combinations instead of on the modifier alone.
+- Some terminals (Ghostty, for instance) never deliver a bare `Shift`/`Ctrl` press. The
+  bar then stays on the plain set; it does **not** guess from key combinations
+  (that guess was removed because it changed the bar on ordinary Ctrl shortcuts).
 - Tested on Linux (Wayland, Ghostty). Windows and macOS are cross-checked by
   `cargo check` only — the code paths exist but are unverified in a real session.
 - A terminal font whose Hangul glyphs are exactly twice as wide as the Latin ones
   (D2Coding, for example) keeps columns aligned; see `docs/` notes in the commit log.
+
+## Author
+
+**Kyle Byun** — <byunhy69@gmail.com>
+
+- Homepage: <https://geeknnerd.com/>
+- GitHub: <https://github.com/KyleByun/Ndir>
+
+`About` inside Ndir lists the same information — click a highlighted line to open it (the
+window stays open).
 
 ## License
 
@@ -377,7 +478,11 @@ cargo build --release && ./target/release/ndir --install
 
 **화면**
 
-- 기능키 바, Path 바, 파일 목록, 상태줄, 액션 바로 이어지는 Mdir식 레이아웃
+- 기능키 바, Path 바, 파일 목록, 상태줄, 액션 바로 이어지는 Mdir식 레이아웃.
+  하단 바는 조합키를 한 번만 쓰고(`Ctrl`) 동작 이름 안의 핫키 글자를 강조합니다 —
+  `Ctrl Copy`, `Ctrl Move`. 이름에 없는 키(압축 `Z` 등)는 앞에 붙습니다. 핫키 글자는
+  노란색이고, **`Ctrl` 을 누르고 있으면 붉은색**으로 바뀝니다(단독 `Ctrl` 입력을 보내는
+  터미널에서만)
 - 한 디렉토리를 **2~4칸**으로 나눠 위에서 아래로 흐르게 표시 (`Ctrl+→` / `Ctrl+←`)
 - 확장자별 색상 — 디렉토리 빨강, 실행 파일 초록, 배치/스크립트 노랑, 압축 자주,
   이미지 하늘, 소스 파랑
@@ -403,7 +508,11 @@ cargo build --release && ./target/release/ndir --install
 - `Shift+F` **폴더 선택** — 같은 트리를 선택 모드로 열어 `Enter` 로 그 폴더로 이동
 - `Tab` **폴더 토글** — 처음 누르면 트리가 열려 짝이 될 폴더를 고르고, 그 다음부터는
   `Tab` 한 번에 두 폴더 사이를 오갑니다
-- `F11` **QCD** — 자주 쓰는 디렉토리 10개를 지정해 두고 바로 이동
+- `F11` / `Ctrl+Q` **QCD** — 자주 쓰는 디렉토리 10개를 지정해 두고 바로 이동.
+  `a` 는 지금 폴더를 그 칸에 지정, `d` 는 칸을 지움. 폴더가 있는 칸에서 `Enter` 는 그리로
+  이동하고, **비어 있는 칸**에서 `Enter` 를 누르면 NCD 가 열려 폴더를 고르면 그 칸에
+  저장됩니다(이동하지 않음). `↑`/`↓` 로 칸을 옮기고 `Enter` 로 이동.
+  숫자 키로도 바로 갈 수 있습니다(`1`~`9`, 10번은 `0`) — 비어 있으면 폴더 선택이 열립니다
 - `F12` **메뉴** — 같은 기능을 메뉴로. 현재 상태가 `[x]` 로 표시됩니다
 
 ![NCD 디렉토리 트리](docs/screenshot-2.png)
@@ -414,12 +523,60 @@ cargo build --release && ./target/release/ndir --install
   비어 있는 자리를 누르면 바로 입력창이 열려 등록할 수 있습니다
 - 명령 안에서 `%F`(선택한 파일), `%D`(현재 디렉토리)는 셸 인용까지 붙여 치환되고,
   `%f` / `%d` 는 인용 없이 치환됩니다
-- `Shift` 나 `Ctrl` 을 누르고 있는 동안 상단 바가 그 조합의 등록 목록으로 바뀝니다
-  (단독 modifier 를 보내지 않는 터미널에서는 조합키로 동작)
+- 상단 기능키 바는 `F3`~`F9` 와 `Setup` 만 **흰 바탕 + 검은 글씨** 칸으로 칠하고, 칸 사이는
+  **얇은 `│` 한 칸**으로 나눕니다. `F1`·`F2` 는 테마 색 그대로이고, `F10`~`F12` 는 하단 액션
+  바에 이미 있어 상단에서 뺐습니다
+- `Shift` 나 `Ctrl` 을 누르고 있는 동안 상단 바가 그 조합의 등록 목록으로 바뀝니다.
+  단, **단독 modifier 입력을 실제로 보내 주는 터미널**(키티 프로토콜)에서만입니다.
+  보내지 않는 터미널(Ghostty 등)에서는 기본 목록 그대로 있습니다. 조합은 왼쪽
+  `[CTRL]`/`[SHIFT]` 배지로 한 번만 알려 주므로 키는 `C-F1` 대신 `F1` 로 표시되고,
+  조합키를 실제로 쓰면(`Ctrl-N`) 배지가 바로 사라져 손을 뗀 뒤에도 남지 않습니다
 - 외부 편집기를 실행하는 동안에는 키티 키보드 프로토콜을 잠시 해제해, nano 같은
   프로그램에서 `Ctrl+X` 가 깨지지 않습니다
 
 ![복사 대상 선택](docs/screenshot-3.png)
+
+**복사 진행률**
+
+복사·이동·삭제는 진행 창에서 막대로 보여 줍니다. **막대는 파일 갯수가 아니라 용량 기준**이라,
+작은 파일 9개에 1.9GB 파일 하나가 섞여 있어도 그 파일이 쓰이는 동안
+`784M / 3.8G (1/11 files)` 처럼 실제로 옮긴 양이 계속 올라갑니다(예전처럼 90%에서 멈춰
+있지 않습니다). 파일은 1MiB 씩 나눠 복사하며 진행률을 초당 여러 번 갱신하고, `Esc` 로
+복사 도중에 취소할 수 있으며, 파일 권한도 그대로 옮깁니다. 용량을 셀 수 없는 작업
+(휴지통 이동, 압축)은 항목 갯수로 표시합니다.
+
+**대상 폴더 고르기**
+
+`Ctrl+C`(복사)·`Ctrl+M`(이동)·`Ctrl+E`/`e`(압축 풀기)에서 열리는 창은 두 부분입니다.
+
+- **위 — 폴더 트리**: NCD 와 같은 모양·조작입니다. `↑`/`↓` 이동, `→` 펼치기,
+  `←` 접기·부모로, `Home` 드라이브 목록, 글자키 빨리찾기. `Enter` 는 지금 폴더로 시작합니다.
+- **아래 — `Target:` 줄**: `Tab` 으로 포커스를 옮긴 뒤 경로(`~`, 상대, 절대)를 입력하고
+  `Enter` 를 누르면 그 경로로 시작합니다.
+- 트리에 포커스가 있는 동안에는 글자를 눌러도 `Target` 이 바뀌지 않습니다. `Target` 이
+  비어 있으면 `Enter` 가 쓸 폴더를 회색으로 보여 줍니다.
+- `Tab` 으로 두 곳을 오가고, `Esc` 는 취소입니다(목록에서 연 경우 목록으로, 압축 내용에서
+  연 경우 그 화면으로 돌아갑니다).
+
+## 버전 규칙
+
+`MAJOR.MINOR.PATCH` (예: `0.10.1`):
+
+| 자리 | 언제 오르나 | 방법 |
+| --- | --- | --- |
+| `MAJOR` | 사람이 정할 때 | `scripts/bump_version.sh major` (수동, 자동 증가 없음) |
+| `MINOR` | **GitHub 에 push 할 때마다** | `scripts/pre-push` 가 올리고, 커밋하고, 그 커밋을 직접 push |
+| `PATCH` | **새 바이너리가 컴파일될 때마다** | `build.rs` 가 `.buildnum` 으로 셈. 가운데 자리가 바뀌면 1 부터 |
+
+- 훅은 클론마다 한 번 설치합니다: `./scripts/install_hooks.sh`. `.git/hooks` 는 저장소에
+  들어가지 않으므로 새로 클론하면 필요합니다(추적되는 원본은 `scripts/pre-push`).
+- 훅은 `Cargo.toml`/`Cargo.lock` 만 커밋하고 **올린 커밋을 직접 push** 합니다. Git 은 훅을
+  부르기 전에 보낼 커밋을 정해 두므로 원래 push 는 대체되며, 뒤에 찍히는
+  `failed to push` 는 정상입니다(이미 원격에 반영됨).
+- 바뀐 것이 없는데 `cargo build` 를 다시 실행하면 캐시를 쓰므로 새 바이너리가 아닙니다 —
+  패치 번호도 그대로인 것이 맞습니다. 릴리스는 `scripts/build_release.sh` 를 쓰면 타깃마다
+  `build.rs` 를 건드려 항상 새 번호를 받습니다.
+- `scripts/bump_version.sh show` 로 지금 버전을 볼 수 있습니다.
 
 ## 빌드
 
@@ -481,7 +638,7 @@ ndir --help          # 간단한 키 안내
 | `Ctrl+→` / `Ctrl+←` | 칸 수 늘리기 / 줄이기 (2~4) |
 | `Ctrl+S` | 정렬 순환: 이름 → 확장자 → 크기 → 날짜 |
 | `Shift+N` / `E` / `S` / `T` | 이름 / 확장자 / 크기 / 날짜로 정렬 |
-| `Shift+Z` / `Shift+A` | 숨김 파일 표시 / 숨김 + 속성 표시 |
+| `h` / `Shift+Z` / `Shift+A` | 숨김 항목 표시 토글(기본은 숨김) / 숨김 + 속성 표시 |
 | `Shift+G` / `Shift+L` | 실행 파일만 / 소문자 표시 |
 | `Shift+-` | 정렬 순서 뒤집기 |
 | `Alt+R` | 현재 폴더 다시 읽기 (`Ctrl+Shift+R` 도 동작) |
@@ -497,6 +654,8 @@ ndir --help          # 간단한 키 안내
 | `Ctrl+C` | 복사 |
 | `Ctrl+M` | 이동 (`Ctrl+W` 는 어느 터미널에서나 동작) |
 | `Ctrl+R` | 이름 변경 |
+| `Ctrl+N` | 새 폴더 (이름 입력 후 `Enter`) |
+| `Ctrl+T` | 새 빈 파일 (이름 입력 후 `Enter`) |
 | `Ctrl+D` / `Del` | 휴지통으로 이동 |
 | `Shift+Del` | 확인 없이 즉시 영구 삭제 |
 | `Ctrl+V` | 보기 |
@@ -514,13 +673,36 @@ ndir --help          # 간단한 키 안내
 | `Shift+F` | 폴더 선택 (NCD 선택 모드) |
 | `Tab` | 현재 폴더와 선택해 둔 폴더를 오가기 |
 | `F10` | NCD 디렉토리 트리 |
-| `F11` | QCD 빠른 디렉토리 |
+| `F11` / `Ctrl+Q` | QCD 빠른 디렉토리 |
 | `F12` | 메뉴 |
 | `F1` | 도움말 |
 
+`.` 는 숨김 항목 표시를 **파일 목록과 폴더 트리에서 따로** 바꿉니다(한쪽을 바꿔도 다른
+쪽은 그대로, `h` 는 빨리찾기로 남습니다). 복사는 대상 옆에 **새로 만든** 임시 파일에 먼저
+쓰고 완주했을 때만 갈아 끼우므로, `Esc` 로 취소하거나 쓰기가 실패해도 기존 대상이 잘리지
+않고 부분 파일도 남지 않습니다. 대상 자리에 폴더가 있으면 그 폴더를 지우지 않고 이유를
+알려 실패합니다(덮어쓰기를 원하면 기존 파일을 고유한 백업 이름으로 옮겨 두었다가 모든
+바이트가 도착한 뒤에만 지우므로, 실패·취소 시 원래대로 돌아옵니다). 이동도 같습니다 — `rename` 은 원자적으로 갈아 끼우고, 다른 파일시스템이라
+복사로 넘어간 경우에는 새 내용이 완성될 때까지 기존 대상이 그대로 남습니다. 원본은
+오류 없이 다 복사됐을 때만 지우고(못 읽는 하위 폴더가 있으면 원본 유지), 이동에서
+승인한 덮어쓰기는 복사 경로로 넘어가도 다시 묻지 않습니다. 실패는
+`Copy cancelled` 가 아니라 `Copy failed: …` 와 원인 몇 줄로 보고됩니다.
+
+NCD 창은 화면의 상하·좌우 85% 를 차지합니다. 복사·이동·압축 풀기·QCD 칸 등록처럼
+**목적지 폴더를 고르는 창**은 커서 옆에 붙어 뜹니다 — 고른 줄이 화면 위쪽에 있으면 그
+아래로, 아래쪽에 있으면 그 위로 열려서 원래 목록이 가려지지 않습니다(좌우는 85% 그대로).
+
 NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `Enter` 이동,
-`F2` 다시 읽기, `F3` 드라이브 전환, `F6` 이름 변경, `F7` 생성, `F8` 삭제
-(`Shift+F8` 은 영구 삭제), `F9` 디렉토리 크기. 드라이브가 2개 이상이면 드라이브마다
+`.` 숨김 폴더 표시 토글(기본은 숨김, 하단 안내에 현재 상태가 나옵니다), `F2` 다시 읽기, `F3` 드라이브 전환, `F6` 이름 변경, `F7` 생성, `F8` 삭제
+(`Shift+F8` 은 영구 삭제), `F9` 디렉토리 크기. `F9` 는 **백그라운드**에서 재므로 `/` 처럼
+큰 트리에서도 화면이 멈추지 않고, 하단에 **진행 바**(막대·진행률·경과 시간·폴더 수)가 나와
+기다릴지 말지 판단할 수 있습니다. `Esc` 로 취소합니다. 고른 폴더의 하위 트리를
+**한 번의 순회**로 훑어 **그 안의 모든 폴더 크기**를 함께 잽니다(고른 폴더만이 아니라 하위 폴더도).
+결과는 `config.json` 옆의 `ncd_sizes.json` 에 저장되고, 줄 오른쪽 끝에 크기가 표시됩니다
+(`1.5M`). 그래서 하위 폴더를 펼치면 그 크기도 바로 보이고, NCD 를 다시 열어도 유지됩니다. 저장된 크기는 NCD 를 열 때 바로 표시되고, `F9` 를 다시 누르면 새로 잽니다.
+측정은 빠릅니다(파일 2만 개 약 40ms) — `d_type` 으로 종류를 읽고 심볼릭 링크는 건너뜁니다.
+인덱스는 탭 구분 파일로 시작할 때 한 번만 메모리에 읽어 두므로 이후 NCD 열기·펼치기는
+파일을 다시 읽지 않고, 저장은 임시 파일에 쓴 뒤 rename 해서 중간에 깨지지 않습니다. 드라이브가 2개 이상이면 드라이브마다
 최상단 항목이 생기고(`Home` 으로 바로 위로), 선택 모드(`Shift+F`, `Tab`)에서는
 `Enter` 가 그 폴더로 이동, `Esc` 가 취소입니다.
 
@@ -597,12 +779,22 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   않습니다. 이때는 `Ctrl+W` 로 이동하십시오.
 - macOS 에서는 `F11`/`F12` 가 시스템 볼륨 키라서 `Ctrl+Q` 가 QCD, `Ctrl+O` 가 메뉴를
   엽니다. 상·하단 바에 `C-Q` / `C-O` 로 표시됩니다.
-- Ghostty 처럼 modifier 단독 입력을 전달하지 않는 터미널에서는 상단 바가 조합키를 눌렀을
-  때 바뀝니다.
+- Ghostty 처럼 modifier 단독 입력을 전달하지 않는 터미널에서는 상단 바가 바뀌지 않습니다.
+  조합키로 추측해 바꾸던 동작은 오히려 혼동을 주어 없앴습니다.
 - 실행 검증은 리눅스(Wayland, Ghostty)에서 했습니다. 윈도우와 macOS 는 `cargo check`
   로만 확인했으므로 실제 세션에서의 동작은 아직 검증되지 않았습니다.
 - 한글 글리프 폭이 라틴 글자 폭의 정확히 2배인 고정폭 글꼴(D2Coding 등)을 쓰면 칸이
   어긋나지 않습니다. 폭이 1.84배 정도인 폰트는 한글만 간격이 어색해 보일 수 있습니다.
+
+## 만든 사람
+
+**Kyle Byun** — <byunhy69@gmail.com>
+
+- 홈페이지: <https://geeknnerd.com/>
+- GitHub: <https://github.com/KyleByun/Ndir>
+
+Ndir 안의 `About` 에도 같은 정보가 나오고, 색으로 표시된 줄을 클릭하면 열립니다(창은 그대로
+열려 있습니다).
 
 ## 라이선스
 

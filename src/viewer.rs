@@ -377,6 +377,8 @@ pub struct MessageState {
     pub title: String,
     pub lines: Vec<String>,
     pub top: usize,
+    /// 클릭하면 열리는 줄 — (줄 번호, 열 URL). 그 줄은 밑줄로 표시한다.
+    pub links: Vec<(usize, String)>,
 }
 
 impl MessageState {
@@ -385,7 +387,22 @@ impl MessageState {
             title: title.into(),
             lines: body.lines().map(|s| s.to_string()).collect(),
             top: 0,
+            links: Vec::new(),
         }
+    }
+
+    /// 줄에 링크를 붙인다(그 줄을 클릭하면 `url` 을 연다).
+    pub fn with_links(mut self, links: Vec<(usize, String)>) -> MessageState {
+        self.links = links;
+        self
+    }
+
+    /// 이 줄에 걸린 링크.
+    pub fn link_at(&self, line: usize) -> Option<&str> {
+        self.links
+            .iter()
+            .find(|(l, _)| *l == line)
+            .map(|(_, u)| u.as_str())
     }
 
     pub fn scroll(&mut self, delta: i32) {

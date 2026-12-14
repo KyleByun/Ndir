@@ -327,6 +327,9 @@ pub struct Config {
     pub columns: usize,
     #[serde(default)]
     pub show_hidden: bool,
+    /// 폴더 트리(NCD)의 숨김 표시 — 파일 목록과 따로 기억한다.
+    #[serde(default)]
+    pub ncd_show_hidden: bool,
     #[serde(default)]
     pub show_attrs: bool,
     #[serde(default)]
@@ -399,6 +402,7 @@ impl Default for Config {
             version: CONFIG_VERSION,
             columns: default_columns(),
             show_hidden: false,
+            ncd_show_hidden: false,
             show_attrs: false,
             lowercase: false,
             exes_only: false,

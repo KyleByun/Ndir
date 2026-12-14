@@ -218,11 +218,6 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     let t = &app.cfg.theme;
     let bg = color(t.fkey_bg);
     frame.render_widget(Paragraph::new("").style(Style::default().bg(bg)), area);
-    let key_style = Style::default()
-        .bg(color(t.fkey_fg))
-        .fg(color(ColorName::Black))
-        .add_modifier(Modifier::BOLD);
-    let name_style = Style::default().bg(bg).fg(color(t.fkey_fg));
     let mut x = area.x;
     let end = area.x + area.width;
     app.hits.fkeys.clear();
@@ -241,21 +236,11 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
                 };
                 items.push((format!("F{n}"), label, KeyHit::Plain(n)));
             }
-            items.push(("F10".into(), "NCD".into(), KeyHit::Mcd));
-            // 맥에서는 F11/F12 가 시스템 볼륨 키라서 Ctrl 조합으로 안내한다.
-            #[cfg(target_os = "macos")]
-            {
-                items.push(("C-Q".into(), "QCD".into(), KeyHit::Qcd));
-                items.push(("C-O".into(), "Menu".into(), KeyHit::Menu));
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                items.push(("F11".into(), "QCD".into(), KeyHit::Qcd));
-                items.push(("F12".into(), "Menu".into(), KeyHit::Menu));
-            }
+            // F10 NCD·F11 QCD·F12 Menu 는 하단 액션 바에 있어 상단에서는 뺀다.
             items.push(("S-F1".into(), "Setup".into(), KeyHit::Settings));
         }
         BarMod::Shift => {
+            // 왼쪽 [SHIFT] 배지가 조합을 알려 주므로 키 이름은 F1..F9 로만 쓴다.
             for n in 1..=9 {
                 let idx = crate::config::slot_index(crate::config::HotkeyKind::Shift, n);
                 let cmd = app.cfg.hotkeys.get(idx).cloned().unwrap_or_default();
@@ -264,14 +249,14 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
                 } else {
                     hotkey_label(&cmd)
                 };
-                items.push((format!("S-F{n}"), label, KeyHit::Shift(n)));
+                items.push((format!("F{n}"), label, KeyHit::Shift(n)));
             }
         }
         BarMod::Ctrl => {
             for n in 1..=9 {
                 let idx = crate::config::slot_index(crate::config::HotkeyKind::Ctrl, n);
                 let cmd = app.cfg.hotkeys.get(idx).cloned().unwrap_or_default();
-                items.push((format!("C-F{n}"), hotkey_label(&cmd), KeyHit::Ctrl(n)));
+                items.push((format!("F{n}"), hotkey_label(&cmd), KeyHit::Ctrl(n)));
             }
         }
         BarMod::Alt => {}
@@ -292,29 +277,91 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         x += tag.width() as u16 + 1;
     }
 
-    for (key, label, hit) in items {
+    // F1·F2 와 F10 이후(지정된 키)는 예전 그대로 — 키는 흰 블록 + 검은 글씨,
+    // 이름은 어두운 바탕 + 흰 글씨. F3~F9 만 흰 바탕 + 검은 글씨 칸으로 칠한다.
+    // 칸 사이 경계는 얇은 │ 한 줄만 둔다.
+    let key_style = Style::default()
+        .bg(color(t.fkey_fg))
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD);
+    let name_style = Style::default().bg(bg).fg(color(t.fkey_fg));
+    let cell_style = Style::default().bg(FKEY_CELL_BG).fg(Color::Black);
+    let cell_key = cell_style.add_modifier(Modifier::BOLD);
+    // 경계선은 오른쪽 칸 바탕 위에 그린다(흰 칸 앞이면 흰 바탕 + 검은 선).
+    let sep_style = |white: bool| {
+        if white {
+            Style::default().bg(FKEY_CELL_BG).fg(Color::Black)
+        } else {
+            Style::default().bg(bg).fg(Color::DarkGray)
+        }
+    };
+    for (i, (key, label, hit)) in items.into_iter().enumerate() {
         if x >= end {
             break;
         }
+        // F3~F9 와 Setup 은 흰 칸, F1·F2(지정된 핫키)는 테마 색 그대로 둔다.
+        // Setup 은 평소 맨 끝(S-F1), Shift 세트에서는 맨 앞(S-F1)에 온다.
+        let key_no = if i < 9 { i + 1 } else { 0 };
+        let white = label == "Setup" || (FKEY_CELL_FIRST..=FKEY_CELL_LAST).contains(&key_no);
         let kw = key.width() as u16;
         let label_w = label.width() as u16;
-        let total = kw + label_w + 2;
-        if x + total > end {
+        // 흰 칸은 글자 양옆을 한 칸씩 띄워 경계선에 붙지 않게 한다.
+        let total = if white { kw + label_w + 3 } else { kw + label_w + 2 };
+        // 첫 항목 앞에는 경계선을 넣지 않는다(바 시작).
+        let sep_w = u16::from(i > 0);
+        let need = sep_w + total;
+        if x + need > end {
             // 자리가 모자라면 마지막 항목은 키만 보여줘도 단축키는 알 수 있게 한다.
-            if x + kw + 1 <= end {
+            let short = sep_w + kw + 1;
+            if x + short <= end {
+                if sep_w > 0 {
+                    frame.buffer_mut().set_string(
+                        x,
+                        area.y,
+                        FKEY_CELL_SEP,
+                        sep_style(white),
+                    );
+                    x += sep_w;
+                }
+                let style = if white {
+                    Style::default().bg(FKEY_CELL_BG).fg(Color::Black)
+                } else {
+                    key_style
+                };
                 frame
                     .buffer_mut()
-                    .set_string(x, area.y, &format!("{key} "), key_style);
+                    .set_string(x, area.y, &format!("{key} "), style);
                 app.hits
                     .fkeys
                     .push((Rect::new(x, area.y, kw + 1, 1), hit));
             }
             break;
         }
-        frame.buffer_mut().set_string(x, area.y, &key, key_style);
-        frame
-            .buffer_mut()
-            .set_string(x + kw, area.y, &format!(" {label} "), name_style);
+        if sep_w > 0 {
+            frame
+                .buffer_mut()
+                .set_string(x, area.y, FKEY_CELL_SEP, sep_style(white));
+            x += sep_w;
+        }
+        if white {
+            // 칸 전체를 흰색으로 채운 뒤 글자를 얹는다(라벨 뒤 빈칸까지 같은 칸).
+            frame.render_widget(
+                Paragraph::new("").style(cell_style),
+                Rect::new(x, area.y, total, 1),
+            );
+            frame.buffer_mut().set_string(x + 1, area.y, &key, cell_key);
+            frame.buffer_mut().set_string(
+                x + 1 + kw,
+                area.y,
+                &format!(" {label} "),
+                cell_style,
+            );
+        } else {
+            frame.buffer_mut().set_string(x, area.y, &key, key_style);
+            frame
+                .buffer_mut()
+                .set_string(x + kw, area.y, &format!(" {label} "), name_style);
+        }
         let rect = Rect::new(x, area.y, total, 1);
         app.hits.fkeys.push((rect, hit));
         x += total;
@@ -391,6 +438,7 @@ fn draw_list(app: &mut App, frame: &mut Frame, area: Rect) {
         app.hits.list = area;
         app.hits.col_w = 0;
         app.hits.list_height = area.height;
+        app.hits.sel_row = None;
         return;
     }
     let cols = app.cols().max(1);
@@ -421,6 +469,10 @@ fn draw_list(app: &mut App, frame: &mut Frame, area: Rect) {
         let rect = Rect::new(x, area.y + row as u16, w, 1);
         let e = &app.all[app.view[idx]];
         let selected = idx == app.sel;
+        if selected {
+            // 팝업을 이 줄 위/아래에 붙일 수 있게 화면 위치를 남긴다.
+            app.hits.sel_row = Some(rect.y);
+        }
         let line = entry_line(app, e, w as usize, selected);
         frame.render_widget(Paragraph::new(line), rect);
     }
@@ -486,6 +538,18 @@ fn draw_status(app: &mut App, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), area);
 }
 
+/// 상단 기능키 바에서 F3~F9 에만 쓰는 칸 배경 — 흰 바탕에 검은 글씨.
+/// F1·F2 와 F10 이후(지정된 키)는 테마 색 그대로 둔다.
+const FKEY_CELL_BG: ratatui::style::Color = ratatui::style::Color::White;
+/// 흰 칸을 쓰는 기능키 번호 범위(포함). F1·F2 는 지정된 핫키라 테마 색 그대로 둔다.
+const FKEY_CELL_FIRST: usize = 3;
+const FKEY_CELL_LAST: usize = 9;
+/// 칸 사이 경계 — 한 칸 폭의 얇은 세로줄 글자(배경을 칠하면 굵어 보인다).
+const FKEY_CELL_SEP: &str = "│";
+
+/// 하단 액션 바 한 항목 — (동작, 핫키 글자, 표시 이름).
+/// 핫키 글자가 이름 안에 있으면 그 글자만 강조해 `Ctrl Copy` 처럼 보여 주고,
+/// 없으면 `Z Compress` 처럼 앞에 붙인다.
 const ACTIONS: &[(ActionHit, &str, &str)] = &[
     (ActionHit::Copy, "C", "Copy"),
     (ActionHit::Move, "M", "Move"),
@@ -497,39 +561,65 @@ const ACTIONS: &[(ActionHit, &str, &str)] = &[
     (ActionHit::Columns, "\u{2192}/\u{2190}", "Cols"),
 ];
 
+/// 이름 안에서 핫키 글자가 있는 자리(바이트 위치, 그 글자). 없으면 None.
+/// 예: ("Copy", "C") → Some((0,'C')), ("Compress", "Z") → None.
+fn mnemonic_pos(label: &str, key: &str) -> Option<(usize, char)> {
+    let mut chars = key.chars();
+    let k = chars.next()?;
+    if chars.next().is_some() || !k.is_ascii_alphabetic() {
+        return None;
+    }
+    label.char_indices().find(|(_, c)| c.eq_ignore_ascii_case(&k))
+}
+
 fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     let t = &app.cfg.theme;
     let bg = color(t.action_bg);
     let style = Style::default().bg(bg).fg(color(t.action_fg));
     frame.render_widget(Paragraph::new("").style(Style::default().bg(bg)), area);
-    let key_style = Style::default()
+    // 핫키 글자는 노란색, Ctrl 을 누르고 있으면 붉은색으로 바뀐다(지금 누르면 된다는 표시).
+    let hot_style = Style::default()
         .bg(bg)
-        .fg(color(t.action_key))
+        .fg(if app.bar_mod == BarMod::Ctrl {
+            Color::LightRed
+        } else {
+            color(t.action_key)
+        })
         .add_modifier(Modifier::BOLD);
     let mut x = area.x;
     let end = area.x + area.width;
     app.hits.actions.clear();
-    let lead = "Ctrl ";
+    // `Ctrl` 은 한 번만 쓰고, 각 항목의 핫키 글자로 조합을 나타낸다(`Ctrl Copy`).
+    let lead = "Ctrl";
     if area.width >= 20 {
         frame
             .buffer_mut()
-            .set_string(x, area.y, lead, key_style);
-        x += lead.width() as u16;
+            .set_string(x, area.y, lead, style.add_modifier(Modifier::BOLD));
+        x += lead.width() as u16 + 1;
     }
-    let hints: [(ActionHit, &str); 3] = [
-        (ActionHit::Mcd, "F10 NCD"),
-        #[cfg(target_os = "macos")]
-        (ActionHit::Qcd, "C-Q QCD"),
-        #[cfg(not(target_os = "macos"))]
-        (ActionHit::Qcd, "F11 QCD"),
-        #[cfg(target_os = "macos")]
-        (ActionHit::Menu, "C-O Menu"),
-        #[cfg(not(target_os = "macos"))]
-        (ActionHit::Menu, "F12 Menu"),
+    // 오른쪽: 숨김 표시 토글 + NCD/QCD/Menu. QCD 는 F11 로만 안내한다(Ctrl-Q 는 메뉴에 있다).
+    #[cfg(target_os = "macos")]
+    let qcd = ("C-Q", "QCD");
+    #[cfg(not(target_os = "macos"))]
+    let qcd = ("F11", "QCD");
+    #[cfg(target_os = "macos")]
+    let menu = ("C-O", "Menu");
+    #[cfg(not(target_os = "macos"))]
+    let menu = ("F12", "Menu");
+    let hidden_label = if app.cfg.show_hidden {
+        "[Hidden]"
+    } else {
+        "Hidden"
+    };
+    let hints: [(ActionHit, &str, &str); 4] = [
+        (ActionHit::Hidden, ".", hidden_label),
+        (ActionHit::Mcd, "F10", "NCD"),
+        (ActionHit::Qcd, qcd.0, qcd.1),
+        (ActionHit::Menu, menu.0, menu.1),
     ];
     let hint_text = hints
         .iter()
-        .map(|(_, s)| format!(" {s} "))
+        .map(|(_, key, label)| format!(" {key} {label} "))
         .collect::<String>();
     let hint_w = hint_text.width() as u16;
     let show_hints = area.width >= 70;
@@ -539,34 +629,56 @@ fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         end
     };
     for (hit, key, label) in ACTIONS {
-        let seg = format!("{key} {label}  ");
+        // 글자 단위로 나눠 핫키 글자만 색을 준다.
+        let (prefix, hot, suffix) = match mnemonic_pos(label, key) {
+            Some((i, ch)) => (
+                label[..i].to_string(),
+                ch.to_string(),
+                label[i + ch.len_utf8()..].to_string(),
+            ),
+            None => (String::new(), (*key).to_string(), format!(" {label}")),
+        };
+        let seg = format!("{prefix}{hot}{suffix}  ");
         let w = seg.width() as u16;
         if x + w > limit {
             break;
         }
-        let rect = Rect::new(x, area.y, w, 1);
-        let key_text = format!("{key} ");
-        frame
-            .buffer_mut()
-            .set_string(x, area.y, &key_text, key_style);
-        let label_text = format!("{label}  ");
-        frame.buffer_mut().set_string(
-            x + key_text.width() as u16,
-            area.y,
-            &label_text,
-            style,
-        );
-        app.hits.actions.push((rect, *hit));
+        let mut cx = x;
+        for (text, st) in [
+            (prefix.as_str(), style),
+            (hot.as_str(), hot_style),
+            (suffix.as_str(), style),
+            ("  ", style),
+        ] {
+            if !text.is_empty() {
+                frame.buffer_mut().set_string(cx, area.y, text, st);
+            }
+            cx += text.width() as u16;
+        }
+        app.hits.actions.push((Rect::new(x, area.y, w, 1), *hit));
         x += w;
     }
     if show_hints {
+        // 오른쪽 힌트도 키 부분만 강조한다(F10/F11/F12 등 — Ctrl 과 무관하므로 항상 노란색).
+        let hint_key_style = Style::default()
+            .bg(bg)
+            .fg(color(t.action_key))
+            .add_modifier(Modifier::BOLD);
         let mut hx = end.saturating_sub(hint_w);
-        for (hit, text) in hints {
-            let seg = format!(" {text} ");
-            let w = seg.width() as u16;
-            frame.buffer_mut().set_string(hx, area.y, &seg, style);
-            app.hits.actions.push((Rect::new(hx, area.y, w, 1), hit));
-            hx += w;
+        for (hit, key, label) in hints {
+            let start = hx;
+            let parts = [
+                (" ".to_string(), style),
+                (key.to_string(), hint_key_style),
+                (format!(" {label} "), style),
+            ];
+            for (text, st) in parts {
+                frame.buffer_mut().set_string(hx, area.y, &text, st);
+                hx += text.width() as u16;
+            }
+            app.hits
+                .actions
+                .push((Rect::new(start, area.y, hx - start, 1), hit));
         }
         let _ = &mut x;
     } else if area.width >= 12 {
@@ -580,3 +692,216 @@ fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::config::Config;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// 기능키 바 한 줄을 (글자, 배경색) 목록으로 돌려준다.
+    fn bar_row(width: u16, height: u16) -> Vec<(String, ratatui::style::Color)> {
+        let dir = std::env::temp_dir().join(format!("ndir_bar_{width}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir));
+        app.hits.list_height = height.saturating_sub(4);
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..width)
+            .map(|x| (buf[(x, 0)].symbol().to_string(), buf[(x, 0)].bg))
+            .collect()
+    }
+
+    /// 행에서 `needle` 이 시작하는 칸 번호(칸 위치 기준 — 글자 수와 칸 수가 다를 수 있다).
+    fn cell_at(row: &[(String, ratatui::style::Color)], needle: &str) -> usize {
+        let n = needle.chars().count();
+        (0..row.len().saturating_sub(n))
+            .find(|&i| {
+                row[i..i + n]
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<String>()
+                    == needle
+            })
+            .unwrap_or_else(|| {
+                let text: String = row.iter().map(|(s, _)| s.as_str()).collect();
+                panic!("{needle} 없음: {text:?}")
+            })
+    }
+
+    /// 액션 바(마지막 줄)를 (글자, 전경색) 목록으로 돌려준다.
+    fn action_bar(width: u16, height: u16, ctrl_held: bool) -> Vec<(String, ratatui::style::Color)> {
+        let dir = std::env::temp_dir().join(format!("ndir_actions_{width}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir));
+        app.bar_mod = if ctrl_held { BarMod::Ctrl } else { BarMod::Plain };
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let y = height - 1;
+        (0..width)
+            .map(|x| (buf[(x, y)].symbol().to_string(), buf[(x, y)].fg))
+            .collect()
+    }
+
+    #[test]
+    fn modifier_bar_does_not_repeat_the_chord_per_key() {
+        // `[CTRL]`/`[SHIFT]` 배지가 왼쪽에 있으므로 키 이름은 F1..F9 로만 쓴다.
+        let dir = std::env::temp_dir().join("ndir_modbar");
+        let _ = std::fs::create_dir_all(&dir);
+        for (mode, tag) in [(BarMod::Ctrl, "[CTRL]"), (BarMod::Shift, "[SHIFT]")] {
+            let mut app = App::new(Config::default(), Some(dir.clone()));
+            app.bar_mod = mode;
+            let backend = TestBackend::new(110, 12);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let text: String = (0..110u16)
+                .map(|x| buf[(x, 0)].symbol().to_string())
+                .collect();
+            assert!(text.contains(tag), "{tag} 배지가 왼쪽에 있어야 한다: {text:?}");
+            assert!(text.contains("F1"), "{text:?}");
+            assert!(!text.contains("C-F1"), "C-F1 로 쓰지 않는다: {text:?}");
+            assert!(!text.contains("S-F"), "S-F 로 쓰지 않는다: {text:?}");
+        }
+    }
+
+    #[test]
+    fn action_bar_marks_the_hotkey_letter_inside_the_word() {
+        let row = action_bar(120, 12, false);
+        let text: String = row.iter().map(|(s, _)| s.as_str()).collect();
+        // `Ctrl C Copy` 대신 `Ctrl Copy` — 키 글자가 이름 안에 들어간다.
+        assert!(text.starts_with("Ctrl Copy"), "{text:?}");
+        assert!(!text.contains("C Copy"), "키를 따로 쓰지 않는다: {text:?}");
+        assert!(text.contains("Move") && text.contains("Rename"));
+        // 이름 첫 글자(C/M/R/D/V)가 노란색으로 강조된다.
+        let yellow = color(Config::default().theme.action_key);
+        for word in ["Copy", "Move", "Rename", "Del", "View"] {
+            assert_eq!(
+                row[cell_at(&row, word)].1,
+                yellow,
+                "{word} 의 첫 글자가 핫키로 강조되어야 한다"
+            );
+        }
+        // 이름에 없는 키(Compress=Z, Filter=?, Cols=→/←)는 앞에 붙는다.
+        assert!(text.contains("Z Compress"), "{text:?}");
+        assert!(text.contains("? Filter"), "{text:?}");
+    }
+
+    #[test]
+    fn action_bar_turns_red_while_ctrl_is_held() {
+        let plain = action_bar(120, 12, false);
+        let held = action_bar(120, 12, true);
+        let count = |row: &[(String, ratatui::style::Color)], c: ratatui::style::Color| {
+            row.iter().filter(|(_, fg)| *fg == c).count()
+        };
+        let yellow = color(Config::default().theme.action_key);
+        assert!(count(&plain, Color::LightRed) == 0, "Ctrl 을 안 누르면 붉은 글자가 없다");
+        assert!(count(&plain, yellow) >= 5, "노란 핫키 글자들");
+        assert!(
+            count(&held, Color::LightRed) >= 5,
+            "Ctrl 을 누르면 핫키 글자가 붉게"
+        );
+        // F10/F11/F12 는 Ctrl 과 무관하므로 붉어지지 않고 노란색 그대로다.
+        let f10 = cell_at(&held, "F10");
+        assert_eq!(held[f10].1, yellow, "F10 은 노란색 유지");
+    }
+
+    #[test]
+    fn action_bar_hints_show_qcd_once() {
+        let dir = std::env::temp_dir().join("ndir_hint_qcd");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir));
+        let backend = TestBackend::new(120, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let text: String = (0..120u16)
+            .map(|x| buf[(x, 11)].symbol().to_string())
+            .collect();
+        assert!(text.contains("QCD"), "QCD 힌트는 있다: {text:?}");
+        assert!(
+            !text.contains("C-Q"),
+            "하단에 C-Q 는 표시하지 않는다: {text:?}"
+        );
+        let count = text.matches("QCD").count();
+        assert_eq!(count, 1, "QCD 힌트는 한 번만: {text:?}");
+    }
+
+    #[test]
+    fn action_bar_keeps_its_click_targets() {
+        let dir = std::env::temp_dir().join("ndir_action_hits");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir));
+        let backend = TestBackend::new(120, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        // 항목마다 클릭 영역이 있고, 첫 항목은 Copy 다.
+        assert!(app.hits.actions.len() >= 8, "{:?}", app.hits.actions.len());
+        let first = app.hits.actions[0];
+        assert_eq!(first.1, ActionHit::Copy);
+        let buf = terminal.backend().buffer();
+        let y = 11u16;
+        let line: String = (first.0.x..first.0.x + first.0.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect();
+        assert!(line.trim() == "Copy", "첫 클릭 영역은 Copy: {line:?}");
+    }
+
+    #[test]
+    fn function_bar_puts_each_key_in_its_own_cell() {
+        let row = bar_row(110, 12);
+        let text: String = row.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(text.starts_with("F1 "), "바는 F1 로 시작한다: {text:?}");
+        // 칸 위치로 찾는다(칸 위치와 문자열 위치는 다를 수 있다).
+        let cols = |needle: &str| -> Vec<usize> {
+            let n = needle.chars().count();
+            (0..row.len().saturating_sub(n))
+                .filter(|&i| {
+                    row[i..i + n]
+                        .iter()
+                        .map(|(s, _)| s.as_str())
+                        .collect::<String>()
+                        == needle
+                })
+                .collect()
+        };
+        // F1·F2(지정된 핫키)는 테마 색 그대로 — 키 블록 뒤 라벨 영역이 바탕색이다.
+        // (키 블록 자체는 흰색이므로 라벨 영역으로 구분한다.)
+        let label_bg = |key: &str, span: usize| -> ratatui::style::Color {
+            row[cols(key)[0] + span + 1].1
+        };
+        for (key, span) in [("F1", 2), ("F2", 2)] {
+            assert_ne!(
+                label_bg(key, span),
+                FKEY_CELL_BG,
+                "{key} 의 라벨 영역은 바탕색(지정 키는 예전 모양)"
+            );
+        }
+        for (key, span) in [("F3", 2), ("F9", 2), ("Setup", 4)] {
+            assert_eq!(
+                label_bg(key, span),
+                FKEY_CELL_BG,
+                "{key} 는 라벨까지 흰 칸"
+            );
+        }
+        // F10/F11/F12 는 하단 액션 바에 있으므로 상단에서 뺐다.
+        for key in ["F10", "F11", "F12"] {
+            assert!(cols(key).is_empty(), "{key} 는 상단 바에 없어야 한다: {text:?}");
+        }
+        // 칸 경계는 얇은 세로줄 글자 한 칸씩.
+        let seps: Vec<usize> = cols(FKEY_CELL_SEP);
+        assert!(seps.len() >= 5, "칸 경계가 있어야 한다: {text:?}");
+        let f3 = cols("F3")[0];
+        let f4 = cols("F4")[0];
+        assert_eq!(
+            seps.iter().filter(|c| **c > f3 && **c < f4).count(),
+            1,
+            "F3 과 F4 사이는 얇은 한 줄뿐"
+        );
+    }
+}

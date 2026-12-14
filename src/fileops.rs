@@ -2,37 +2,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::app::{
-    App, ChooseDirMode, ChooseDirState, ConfirmAction, ConfirmState, DirChoice, InputKind,
-    InputState, MenuAction, Modal, ChoiceKind,
+    App, ChooseDirMode, ChooseDirState, ConfirmAction, ConfirmState, DirFocus, InputKind,
+    InputState, MenuAction, Modal, QcdState,
 };
 use crate::fsutil::{self, SortKey};
-use crate::mcd::McdState;
 use crate::task;
 use crate::viewer::{ViewState, ZipState};
 
 impl App {
-    /// 폴더 선택 창에 보여 줄 후보(최근 대상 + 드라이브).
-    fn dir_choices(&self) -> Vec<DirChoice> {
-        let mut choices = Vec::new();
-        for p in self.cfg.recent_dest.iter().take(15) {
-            if p.is_dir() {
-                choices.push(DirChoice {
-                    path: p.clone(),
-                    kind: ChoiceKind::Recent,
-                });
-            }
-        }
-        for d in fsutil::drives() {
-            if !choices.iter().any(|c| c.path == d) {
-                choices.push(DirChoice {
-                    path: d.clone(),
-                    kind: ChoiceKind::Drive,
-                });
-            }
-        }
-        choices
-    }
-
     /// 복사/이동 대상을 고르는 창을 연다.
     pub fn start_transfer(&mut self, move_mode: bool) {
         let sources = self.sources();
@@ -40,18 +17,12 @@ impl App {
             self.status = "Nothing selected".to_string();
             return;
         }
-        self.modal = Modal::ChooseDir(ChooseDirState {
-            mode: if move_mode {
-                ChooseDirMode::Move
-            } else {
-                ChooseDirMode::Copy
-            },
-            sources,
-            choices: self.dir_choices(),
-            sel: 0,
-            input: String::new(),
-            cursor: 0,
-        });
+        let mode = if move_mode {
+            ChooseDirMode::Move
+        } else {
+            ChooseDirMode::Copy
+        };
+        self.modal = Modal::ChooseDir(self.new_choose_dir(mode, sources));
         self.return_modal = None;
     }
 
@@ -59,14 +30,24 @@ impl App {
     /// `back` 이 있으면 Esc 로 그 화면(압축 내용 보기 등)에 돌아간다.
     pub fn start_extract(&mut self, archive: PathBuf, selected: Vec<String>, back: Option<Modal>) {
         self.return_modal = back.map(Box::new);
-        self.modal = Modal::ChooseDir(ChooseDirState {
-            mode: ChooseDirMode::ExtractZip { archive, selected },
-            sources: Vec::new(),
-            choices: self.dir_choices(),
-            sel: 0,
+        let mode = ChooseDirMode::ExtractZip { archive, selected };
+        self.modal = Modal::ChooseDir(self.new_choose_dir(mode, Vec::new()));
+    }
+
+    /// 폴더 고르기 창의 처음 상태 — 현재 폴더에서 시작하는 트리, 포커스는 트리.
+    /// 현재 폴더를 펼쳐 두어 그 아래 폴더가 바로 보이게 한다.
+    fn new_choose_dir(&self, mode: ChooseDirMode, sources: Vec<PathBuf>) -> ChooseDirState {
+        let mut tree = self.mcd_state(&self.cwd.clone());
+        tree.expand_here();
+        ChooseDirState {
+            anchored: true,
+            mode,
+            sources,
+            tree,
+            focus: DirFocus::Tree,
             input: String::new(),
             cursor: 0,
-        });
+        }
     }
 
     /// Ctrl-Z: 지금 고른 항목을 zip 하나로 묶는다. 이름 입력창을 띄운다.
@@ -94,17 +75,19 @@ impl App {
     }
 
     /// 선택한 대상으로 실제 작업(복사/이동/압축 풀기)을 시작한다.
+    /// 지금 포커스가 있는 쪽을 쓴다 — 트리면 그 폴더, Target 이면 입력한 경로.
     pub fn choose_dir_accept(&mut self) {
         let Modal::ChooseDir(st) = &mut self.modal else {
             return;
         };
-        let dest = if st.input.trim().is_empty() {
-            st.choices.get(st.sel).map(|c| c.path.clone())
+        let typed = st.input.trim().to_string();
+        let dest = if st.focus == DirFocus::Input && !typed.is_empty() {
+            Some(fsutil::resolve_path(&self.cwd, &typed))
         } else {
-            Some(fsutil::resolve_path(&self.cwd, &st.input))
+            st.tree.selected_path()
         };
         let Some(dest) = dest else {
-            self.status = "Select a target".to_string();
+            self.status = "Select a target folder".to_string();
             return;
         };
         if !dest.is_dir() {
@@ -329,7 +312,7 @@ impl App {
             })
             .unwrap_or_else(|| self.cwd.clone());
         self.return_modal = None;
-        self.modal = Modal::Mcd(McdState::new(&focus_path));
+        self.modal = Modal::Mcd(self.mcd_state(&focus_path.clone()));
         self.refresh();
     }
 
@@ -365,6 +348,13 @@ impl App {
         } else {
             self.open_input(kind, "Rename", &name);
         }
+    }
+
+    /// Ctrl-T: 빈 파일을 만든다. 이름을 입력받아 Enter 로 만든다.
+    pub fn begin_new_file(&mut self) {
+        let parent = self.cwd.clone();
+        self.return_modal = None;
+        self.open_input(InputKind::NewFile { parent }, "New file name", "");
     }
 
     pub fn begin_mkdir(&mut self, parent: PathBuf, mcd: bool) {
@@ -414,6 +404,33 @@ impl App {
                         }
                     }
                     Err(e) => self.status = format!("Rename failed: {e}"),
+                }
+            }
+            InputKind::NewFile { parent } => {
+                if text.is_empty() {
+                    self.modal = Modal::None;
+                    return;
+                }
+                let target = parent.join(&text);
+                if target.exists() {
+                    self.status = format!("Already exists: {text}");
+                    return;
+                }
+                if let Some(dir) = target.parent() {
+                    let _ = fs::create_dir_all(dir);
+                }
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                {
+                    Ok(_) => {
+                        self.status = format!("File created: {text}");
+                        self.modal = Modal::None;
+                        self.refresh();
+                        self.select_name(&text);
+                    }
+                    Err(e) => self.status = format!("Create failed: {e}"),
                 }
             }
             InputKind::Mkdir { parent, mcd } => {
@@ -584,6 +601,7 @@ impl App {
             MenuAction::Compress => self.begin_zip_create(),
             MenuAction::Extract => self.begin_zip_extract_current(),
             MenuAction::Mkdir => self.begin_mkdir(self.cwd.clone(), false),
+            MenuAction::NewFile => self.begin_new_file(),
             MenuAction::Sort(k) => self.set_sort(k),
             MenuAction::CycleSort => self.cycle_sort(),
             MenuAction::ToggleDesc => self.toggle_desc(),
@@ -601,18 +619,13 @@ impl App {
             MenuAction::Mcd => self.open_mcd(),
             MenuAction::Qcd => self.open_qcd(),
             MenuAction::Drives => self.open_drives(),
-            MenuAction::Parent => self.go_parent(),
             MenuAction::Root => self.go_root(),
             MenuAction::PrevDir => self.go_prev(),
             MenuAction::Refresh => self.refresh(),
             MenuAction::Command => self.open_input(InputKind::Command, "Command", ""),
             MenuAction::Settings => self.open_settings(),
             MenuAction::Help => self.open_help(),
-            MenuAction::About => self.open_message(
-                "About",
-                &crate::settings::about_help(self.keyboard_enhanced, self.cfg.bar_modifier_switch)
-                    .join("\n"),
-            ),
+            MenuAction::About => self.open_about(),
             MenuAction::Quit => {
                 self.modal = Modal::Confirm(ConfirmState {
                     title: "Quit".to_string(),
@@ -624,21 +637,55 @@ impl App {
     }
 
     /// QCD 슬롯 이동/지정/삭제.
+    /// Enter: 칸에 폴더가 있으면 그리로 이동, 비어 있으면 NCD 로 폴더를 골라 저장한다.
     pub fn qcd_accept(&mut self) {
         let Modal::Qcd(st) = &self.modal else { return };
         let idx = st.sel.min(9);
-        let Some(Some(dir)) = self.cfg.qcd.get(idx).cloned() else {
-            self.status = format!("QCD slot {idx} is empty");
-            return;
-        };
-        if dir.is_dir() {
-            self.chdir(dir);
-        } else {
-            self.status = format!("Path not found: {}", dir.display());
+        match self.cfg.qcd.get(idx).cloned().flatten() {
+            Some(dir) if dir.is_dir() => {
+                self.chdir(dir);
+                self.modal = Modal::None;
+            }
+            Some(dir) => {
+                self.status = format!("Path not found: {}", dir.display());
+                // 사라진 경로는 비어 있는 칸으로 되돌리고 바로 고르게 한다.
+                if let Some(slot) = self.cfg.qcd.get_mut(idx) {
+                    *slot = None;
+                }
+                let _ = self.cfg.save();
+                self.modal = Modal::Qcd(QcdState { sel: idx, picking: false });
+            }
+            None => self.qcd_pick_for(idx),
         }
-        self.modal = Modal::None;
     }
 
+    /// 빈 칸에 넣을 폴더를 NCD 로 고른다(현재 폴더에서 시작, Enter 로 확정).
+    fn qcd_pick_for(&mut self, idx: usize) {
+        let mut tree = self.mcd_state(&self.cwd.clone());
+        tree.pick = true;
+        tree.anchored = true;
+        tree.expand_here();
+        self.return_modal = Some(Box::new(Modal::Qcd(QcdState { sel: idx, picking: true })));
+        self.modal = Modal::Mcd(tree);
+        self.status = format!(
+            "Pick a folder for QCD {} (Enter saves, Esc cancels)",
+            idx + 1
+        );
+    }
+
+    /// NCD 에서 고른 폴더를 QCD 칸에 저장하고 QCD 창으로 돌아간다.
+    pub fn qcd_store(&mut self, idx: usize, path: PathBuf) {
+        if self.cfg.qcd.len() < 10 {
+            self.cfg.qcd.resize(10, None);
+        }
+        self.cfg.qcd[idx.min(9)] = Some(path.clone());
+        let _ = self.cfg.save();
+        self.status = format!("QCD {} set to: {}", idx.min(9) + 1, path.display());
+        self.return_modal = None;
+        self.modal = Modal::Qcd(QcdState { sel: idx.min(9), picking: false });
+    }
+
+    /// 'a': 지금 보고 있는 폴더를 선택한 칸에 지정한다.
     pub fn qcd_assign(&mut self) {
         let Modal::Qcd(st) = &self.modal else { return };
         let idx = st.sel.min(9);
@@ -647,7 +694,7 @@ impl App {
         }
         self.cfg.qcd[idx] = Some(self.cwd.clone());
         let _ = self.cfg.save();
-        self.status = format!("QCD slot {idx} set to: {}", self.cwd.display());
+        self.status = format!("QCD {} set to: {}", idx + 1, self.cwd.display());
     }
 
     pub fn qcd_clear(&mut self) {
@@ -657,7 +704,7 @@ impl App {
             *slot = None;
         }
         let _ = self.cfg.save();
-        self.status = format!("QCD slot {idx} cleared");
+        self.status = format!("QCD {} cleared", idx + 1);
     }
 
     /// 정렬 키 단축 실행.

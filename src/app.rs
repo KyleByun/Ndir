@@ -22,6 +22,8 @@ pub enum InputKind {
     ZipName { sources: Vec<PathBuf> },
     Rename { path: PathBuf, mcd: bool },
     Mkdir { parent: PathBuf, mcd: bool },
+    /// Ctrl-T: 빈 파일을 만든다(이름을 입력받는다).
+    NewFile { parent: PathBuf },
     Hotkey(usize),
 }
 
@@ -64,18 +66,6 @@ pub struct ConfirmState {
     pub action: ConfirmAction,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChoiceKind {
-    Recent,
-    Drive,
-}
-
-#[derive(Clone, Debug)]
-pub struct DirChoice {
-    pub path: PathBuf,
-    pub kind: ChoiceKind,
-}
-
 /// 폴더를 고르는 창이 무엇을 하려는지.
 #[derive(Clone, Debug)]
 pub enum ChooseDirMode {
@@ -88,11 +78,23 @@ pub enum ChooseDirMode {
     },
 }
 
+/// 폴더 고르기 창에서 지금 키를 받는 쪽.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirFocus {
+    /// 위쪽 폴더 트리(NCD 처럼 접고 펼친다).
+    Tree,
+    /// 아래쪽 Target 입력줄.
+    Input,
+}
+
 pub struct ChooseDirState {
+    /// 목적지 고르기 창 — 커서 쪽에 붙여 띄운다.
+    pub anchored: bool,
     pub mode: ChooseDirMode,
     pub sources: Vec<PathBuf>,
-    pub choices: Vec<DirChoice>,
-    pub sel: usize,
+    /// 대상 폴더를 고르는 트리 — NCD 와 같은 모양·조작(화살표로 접기/펼치기).
+    pub tree: McdState,
+    pub focus: DirFocus,
     pub input: String,
     pub cursor: usize,
 }
@@ -112,6 +114,7 @@ pub enum MenuAction {
     Delete,
     View,
     Mkdir,
+    NewFile,
     Sort(SortKey),
     CycleSort,
     ToggleDesc,
@@ -128,7 +131,6 @@ pub enum MenuAction {
     Mcd,
     Qcd,
     Drives,
-    Parent,
     Root,
     PrevDir,
     Refresh,
@@ -139,10 +141,7 @@ pub enum MenuAction {
     Quit,
 }
 
-#[cfg(target_os = "macos")]
-const QCD_LABEL: &str = "QCD (Ctrl-Q)";
-#[cfg(not(target_os = "macos"))]
-const QCD_LABEL: &str = "QCD (F11)";
+const QCD_LABEL: &str = "QCD (F11 / Ctrl-Q)";
 
 pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
     (
@@ -155,7 +154,8 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
             (MenuAction::View, "View (Ctrl-V)"),
             (MenuAction::Compress, "Compress to zip (Ctrl-Z)"),
             (MenuAction::Extract, "Extract archive (Ctrl-E)"),
-            (MenuAction::Mkdir, "New directory"),
+            (MenuAction::Mkdir, "New directory (Ctrl-N)"),
+            (MenuAction::NewFile, "New file (Ctrl-T)"),
             (MenuAction::Find, "Find files (Ctrl-F)"),
             (MenuAction::FindHistory, "Find history (Alt-F)"),
             (MenuAction::Filter, "Filter (?)"),
@@ -187,7 +187,6 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
             (MenuAction::Mcd, "Directory tree (F10 NCD)"),
             (MenuAction::Qcd, QCD_LABEL),
             (MenuAction::Drives, "Drives / volumes (Shift-D)"),
-            (MenuAction::Parent, "Parent dir (.)"),
             (MenuAction::Root, "Root (backslash)"),
             (MenuAction::PrevDir, "Previous dir (Ctrl-BS)"),
             (MenuAction::Refresh, "Refresh (Alt-R)"),
@@ -225,9 +224,6 @@ pub enum KeyHit {
     Shift(usize),
     Ctrl(usize),
     Settings,
-    Mcd,
-    Qcd,
-    Menu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +234,7 @@ pub enum ActionHit {
     Delete,
     View,
     Compress,
+    Hidden,
     Filter,
     Columns,
     Menu,
@@ -248,14 +245,20 @@ pub enum ActionHit {
 #[derive(Clone, Debug, Default)]
 pub struct Hits {
     pub list: Rect,
+    /// 선택한 파일 줄의 화면 y. 팝업을 커서 쪽에 붙일 때 쓴다.
+    pub sel_row: Option<u16>,
     pub col_w: u16,
     pub list_height: u16,
     pub fkeys: Vec<(Rect, KeyHit)>,
     pub actions: Vec<(Rect, ActionHit)>,
+    /// 메시지 창에서 클릭할 수 있는 링크 줄의 화면 영역.
+    pub message_links: Vec<(Rect, String)>,
 }
 
 pub struct QcdState {
     pub sel: usize,
+    /// NCD 로 폴더를 고르는 중이면 그때 고른 폴더를 이 칸에 저장한다.
+    pub picking: bool,
 }
 
 /// 이동 가능한 드라이브/볼륨 목록. Shift-D 로 열고 Enter 로 바로 이동한다.
@@ -310,6 +313,33 @@ pub struct RunRequest {
     pub capture: bool,
 }
 
+/// 백그라운드 폴더 크기 측정 작업.
+pub struct MeasureJob {
+    pub root: PathBuf,
+    pub rx: Receiver<crate::size_index::MeasureMsg>,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 다 잰 폴더 수.
+    pub done: usize,
+    /// 지금까지 찾은 폴더 수(다 잰 것 포함).
+    pub found: usize,
+    /// 다 잰 최상위 하위 폴더 수.
+    pub units_done: usize,
+    /// 최상위 하위 폴더 수(4 미만이면 진행률 대신 움직이는 바를 쓴다).
+    pub units_total: usize,
+    /// 시작 시각(경과 시간 표시).
+    pub started: std::time::Instant,
+}
+
+impl MeasureJob {
+    /// 진행률 0~100. 최상위 하위 폴더가 4개 미만이면 알 수 없어 None.
+    pub fn percent(&self) -> Option<u16> {
+        if self.units_total < 4 {
+            return None;
+        }
+        Some(((self.units_done * 100) / self.units_total).min(100) as u16)
+    }
+}
+
 pub struct App {
     pub cfg: Config,
     pub cwd: PathBuf,
@@ -329,10 +359,11 @@ pub struct App {
     pub should_quit: bool,
     pub run_request: Option<RunRequest>,
     pub info_rx: Option<Receiver<String>>,
+    /// NCD 폴더 크기 측정 작업(백그라운드). 진행 중이면 Some.
+    pub measure: Option<MeasureJob>,
     pub bar_mod: BarMod,
     /// modifier 조합 키를 눌렀을 때 그 세트를 유지할 시각(터미널이 단독 modifier 를
     /// 보내지 않는 경우의 대체 표시).
-    pub bar_until: Option<std::time::Instant>,
     /// 현재까지 단독 modifier 이벤트를 한 번이라도 받았는지.
     pub saw_modifier_event: bool,
     /// 터미널이 키티 키보드 프로토콜을 지원한다고 응답했는지.
@@ -375,8 +406,8 @@ impl App {
             should_quit: false,
             run_request: None,
             info_rx: None,
+            measure: None,
             bar_mod: BarMod::Plain,
-            bar_until: None,
             saw_modifier_event: false,
             keyboard_enhanced: false,
             hits: Hits::default(),
@@ -677,13 +708,20 @@ impl App {
         self.refresh();
     }
 
+    /// 폴더 트리를 만든다 — NCD·폴더 고르기·QCD 칸이 모두 이걸 써서 설정이 어긋나지 않는다.
+    pub fn mcd_state(&self, start: &Path) -> McdState {
+        // 폴더 트리의 숨김 표시는 파일 목록과 별개로 기억한다(`.` 를 각자 적용).
+        McdState::new(start, self.cfg.ncd_show_hidden)
+    }
+
     pub fn open_mcd(&mut self) {
-        self.modal = Modal::Mcd(McdState::new(&self.cwd));
+        let st = self.mcd_state(&self.cwd.clone());
+        self.modal = Modal::Mcd(st);
     }
 
     /// 폴더 선택 모드로 NCD 를 연다(Shift-F). 고른 폴더로 이동한다.
     pub fn open_mcd_pick(&mut self) {
-        let mut st = McdState::new(&self.cwd);
+        let mut st = self.mcd_state(&self.cwd.clone());
         st.pick = true;
         self.modal = Modal::Mcd(st);
     }
@@ -717,7 +755,7 @@ impl App {
     }
 
     pub fn open_qcd(&mut self) {
-        self.modal = Modal::Qcd(QcdState { sel: 0 });
+        self.modal = Modal::Qcd(QcdState { sel: 0, picking: false });
     }
 
     pub fn open_drives(&mut self) {
@@ -795,6 +833,109 @@ impl App {
         }
     }
 
+    /// NCD 에서 F9 — 선택 폴더 트리 크기를 백그라운드에서 잰다(화면이 멈추지 않는다).
+    pub fn start_measure(&mut self, root: PathBuf) {
+        if self.measure.is_some() {
+            self.status = "Measuring is already running".to_string();
+            return;
+        }
+        let (rx, cancel) = crate::size_index::spawn_measure(root.clone());
+        self.measure = Some(MeasureJob {
+            root,
+            rx,
+            cancel,
+            done: 0,
+            found: 1,
+            units_done: 0,
+            units_total: 0,
+            started: std::time::Instant::now(),
+        });
+    }
+
+    /// 측정을 그만둔다.
+    pub fn cancel_measure(&mut self) {
+        if let Some(job) = self.measure.take() {
+            job.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// 측정 진행/완료를 반영한다. 화면을 다시 그려야 하면 true.
+    pub fn poll_measure(&mut self) -> bool {
+        use crate::size_index::MeasureMsg;
+        let Some(job) = self.measure.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        loop {
+            match job.rx.try_recv() {
+                Ok(MeasureMsg::Progress(p)) => {
+                    job.done = p.done;
+                    job.found = p.found.max(p.done);
+                    job.units_done = p.units_done;
+                    job.units_total = p.units_total;
+                    changed = true;
+                }
+                Ok(MeasureMsg::Done(done)) => {
+                    let root = job.root.clone();
+                    let items = done.items;
+                    crate::size_index::store_many(&items);
+                    let total = items.iter().find(|(p, _)| *p == root).map(|(_, b)| *b);
+                    // 루트가 빠졌으면 남은 항목이 모두 하위 폴더다(개수를 잘못 세지 않는다).
+                    let folders = if total.is_some() {
+                        items.len().saturating_sub(1)
+                    } else {
+                        items.len()
+                    };
+                    // 루트를 못 믿으면 0바이트라고 말하지 않는다(수치를 지어내지 않는다).
+                    let mut msg = match total {
+                        Some(bytes) => format!(
+                            "Size of {}: {} ({} bytes, {} folders)",
+                            root.display(),
+                            crate::fsutil::size_with_unit(bytes),
+                            bytes,
+                            folders
+                        ),
+                        None => format!(
+                            "Size of {}: unknown ({} readable folders)",
+                            root.display(),
+                            folders
+                        ),
+                    };
+                    // 못 읽은 폴더가 있으면 그 사실을 숨기지 않는다(값도 저장하지 않았다).
+                    if done.unreadable > 0 {
+                        msg.push_str(&format!(
+                            " — {} folder(s) unreadable, kept old values",
+                            done.unreadable
+                        ));
+                    }
+                    self.measure = None;
+                    if let Modal::Mcd(st) = &mut self.modal {
+                        // 방금 잰 값으로 덮어쓴다(같은 창에서 다시 재도 새 값이 보이게).
+                        st.refresh_sizes();
+                        st.set_status(msg);
+                    } else {
+                        self.status = msg;
+                    }
+                    return true;
+                }
+                Ok(MeasureMsg::Cancelled) => {
+                    self.measure = None;
+                    if let Modal::Mcd(st) = &mut self.modal {
+                        st.set_status("Measuring cancelled");
+                    }
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.measure = None;
+                    return true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Alt-F: 최근 찾기 기록 10건을 보여 준다.
     pub fn open_find_history(&mut self) {
         if self.cfg.find_history.is_empty() {
@@ -809,6 +950,28 @@ impl App {
 
     pub fn open_message(&mut self, title: &str, body: &str) {
         self.modal = Modal::Message(MessageState::new(title, body));
+    }
+
+    /// About 창 — 주소 줄은 클릭해서 열 수 있다(밑줄 표시).
+    pub fn open_about(&mut self) {
+        let lines = crate::settings::about_help(
+            self.keyboard_enhanced,
+            self.cfg.bar_modifier_switch,
+            self.saw_modifier_event,
+        );
+        let links = crate::settings::about_links(&lines);
+        let body = lines.join("\n");
+        self.modal = Modal::Message(MessageState::new("About", &body).with_links(links));
+    }
+
+    /// 링크를 기본 프로그램으로 연다(웹은 브라우저, mailto 는 메일 앱).
+    pub fn open_link(&mut self, url: &str) {
+        let cmd = fsutil::open_command(Path::new(url));
+        self.run_request = Some(RunRequest {
+            cmd,
+            capture: false,
+        });
+        self.status = format!("Opening {url}");
     }
 
     pub fn hotkey_command(&self, kind: HotkeyKind, n: usize) -> String {
@@ -885,10 +1048,14 @@ impl App {
                 TaskMsg::Progress {
                     done,
                     total,
+                    done_bytes,
+                    total_bytes,
                     current,
                 } => {
                     task.done = done;
                     task.total = total;
+                    task.done_bytes = done_bytes;
+                    task.total_bytes = total_bytes;
                     task.current = current;
                 }
                 TaskMsg::Conflict { src, dst, reply } => {
@@ -927,6 +1094,18 @@ impl App {
         }
     }
 
+    /// 지금 화면에서 커서를 보여야 하는지 — 실제로 글자를 받는 곳이 있을 때만.
+    pub fn modal_has_cursor(&self) -> bool {
+        match &self.modal {
+            Modal::Input(_) => true,
+            // 폴더 고르기 창은 아래 Target 입력줄에 포커스가 있을 때만 커서가 깜빡인다.
+            Modal::ChooseDir(st) => st.focus == DirFocus::Input,
+            // 찾기 상자는 체크박스가 아니라 무늬/문자열 칸에 있을 때만.
+            Modal::Find(st) => st.focus != crate::find::FindField::Toggle,
+            _ => false,
+        }
+    }
+
     pub fn poll_info(&mut self) {
         let Some(rx) = self.info_rx.as_ref() else { return };
         match rx.try_recv() {
@@ -960,6 +1139,99 @@ mod tests {
             app.sel = i;
         }
         app
+    }
+
+    #[test]
+    fn folder_picker_toggles_hidden_without_touching_the_list() {
+        let dir = std::env::temp_dir().join(format!("ndir_pickhidden_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".hid/x")).unwrap();
+        std::fs::create_dir_all(dir.join("vis")).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.cfg.show_hidden = false;
+        // 압축 풀 대상 고르기 = NCD 와 같은 트리(McdState)를 쓴다.
+        app.start_extract(dir.join("a.zip"), vec!["a.txt".to_string()], None);
+        let tree_hidden = |app: &App| -> bool {
+            match &app.modal {
+                Modal::ChooseDir(st) => st.tree.show_hidden,
+                _ => panic!("폴더 고르기 창이 열려 있어야 한다"),
+            }
+        };
+        assert!(!tree_hidden(&app), "고르기 트리도 숨김 설정을 따른다");
+        // `.` 는 이 트리만 바꾸고 파일 목록 설정은 그대로 둔다.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('.'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(tree_hidden(&app), "`.` 로 표시가 켜진다");
+        assert!(!app.cfg.show_hidden, "파일 목록은 그대로");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 루트를 못 믿으면 0바이트라고 표시하지 않고 unknown 이라고 알린다.
+    #[test]
+    fn unknown_root_size_is_reported_as_unknown() {
+        crate::size_index::isolated_index_test(|| {
+            let dir = std::env::temp_dir().join(format!("ndir_unknown_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let mut app = App::new(Config::default(), Some(dir.clone()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.measure = Some(MeasureJob {
+                root: dir.clone(),
+                rx,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                done: 0,
+                found: 0,
+                units_done: 0,
+                units_total: 0,
+                started: std::time::Instant::now(),
+            });
+            // 루트 값이 빠진 채(읽기 실패) 측정이 끝났다.
+            tx.send(crate::size_index::MeasureMsg::Done(
+                crate::size_index::MeasureDone {
+                    items: Vec::new(),
+                    unreadable: 2,
+                },
+            ))
+            .unwrap();
+            assert!(app.poll_measure());
+            assert!(!app.status.contains("0 bytes"), "0바이트로 지어내지 않는다: {}", app.status);
+            assert!(app.status.contains("unknown"), "{}", app.status);
+            assert!(app.status.contains("unreadable"), "{}", app.status);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn dot_toggles_hidden_inside_ncd_only() {
+        let dir = std::env::temp_dir().join(format!("ndir_ncdh_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("vis")).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.cfg.show_hidden = false;
+        app.cfg.ncd_show_hidden = false;
+        app.open_mcd();
+        let ncd_show_hidden = |app: &App| -> bool {
+            match &app.modal {
+                Modal::Mcd(st) => st.show_hidden,
+                _ => panic!("NCD 가 열려 있어야 한다"),
+            }
+        };
+        assert!(!ncd_show_hidden(&app), "NCD 는 자기 설정을 따른다");
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('.'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(ncd_show_hidden(&app), "`.` 로 트리에 숨김이 보인다");
+        assert!(!app.cfg.show_hidden, "파일 목록 설정은 건드리지 않는다");
+        // 한 번 더: 다시 숨긴다.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('.'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(!ncd_show_hidden(&app), "다시 누르면 숨긴다");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1026,6 +1298,97 @@ mod tests {
         assert_eq!(cur(&app), 1, "F4 = 이전 결과");
         app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::SHIFT));
         assert_eq!(cur(&app), 0, "Shift-F3 = 이전 결과");
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn about_lists_author_links_and_clicks_open_them() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = demo_app("about");
+        app.keyboard_enhanced = true;
+        let mut terminal = Terminal::new(TestBackend::new(104, 44)).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        app.open_about();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        // 저자 정보와 주소 세 개가 링크로 잡힌다(웹 2 + 메일 1).
+        let (lines, links) = match &app.modal {
+            Modal::Message(st) => (st.lines.clone(), st.links.clone()),
+            _ => panic!("About 창"),
+        };
+        let body = lines.join("\n");
+        assert!(body.contains(crate::settings::AUTHOR_NAME), "{body}");
+        assert!(body.contains(crate::settings::AUTHOR_EMAIL));
+        assert!(body.contains(crate::settings::AUTHOR_SITE));
+        assert!(body.contains(crate::settings::AUTHOR_GITHUB));
+        assert_eq!(links.len(), 3, "링크 세 개: {links:?}");
+        assert!(links.iter().any(|(_, u)| u == "https://geeknnerd.com/"));
+        assert!(links.iter().any(|(_, u)| u.starts_with("mailto:")));
+        // 링크 줄은 그려질 때 클릭 영역으로 기록된다.
+        assert_eq!(app.hits.message_links.len(), 3, "{:?}", app.hits.message_links);
+        // 첫 링크(홈페이지)를 클릭하면 그 주소를 연다.
+        let (rect, url) = app.hits.message_links[1].clone();
+        assert_eq!(url, "https://geeknnerd.com/");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 3,
+            row: rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        let req = app.run_request.as_ref().expect("열기 요청");
+        assert!(req.cmd.contains("https://geeknnerd.com/"), "{}", req.cmd);
+        assert!(matches!(app.modal, Modal::Message(_)), "About 창은 열린 채로 둔다");
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn modifier_badge_clears_after_the_chord_is_used() {
+        use crossterm::event::{ModifierKeyCode, KeyCode, KeyEvent, KeyModifiers};
+        use crate::app::BarMod;
+        let mut app = demo_app("badgeclear");
+        // 단독 Ctrl press → 배지가 켜진다.
+        app.handle_key(KeyEvent::new(
+            KeyCode::Modifier(ModifierKeyCode::LeftControl),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(app.bar_mod, BarMod::Ctrl, "누르면 배지가 켜진다");
+        // Ctrl-N 을 쓰면 조합이 끝난 것이므로 배지를 지운다(터미널이 release 를 안 보내도).
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(app.bar_mod, BarMod::Plain, "조합을 쓰면 배지가 사라진다");
+        // Shift 도 같다.
+        app.handle_key(KeyEvent::new(
+            KeyCode::Modifier(ModifierKeyCode::LeftShift),
+            KeyModifiers::SHIFT,
+        ));
+        assert_eq!(app.bar_mod, BarMod::Shift);
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::SHIFT));
+        assert_eq!(app.bar_mod, BarMod::Plain, "Shift 조합도 쓰면 사라진다");
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn bar_does_not_guess_modifiers_from_combinations() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use crate::app::BarMod;
+        let mut app = demo_app("barmod");
+        // 조합키를 눌러도 바 세트는 그대로여야 한다(추측 제거).
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.bar_mod, BarMod::Plain, "Ctrl-C 로 바가 바뀌지 않는다");
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(app.bar_mod, BarMod::Plain, "Ctrl-Z 로 바가 바뀌지 않는다");
+        // 실제 modifier 단독 이벤트가 오는 터미널에서만 바뀐다.
+        app.handle_key(KeyEvent::new(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftControl),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(app.bar_mod, BarMod::Ctrl, "단독 Ctrl 이벤트는 표시된다");
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftControl),
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Release,
+        ));
+        assert_eq!(app.bar_mod, BarMod::Plain, "떼면 원래대로");
         let _ = std::fs::remove_dir_all(app.cwd);
     }
 
@@ -1179,6 +1542,109 @@ mod tests {
         let _ = std::fs::remove_dir_all(app.cwd);
     }
 
+    /// 폴더 고르기 창을 연다(복사 대상 선택).
+    fn open_picker(app: &mut App) {
+        app.modal = Modal::ChooseDir(ChooseDirState {
+            anchored: true,
+            mode: ChooseDirMode::Copy,
+            sources: vec![app.cwd.join("a.txt")],
+            tree: app.mcd_state(&app.cwd),
+            focus: DirFocus::Tree,
+            input: String::new(),
+            cursor: 0,
+        });
+    }
+
+    #[test]
+    fn picker_blinks_the_cursor_only_in_the_target_line() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("pickercursor");
+        open_picker(&mut app);
+        // 트리에 포커스가 있는 동안에는 커서를 보이지 않는다.
+        assert!(!app.modal_has_cursor(), "트리 포커스에서는 커서를 숨긴다");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(app.modal_has_cursor(), "Target 으로 옮기면 커서가 보인다");
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert!(!app.modal_has_cursor(), "다시 트리로 오면 커서를 숨긴다");
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn picker_typing_lands_in_target_only_after_tab() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("pickerfocus");
+        open_picker(&mut app);
+        // 트리에 포커스가 있을 때 글자를 눌러도 Target 은 비어 있어야 한다.
+        for ch in "/tmp".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        match &app.modal {
+            Modal::ChooseDir(st) => {
+                assert_eq!(st.focus, DirFocus::Tree);
+                assert!(st.input.is_empty(), "트리 포커스에서는 Target 에 입력되지 않는다");
+            }
+            _ => panic!("폴더 고르기 창"),
+        }
+        // Tab 으로 Target 으로 옮긴 뒤에는 입력된다.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for ch in "/tmp".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        match &app.modal {
+            Modal::ChooseDir(st) => {
+                assert_eq!(st.focus, DirFocus::Input);
+                assert_eq!(st.input, "/tmp");
+            }
+            _ => panic!("폴더 고르기 창"),
+        }
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn picker_enter_uses_tree_selection_until_target_is_focused() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("pickerenter");
+        let sub = std::fs::canonicalize(&app.cwd).unwrap().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        open_picker(&mut app);
+        // 트리에서 cwd 를 펼치고 첫 폴더(sub)로 이동한다.
+        match &mut app.modal {
+            Modal::ChooseDir(st) => st.tree.expand_here(),
+            _ => unreachable!(),
+        }
+        // 선택한 폴더(sub)에서 Enter → 그 폴더로 복사가 시작된다.
+        if let Modal::ChooseDir(st) = &mut app.modal {
+            st.tree.expand_here();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        let picked = match &app.modal {
+            Modal::ChooseDir(st) => st.tree.selected_path(),
+            _ => None,
+        };
+        assert_eq!(picked.as_deref(), Some(sub.as_path()), "트리 선택은 sub");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.task.is_some(), "트리 선택으로 작업이 시작된다");
+        assert_eq!(app.cfg.recent_dest.first(), Some(&sub), "대상 폴더가 기록된다");
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn picker_enter_in_target_uses_the_typed_path() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("pickertarget");
+        let typed = std::fs::canonicalize(&app.cwd).unwrap().join("typed");
+        std::fs::create_dir_all(&typed).unwrap();
+        open_picker(&mut app);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for ch in typed.to_string_lossy().chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.task.is_some(), "Target 입력으로 작업이 시작된다");
+        assert_eq!(app.cfg.recent_dest.first(), Some(&typed), "입력한 경로가 대상");
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
     #[test]
     fn alt_f_opens_history_instead_of_jumping() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1205,6 +1671,143 @@ mod tests {
             matches!(&app.modal, Modal::FindHistory(st) if st.entries.len() == 1),
             "Alt-F 는 기록 목록을 연다"
         );
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn qcd_number_keys_jump_or_pick() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("qcdnum");
+        app.cfg.qcd = vec![None; 10];
+        let first = std::fs::canonicalize(&app.cwd).unwrap().join("one");
+        std::fs::create_dir_all(&first).unwrap();
+        app.cfg.qcd[0] = Some(first.clone());
+        // 1번(채워짐) → 숫자 '1' 로 바로 이동.
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.cwd, first, "숫자 1 = 1번 칸으로 이동");
+        assert!(matches!(app.modal, Modal::None), "이동하면 창은 닫힌다");
+        // 3번(빈 칸) → 숫자 '3' 으로 폴더 선택창.
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(
+            matches!(&app.modal, Modal::Mcd(st) if st.pick),
+            "빈 칸은 NCD 선택 모드"
+        );
+        assert!(
+            matches!(app.return_modal.as_deref(), Some(Modal::Qcd(q)) if q.sel == 2 && q.picking),
+            "3번 칸에 저장할 준비"
+        );
+        // 0 은 10번 칸이다.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.open_qcd();
+        app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+        assert!(
+            matches!(&app.modal, Modal::Mcd(_)) || matches!(app.modal, Modal::None),
+            "0 은 10번 칸(빈 칸이므로 선택기 또는 닫힘)"
+        );
+        let _ = std::fs::remove_dir_all(app.cwd.parent().unwrap_or(&app.cwd));
+    }
+
+    #[test]
+    fn qcd_assign_saves_the_current_folder() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("qcdassign");
+        app.cfg.qcd = vec![None; 10];
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.cfg.qcd[0].as_ref(), Some(&app.cwd), "a = 현재 폴더 지정");
+        assert!(matches!(app.modal, Modal::Qcd(_)), "창은 열린 채로 둔다");
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn qcd_empty_slot_enter_opens_the_folder_picker_and_stores() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("qcdpick");
+        app.cfg.qcd = vec![None; 10];
+        let sub = std::fs::canonicalize(&app.cwd).unwrap().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        // 빈 칸에서 Enter → NCD 선택 모드가 열린다.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(&app.modal, Modal::Mcd(st) if st.pick),
+            "빈 칸 Enter 는 NCD 선택 모드"
+        );
+        assert!(
+            matches!(app.return_modal.as_deref(), Some(Modal::Qcd(q)) if q.picking),
+            "돌아갈 QCD 창을 기억한다"
+        );
+        // 트리에서 하위 폴더(sub)를 골라 Enter → 이동하지 않고 칸에 저장하고 QCD 로 돌아온다.
+        match &mut app.modal {
+            Modal::Mcd(st) => {
+                let rows = st.visible();
+                let at = rows
+                    .iter()
+                    .position(|r| r.path == sub)
+                    .expect("트리에 sub 가 보인다");
+                st.sel = at;
+            }
+            _ => panic!("NCD 선택 모드"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.cfg.qcd[0].as_ref(), Some(&sub), "고른 폴더가 저장된다");
+        assert!(matches!(app.modal, Modal::Qcd(_)), "QCD 창으로 돌아온다");
+        // 채워진 칸에서 Enter → 그 폴더로 이동한다.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.cwd, sub, "채워진 칸은 이동");
+        assert!(matches!(app.modal, Modal::None));
+        let _ = std::fs::remove_dir_all(app.cwd.parent().unwrap());
+    }
+
+    #[test]
+    fn ctrl_q_opens_qcd_on_every_platform() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("ctrlq");
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(app.modal, Modal::Qcd(_)),
+            "Ctrl-Q 는 QCD 를 연다(F11 과 같음, 플랫폼 무관)"
+        );
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn ctrl_n_and_ctrl_t_create_a_folder_and_a_file() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("newitems");
+        // Ctrl-N → 폴더 이름 입력 → Enter.
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(&app.modal, Modal::Input(st) if matches!(st.kind, InputKind::Mkdir { .. })),
+            "Ctrl-N 은 폴더 이름 입력창"
+        );
+        for ch in "newdir".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.cwd.join("newdir").is_dir(), "폴더가 만들어져야 한다");
+        // Ctrl-T → 파일 이름 입력 → Enter.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert!(
+            matches!(&app.modal, Modal::Input(st) if matches!(st.kind, InputKind::NewFile { .. })),
+            "Ctrl-T 는 파일 이름 입력창"
+        );
+        for ch in "notes.txt".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let made = app.cwd.join("notes.txt");
+        assert!(made.is_file(), "파일이 만들어져야 한다");
+        assert_eq!(std::fs::metadata(&made).unwrap().len(), 0, "빈 파일");
+        // 같은 이름을 다시 만들면 덮어쓰지 않고 알린다.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        for ch in "notes.txt".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.status.contains("Already exists"), "{}", app.status);
         let _ = std::fs::remove_dir_all(app.cwd);
     }
 

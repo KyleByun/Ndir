@@ -741,31 +741,6 @@ pub fn total_space(path: &Path) -> Option<u64> {
     fs2::total_space(path).ok()
 }
 
-/// 디렉토리 재귀 통계. cancel이 켜지면 중간에 멈춘다.
-pub fn dir_stats(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> (u64, u64, u64) {
-    use std::sync::atomic::Ordering;
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-    let mut bytes = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let Ok(rd) = fs::read_dir(&d) else { continue };
-        for item in rd.flatten() {
-            let Ok(md) = item.metadata() else { continue };
-            if md.is_dir() {
-                dirs += 1;
-                stack.push(item.path());
-            } else {
-                files += 1;
-                bytes += md.len();
-            }
-        }
-    }
-    (files, dirs, bytes)
-}
 
 #[cfg(test)]
 mod tests {

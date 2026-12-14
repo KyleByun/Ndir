@@ -6,6 +6,7 @@ mod fsutil;
 mod input;
 mod mcd;
 mod settings;
+mod size_index;
 mod snap;
 mod task;
 mod ui;
@@ -452,6 +453,8 @@ fn main() -> io::Result<()> {
     let cfg = Config::load();
     let start = parse_start_dir();
     let mut app = App::new(cfg, start);
+    // NCD 크기 인덱스를 미리 읽어 둔다 — 첫 NCD 열기가 파일 파싱을 기다리지 않는다.
+    std::thread::spawn(crate::size_index::prewarm);
     let mut terminal = init_terminal()?;
     if let Ok(true) = crossterm::terminal::supports_keyboard_enhancement() {
         app.keyboard_enhanced = true;
@@ -484,6 +487,9 @@ fn main() -> io::Result<()> {
     while !quit {
         app.poll_task();
         app.poll_info();
+        if app.poll_measure() {
+            dirty = true;
+        }
         apply_keyboard_flags(&mut terminal, desired_key_flags(&app));
         if app.run_request.is_some() {
             run_pending(&mut app, &mut terminal);
@@ -497,7 +503,7 @@ fn main() -> io::Result<()> {
             last_sec = now_sec;
             dirty = true;
         }
-        if app.task.is_some() || app.expire_bar_mod() || app.find_running() {
+        if app.task.is_some() || app.find_running() || app.measure.is_some() {
             dirty = true;
         }
         if dirty {
@@ -587,13 +593,6 @@ impl App {
             return true;
         }
         false
-    }
-
-    fn modal_has_cursor(&self) -> bool {
-        matches!(
-            self.modal,
-            app::Modal::Input(_) | app::Modal::ChooseDir(_)
-        )
     }
 }
 

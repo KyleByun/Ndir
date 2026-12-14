@@ -3,8 +3,8 @@ use crossterm::event::{
 };
 
 use crate::app::{
-    ActionHit, App, BarMod, ChooseDirState, ConflictState, DrivesState, HelpState,
-    InputKind, KeyHit, MenuState, Modal, QcdState,
+    ActionHit, App, BarMod, ChooseDirState, ConflictState, DirFocus, DrivesState,
+    HelpState, InputKind, KeyHit, MenuState, Modal, QcdState,
 };
 use std::path::Path;
 use crate::config::HotkeyKind;
@@ -117,52 +117,6 @@ fn remove_at(s: &mut String, cursor: usize) -> usize {
 }
 
 impl App {
-    /// 잠시 보여주던 modifier 세트를 원래대로 되돌린다. 바뀌면 true.
-    pub fn expire_bar_mod(&mut self) -> bool {
-        if let Some(until) = self.bar_until {
-            if std::time::Instant::now() >= until {
-                self.bar_until = None;
-                if self.bar_mod != BarMod::Plain {
-                    self.bar_mod = BarMod::Plain;
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// 단독 modifier 이벤트가 오지 않는 터미널(Ghostty GTK 등)에서는
-    /// 조합키의 press/release 에 실린 modifier 비트로 "누르고 있음"을 추론한다.
-    /// Ctrl 을 누른 채 여러 키를 누르면 그동안 세트가 유지되고,
-    /// modifier 없는 키가 오면 곧바로 기본 세트로 돌아간다.
-    fn track_combo_modifier(&mut self, key: &KeyEvent) {
-        if self.saw_modifier_event {
-            return;
-        }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        if !ctrl && !alt && !shift {
-            if self.bar_until.is_some() {
-                self.bar_mod = BarMod::Plain;
-                self.bar_until = None;
-            }
-            return;
-        }
-        // Shift+문자(대문자 입력)는 일반 타이핑이므로 반응하지 않는다.
-        if shift && !ctrl && !alt && matches!(key.code, KeyCode::Char(_)) {
-            return;
-        }
-        self.bar_mod = if ctrl {
-            BarMod::Ctrl
-        } else if alt {
-            BarMod::Alt
-        } else {
-            BarMod::Shift
-        };
-        self.bar_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
-    }
-
     /// modifier 단독 press/release 는 바 세트만 바꾸고 다른 동작은 하지 않는다.
     fn consume_modifier(&mut self, key: &KeyEvent) -> bool {
         let KeyCode::Modifier(m) = key.code else {
@@ -178,7 +132,6 @@ impl App {
         match key.kind {
             KeyEventKind::Press => {
                 self.bar_mod = set;
-                self.bar_until = None;
                 self.saw_modifier_event = true;
             }
             KeyEventKind::Release => {
@@ -191,12 +144,32 @@ impl App {
         true
     }
 
+    /// 조합키를 한 번 썼으면 `[CTRL]`/`[SHIFT]` 배지를 지운다.
+    /// 단독 modifier release 를 보내지 않는 터미널에서도 배지가 남지 않는다.
+    fn clear_bar_mod_after_chord(&mut self, key: &KeyEvent) {
+        if self.bar_mod == BarMod::Plain {
+            return;
+        }
+        let held = match self.bar_mod {
+            BarMod::Ctrl => KeyModifiers::CONTROL,
+            BarMod::Shift => KeyModifiers::SHIFT,
+            BarMod::Alt => KeyModifiers::ALT,
+            BarMod::Plain => return,
+        };
+        // 조합키(글자·기능키)를 실제로 눌렀다면 그 조합은 끝난 것이다.
+        let is_chord = key.modifiers.contains(held)
+            && matches!(key.code, KeyCode::Char(_) | KeyCode::F(_) | KeyCode::Backspace);
+        if is_chord {
+            self.bar_mod = BarMod::Plain;
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
-        self.track_combo_modifier(&key);
         let key = normalize_key(key);
         if self.consume_modifier(&key) {
             return;
         }
+        self.clear_bar_mod_after_chord(&key);
         // 키를 누르고 있으면 Repeat 이벤트가 이어진다. Release 만 걸러야 연속 이동이 된다.
         if key.kind == KeyEventKind::Release {
             return;
@@ -285,7 +258,8 @@ impl App {
                 self.open_input(InputKind::Filter, "Filter (ESC to cancel)", &text);
             }
             KeyCode::Char('/') => self.open_input(InputKind::Command, "Command", ""),
-            KeyCode::Char('.') => self.go_parent(),
+            // `.` = 숨김 항목 표시 토글(파일 목록에만 적용).
+            KeyCode::Char('.') => self.toggle_hidden(),
             KeyCode::Char('\\') => self.go_root(),
             KeyCode::Char('[') => self.cycle_drive(false),
             KeyCode::Char(']') => self.cycle_drive(true),
@@ -411,8 +385,10 @@ impl App {
             }
             'w' => self.start_transfer(true),
             'k' => self.begin_mkdir(self.cwd.clone(), false),
-            // 맥에서는 F11 이 시스템 볼륨 키라 QCD 를 Ctrl-Q 로도 연다.
-            #[cfg(target_os = "macos")]
+            // Ctrl-N: 새 폴더, Ctrl-T: 새 파일.
+            'n' => self.begin_mkdir(self.cwd.clone(), false),
+            't' => self.begin_new_file(),
+            // QCD 는 F11 외에 Ctrl-Q 로도 연다(모든 플랫폼 — 맥은 F11 이 볼륨 키).
             'q' => self.open_qcd(),
             _ => {}
         }
@@ -441,6 +417,7 @@ impl App {
             's' => self.sort_quick(SortKey::Size),
             't' => self.sort_quick(SortKey::Time),
             'z' => self.toggle_hidden(),
+            'h' => self.toggle_hidden(),
             _ => return false,
         }
         true
@@ -604,66 +581,72 @@ impl App {
         }
     }
 
+    /// 폴더 고르기 — 위쪽 트리(접기/펼치기)와 아래쪽 Target 입력줄을 Tab 으로 오간다.
+    /// 트리에 포커스가 있을 때는 글자를 입력해도 Target 이 바뀌지 않는다(엉뚱한 곳에 풀리는 일 방지).
     fn key_choose_dir(&mut self, mut st: ChooseDirState, key: KeyEvent) -> Option<Modal> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             // Esc: 아래에 있던 화면으로 돌아간다(압축 내용 보기 → 그 화면, 목록 → 목록).
             KeyCode::Esc => {
                 self.restore_return_modal();
-                None
+                return None;
             }
+            // Enter: 지금 포커스가 있는 쪽(트리 폴더 / Target 입력)으로 시작한다.
             KeyCode::Enter => {
                 self.modal = Modal::ChooseDir(st);
                 self.choose_dir_accept();
-                None
+                return None;
             }
-            KeyCode::Up => {
-                st.sel = st.sel.saturating_sub(1);
-                Some(Modal::ChooseDir(st))
-            }
-            KeyCode::Down => {
-                if st.sel + 1 < st.choices.len() {
-                    st.sel += 1;
-                }
-                Some(Modal::ChooseDir(st))
-            }
-            KeyCode::Left => {
-                st.cursor = st.cursor.saturating_sub(1);
-                Some(Modal::ChooseDir(st))
-            }
-            KeyCode::Right => {
-                if st.cursor < st.input.chars().count() {
-                    st.cursor += 1;
-                }
-                Some(Modal::ChooseDir(st))
-            }
-            KeyCode::Home => {
-                st.cursor = 0;
-                Some(Modal::ChooseDir(st))
-            }
-            KeyCode::End => {
-                st.cursor = st.input.chars().count();
-                Some(Modal::ChooseDir(st))
-            }
-            KeyCode::Backspace => {
-                st.cursor = remove_before(&mut st.input, st.cursor);
-                Some(Modal::ChooseDir(st))
-            }
-            KeyCode::Delete => {
-                remove_at(&mut st.input, st.cursor);
-                Some(Modal::ChooseDir(st))
-            }
-            KeyCode::Char('y') if ctrl => {
-                st.input.clear();
-                st.cursor = 0;
-                Some(Modal::ChooseDir(st))
-            }
-            KeyCode::Char(c) if !ctrl => {
-                st.cursor = insert_at(&mut st.input, st.cursor, c);
-                Some(Modal::ChooseDir(st))
-            }
-            _ => Some(Modal::ChooseDir(st)),
+            _ => {}
         }
+        match st.focus {
+            DirFocus::Tree => match key.code {
+                KeyCode::Up => st.tree.move_sel(-1),
+                KeyCode::Down => st.tree.move_sel(1),
+                KeyCode::PageUp => st.tree.move_sel(-10),
+                KeyCode::PageDown => st.tree.move_sel(10),
+                KeyCode::Left => st.tree.collapse_or_parent(),
+                KeyCode::Right => st.tree.expand_or_child(),
+                KeyCode::Home => st.tree.sel = 0,
+                KeyCode::End => st.tree.sel = st.tree.visible().len().saturating_sub(1),
+                KeyCode::Tab | KeyCode::BackTab => {
+                    st.focus = DirFocus::Input;
+                    st.cursor = st.input.chars().count();
+                }
+                // `.` = 이 트리에서만 숨김 폴더를 보이거나 숨긴다(파일 목록과 따로).
+                KeyCode::Char('.') => {
+                    let show = !st.tree.show_hidden;
+                    st.tree.set_show_hidden(show);
+                    self.cfg.ncd_show_hidden = show;
+                    let _ = self.cfg.save();
+                }
+                // 글자는 NCD 처럼 빨리찾기로만 쓰고 Target 에는 넣지 않는다.
+                KeyCode::Char(c) if !ctrl => st.tree.jump_to_letter(c),
+                _ => {}
+            },
+            DirFocus::Input => match key.code {
+                KeyCode::Tab | KeyCode::BackTab => st.focus = DirFocus::Tree,
+                KeyCode::Left => st.cursor = st.cursor.saturating_sub(1),
+                KeyCode::Right => {
+                    if st.cursor < st.input.chars().count() {
+                        st.cursor += 1;
+                    }
+                }
+                KeyCode::Home => st.cursor = 0,
+                KeyCode::End => st.cursor = st.input.chars().count(),
+                KeyCode::Backspace => st.cursor = remove_before(&mut st.input, st.cursor),
+                KeyCode::Delete => {
+                    remove_at(&mut st.input, st.cursor);
+                }
+                KeyCode::Char('y') if ctrl => {
+                    st.input.clear();
+                    st.cursor = 0;
+                }
+                KeyCode::Char(c) if !ctrl => st.cursor = insert_at(&mut st.input, st.cursor, c),
+                _ => {}
+            },
+        }
+        Some(Modal::ChooseDir(st))
     }
 
     fn key_conflict(&mut self, mut st: ConflictState, key: KeyEvent) -> Option<Modal> {
@@ -821,6 +804,12 @@ impl App {
     fn key_mcd(&mut self, mut st: crate::mcd::McdState, key: KeyEvent) -> Option<Modal> {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
+            // 측정 중이면 Esc 는 창을 닫지 않고 측정만 취소한다.
+            KeyCode::Esc if self.measure.is_some() => {
+                self.cancel_measure();
+                st.set_status("Measuring cancelled");
+                Some(Modal::Mcd(st))
+            }
             KeyCode::Esc => None,
             KeyCode::Up => {
                 st.move_sel(-1);
@@ -840,7 +829,14 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Tab => {
                 if let Some(p) = st.selected_path() {
-                    if st.pick {
+                    // QCD 칸에 넣을 폴더를 고르는 중이면 이동하지 않고 그 칸에 저장한다.
+                    let qcd_target = match self.return_modal.as_deref() {
+                        Some(Modal::Qcd(q)) if q.picking => Some(q.sel),
+                        _ => None,
+                    };
+                    if let Some(idx) = qcd_target {
+                        self.qcd_store(idx, p);
+                    } else if st.pick {
                         // 폴더 선택 모드: 이동하기 전 위치를 기억해 두었다가 Tab 으로 왔다갔다 한다.
                         self.chdir_to_pick(p);
                     } else {
@@ -891,7 +887,7 @@ impl App {
             KeyCode::F(8) => {
                 if let Some(p) = st.selected_path() {
                     if st.is_drive_root(&p) {
-                        st.status = "Cannot delete a drive root".to_string();
+                        st.set_status("Cannot delete a drive root");
                         return Some(Modal::Mcd(st));
                     }
                     self.return_modal = Some(Box::new(Modal::Mcd(st)));
@@ -904,9 +900,26 @@ impl App {
                 None
             }
             KeyCode::F(9) => {
+                // 하위 폴더 크기까지 백그라운드에서 잰다(큰 트리에서도 화면이 멈추지 않는다).
+                // 진행 상황은 하단 진행 바가 보여 준다(상태 메시지를 겹쳐 쓰지 않는다).
                 if let Some(p) = st.selected_path() {
-                    self.info_rx = Some(crate::task::spawn_dir_stats(p));
+                    self.modal = Modal::Mcd(st);
+                    self.start_measure(p);
+                    return None;
                 }
+                Some(Modal::Mcd(st))
+            }
+            // `.` = 이 트리에서만 숨김 폴더를 보이거나 숨긴다(파일 목록과 따로).
+            KeyCode::Char('.') => {
+                let show = !st.show_hidden;
+                st.set_show_hidden(show);
+                self.cfg.ncd_show_hidden = show;
+                let _ = self.cfg.save();
+                st.set_status(if show {
+                    "Hidden folders: shown"
+                } else {
+                    "Hidden folders: hidden"
+                });
                 Some(Modal::Mcd(st))
             }
             KeyCode::Char(c) if !c.is_control() => {
@@ -980,13 +993,24 @@ impl App {
                 let sel = st.sel;
                 self.modal = Modal::Qcd(st);
                 self.qcd_assign();
-                Some(Modal::Qcd(QcdState { sel }))
+                Some(Modal::Qcd(QcdState { sel, picking: false }))
             }
             KeyCode::Delete | KeyCode::Char('d') | KeyCode::Char('D') => {
                 let sel = st.sel;
                 self.modal = Modal::Qcd(st);
                 self.qcd_clear();
-                Some(Modal::Qcd(QcdState { sel }))
+                Some(Modal::Qcd(QcdState { sel, picking: false }))
+            }
+            // 숫자 키: 그 칸으로 바로 이동. 1~9 는 그 번호, 0 은 10번.
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                let n = c.to_digit(10).unwrap_or(0) as usize;
+                let idx = if n == 0 { 9 } else { n - 1 };
+                self.modal = Modal::Qcd(QcdState {
+                    sel: idx,
+                    picking: false,
+                });
+                self.qcd_accept();
+                None
             }
             _ => Some(Modal::Qcd(st)),
         }
@@ -1086,6 +1110,7 @@ impl App {
                     // 메뉴에서 결정하면 오른쪽 내용으로 들어가 실제 값을 바꾼다.
                     st.focus_content();
                     st.status.clear();
+                    st.status_until = None;
                     return Some(Modal::Settings(st));
                 }
                 match st.current_tab() {
@@ -1105,7 +1130,10 @@ impl App {
                     }
                     SettingsTab::Hotkeys => {
                         if let Some(fixed) = crate::config::fixed_hotkey(st.row) {
-                            st.status = format!("{} is fixed ({fixed})", st.hotkey_label(st.row));
+                            st.set_status(format!(
+                                "{} is fixed ({fixed})",
+                                st.hotkey_label(st.row)
+                            ));
                         } else {
                             let idx = st.row;
                             let cur = self.cfg.hotkeys.get(idx).cloned().unwrap_or_default();
@@ -1128,7 +1156,7 @@ impl App {
                     if crate::config::fixed_hotkey(st.row).is_none() {
                         if let Some(slot) = self.cfg.hotkeys.get_mut(st.row) {
                             slot.clear();
-                            st.status = "Hotkey cleared".to_string();
+                            st.set_status("Hotkey cleared");
                         }
                     }
                 }
@@ -1374,6 +1402,22 @@ impl App {
         if !matches!(self.modal, Modal::None) {
             if ev.kind == MouseEventKind::Down(MouseButton::Right) {
                 self.cancel_modal();
+                return;
+            }
+            // 메시지 창(About 등)의 링크 줄은 클릭해서 연다.
+            if ev.kind == MouseEventKind::Down(MouseButton::Left)
+                && matches!(self.modal, Modal::Message(_))
+            {
+                let hit = self
+                    .hits
+                    .message_links
+                    .iter()
+                    .find(|(rect, _)| contains(*rect, ev.column, ev.row))
+                    .map(|(_, url)| url.clone());
+                if let Some(url) = hit {
+                    // 창은 그대로 두고 링크만 연다.
+                    self.open_link(&url);
+                }
             }
             return;
         }
@@ -1459,9 +1503,6 @@ impl App {
             KeyHit::Shift(n) => self.run_hotkey(HotkeyKind::Shift, n),
             KeyHit::Ctrl(n) => self.run_hotkey(HotkeyKind::Ctrl, n),
             KeyHit::Settings => self.open_settings(),
-            KeyHit::Mcd => self.open_mcd(),
-            KeyHit::Qcd => self.open_qcd(),
-            KeyHit::Menu => self.open_menu(),
         }
     }
 
@@ -1480,6 +1521,7 @@ impl App {
             }
             ActionHit::View => self.view_current(),
             ActionHit::Compress => self.begin_zip_create(),
+            ActionHit::Hidden => self.toggle_hidden(),
             ActionHit::Filter => self.open_input(InputKind::Filter, "Filter (ESC to cancel)", ""),
             ActionHit::Columns => {
                 let n = if self.cfg.columns >= 4 { 2 } else { self.cfg.columns + 1 };
