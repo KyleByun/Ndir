@@ -359,6 +359,12 @@ pub struct Config {
     pub qcd: Vec<Option<PathBuf>>,
     #[serde(default)]
     pub last_dir: Option<PathBuf>,
+    /// Tab 으로 오가는 짝 폴더 — 다음 실행에서도 그대로 쓴다.
+    #[serde(default)]
+    pub tab_dir: Option<PathBuf>,
+    /// 목록에 보여 줄 시간 형식(chrono 형식 문자열). 비어 있거나 "auto" 면 OS 설정을 따른다.
+    #[serde(default)]
+    pub date_format: String,
     #[serde(default = "default_cmd_history")]
     pub cmd_history: Vec<String>,
     /// Ctrl-Shift-F 로 다시 여는 찾기 기록(최신이 앞). 최대 10개.
@@ -409,6 +415,8 @@ impl Default for Config {
             sort: SortKey::Name,
             descending: false,
             dirs_first: true,
+            tab_dir: None,
+            date_format: String::new(),
             confirm_delete: true,
             delete_to_trash: true,
             bar_modifier_switch: true,
@@ -425,8 +433,19 @@ impl Default for Config {
 
 impl Config {
     pub fn path() -> PathBuf {
-        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("ndir").join("config.json")
+        Self::dir().join("config.json")
+    }
+
+    /// 설정 폴더. `NDIR_CONFIG_DIR` 로 바꿀 수 있다(테스트·휴대용 실행).
+    pub fn dir() -> PathBuf {
+        if let Ok(dir) = std::env::var("NDIR_CONFIG_DIR") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ndir")
     }
 
     pub fn load() -> Config {

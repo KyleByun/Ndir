@@ -71,6 +71,8 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
 **Screen**
 
 - Hotkey bar, Path bar, file list, status bar and action bar — the classic Mdir layout.
+  The Path bar shows the folder, then three spaces and the name of the entry under the
+  cursor (file or folder), so you always know what is selected without moving your eyes.
   The bottom bar writes the chord once (`Ctrl`) and highlights the key letter inside the
   action word — `Ctrl Copy`, `Ctrl Move`; keys that are not in the word (`Ctrl Z` for
   compress) stay in front. The letters are yellow, and turn **red while `Ctrl` is held**
@@ -139,17 +141,26 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
 | digit | goes up when | how |
 | --- | --- | --- |
 | `MAJOR` | you decide | `scripts/bump_version.sh major` (manual, never automatic) |
-| `MINOR` | every push to GitHub | `scripts/pre-push` bumps it, commits it and pushes that commit |
-| `PATCH` | every build that compiles a new binary | `build.rs` counts `.buildnum`; it restarts at 1 when the middle digit changes |
+| `MINOR` | every push to GitHub | `scripts/release_push.sh` bumps it, commits it and pushes |
+| `PATCH` | every release build | `scripts/build_release.sh` bumps it once for all targets |
 
-- Install the hook once per clone: `./scripts/install_hooks.sh`. `.git/hooks` is not
-  versioned, so a fresh clone needs it. `scripts/pre-push` is the tracked copy.
-- The hook commits only `Cargo.toml`/`Cargo.lock` and pushes the bumped commit itself.
-  Git picks the refspec before running the hook, so the plain push is superseded — the
-  `failed to push` line it prints afterwards is expected and harmless.
+- **The version lives in one tracked file, `VERSION`** (`MAJOR.MINOR.PATCH`). Every OS
+  build reads it (never writes it), so linux/windows/macos binaries share the same number.
+  Commit it along with your change.
+- Release a push with `./scripts/release_push.sh` — it bumps the middle digit, commits
+  `VERSION`/`Cargo.toml`/`Cargo.lock` and pushes once, so the exit code matches reality.
+  `--dry-run` changes nothing. It refuses to run when the requested branch is not the one
+  you have checked out (the version commit must be on the pushed branch).
+- `scripts/build_release.sh` first fetches the remote and, if another machine has already
+  published a higher number, adopts it — so two checkouts cannot ship the same number.
+  It then bumps the patch once, pins `NDIR_BUILD_NUM`/`NDIR_BUILD_EPOCH`, builds every
+  target, and copies only when all artifacts exist (a failed `cargo` aborts the script).
+- The `pre-push` hook (installed once per clone with `./scripts/install_hooks.sh`) never
+  commits or pushes. It **refuses** a push whose middle (or first) digit was not raised —
+  a patch-only bump is a build, not a release — and prints the command to use instead.
+  Because it has no side effects, `--dry-run`, branch selection and exit codes stay honest.
 - `cargo build` with nothing changed reuses the cache and produces no new binary, so the
-  patch stays the same; that is not a build. `scripts/build_release.sh` touches `build.rs`
-  before each target so every shipped binary gets a fresh number.
+  patch stays the same; that is not a build. `cargo check` never changes `VERSION`.
 - `scripts/bump_version.sh show` prints the current version.
 
 ## Build
@@ -214,6 +225,7 @@ ndir --help          # short key reference
 | `Ctrl+S` | cycle sort: Name → Ext → Size → Date |
 | `Shift+N` / `E` / `S` / `T` | sort by name / ext / size / date |
 | `.` / `Shift+Z` / `Shift+A` | toggle hidden files (off by default) / show hidden + attributes |
+| `Tab` | jump to the paired folder (remembered between runs) |
 | `Shift+G` / `Shift+L` | executables only / lowercase names |
 | `Shift+-` | reverse the sort order |
 | `Alt+R` | refresh this folder (also `Ctrl+Shift+R`) |
@@ -270,7 +282,7 @@ picker. It has two parts:
 | --- | --- |
 | `Shift+F1` | settings (fixed, cannot be reassigned) |
 | `Shift+F` | select folder (NCD pick mode) |
-| `Tab` | jump between the current folder and the picked one |
+| `Tab` | jump between the current folder and the paired one (kept in the settings) |
 | `F10` | NCD directory tree |
 | `F11` / `Ctrl+Q` | QCD quick directory slots |
 | `F12` | menu |
@@ -289,6 +301,17 @@ overwrite you approved is not asked again when the move falls back to copying. M
 guarantee: `rename` replaces the old entry atomically, and when it has to fall back to a
 copy (another filesystem) the old entry survives until the new one is complete. Failures
 are reported as `Copy failed: …` with the first few reasons, not as a cancel.
+
+The time column is sized to its content, so the timestamp is never cut off; a long file
+name takes the remaining space and ends with `…`. Move the cursor onto such a row and the
+name scrolls one character every 0.3 s until the extension is visible, waits, then scrolls
+back — so you can always read the whole name without widening the window.
+
+The time column shows `26-12-14 15:04` by default; `Settings > Display > Date format`
+cycles auto / `26-12-12` / `2026-12-12` / `12-12` / date only / time only. *Auto* follows the
+OS short-date order (Unix runs `date +%x` under your locale; when the locale is not really
+installed and it falls back to the C default, the app keeps `26-12-12`). Windows uses the
+same default, and the setting accepts any chrono pattern.
 
 The NCD window covers 85% of the screen in both directions. Windows that exist to pick
 a *destination* (copy, move, extract, registering a QCD slot) open next to the cursor
@@ -479,6 +502,8 @@ cargo build --release && ./target/release/ndir --install
 **화면**
 
 - 기능키 바, Path 바, 파일 목록, 상태줄, 액션 바로 이어지는 Mdir식 레이아웃.
+  Path 바는 폴더 경로에 이어 **3칸 띄고 커서가 있는 항목의 이름**(파일 또는 폴더)을
+  보여 줍니다 — 시선을 옮기지 않고도 무엇이 선택됐는지 알 수 있습니다.
   하단 바는 조합키를 한 번만 쓰고(`Ctrl`) 동작 이름 안의 핫키 글자를 강조합니다 —
   `Ctrl Copy`, `Ctrl Move`. 이름에 없는 키(압축 `Z` 등)는 앞에 붙습니다. 핫키 글자는
   노란색이고, **`Ctrl` 을 누르고 있으면 붉은색**으로 바뀝니다(단독 `Ctrl` 입력을 보내는
@@ -565,17 +590,25 @@ cargo build --release && ./target/release/ndir --install
 | 자리 | 언제 오르나 | 방법 |
 | --- | --- | --- |
 | `MAJOR` | 사람이 정할 때 | `scripts/bump_version.sh major` (수동, 자동 증가 없음) |
-| `MINOR` | **GitHub 에 push 할 때마다** | `scripts/pre-push` 가 올리고, 커밋하고, 그 커밋을 직접 push |
-| `PATCH` | **새 바이너리가 컴파일될 때마다** | `build.rs` 가 `.buildnum` 으로 셈. 가운데 자리가 바뀌면 1 부터 |
+| `MINOR` | **GitHub 에 push 할 때마다** | `scripts/release_push.sh` 가 올리고 커밋한 뒤 push |
+| `PATCH` | **릴리스 빌드마다** | `scripts/build_release.sh` 가 모든 타깃에 한 번만 올림 |
 
-- 훅은 클론마다 한 번 설치합니다: `./scripts/install_hooks.sh`. `.git/hooks` 는 저장소에
-  들어가지 않으므로 새로 클론하면 필요합니다(추적되는 원본은 `scripts/pre-push`).
-- 훅은 `Cargo.toml`/`Cargo.lock` 만 커밋하고 **올린 커밋을 직접 push** 합니다. Git 은 훅을
-  부르기 전에 보낼 커밋을 정해 두므로 원래 push 는 대체되며, 뒤에 찍히는
-  `failed to push` 는 정상입니다(이미 원격에 반영됨).
+- **버전은 추적되는 파일 하나(`VERSION`, `MAJOR.MINOR.PATCH`)** 에 있습니다. 모든 OS 빌드가
+  이 값을 **읽기만** 하므로 linux/windows/macos 바이너리가 같은 번호를 가집니다. 변경 시
+  함께 커밋하세요. `build.rs` 는 더 이상 번호를 올리지 않습니다(`cargo check` 로도 불변).
+- 릴리스 push 는 `./scripts/release_push.sh` — 가운데 자리를 올리고 `VERSION`/`Cargo.toml`/
+  `Cargo.lock` 을 커밋한 뒤 **한 번만** push 합니다(종료 코드가 실제 결과와 일치).
+  `--dry-run` 은 아무것도 바꾸지 않으며, 요청한 브랜치가 현재 체크아웃과 다르면 거절합니다.
+- `scripts/build_release.sh` 는 먼저 원격을 확인해 **다른 기기가 이미 더 높은 번호를
+  발행했으면 그 값을 채택**합니다(두 작업 복사본이 같은 번호를 내보내지 않게). 그 다음
+  패치를 한 번 올려 `NDIR_BUILD_NUM`/`NDIR_BUILD_EPOCH` 로 고정하고 모든 타깃을 빌드하며,
+  `cargo` 가 실패하면 즉시 중단하고 산출물이 모두 있을 때만 `bin/` 으로 복사합니다.
+- `pre-push` 훅(클론마다 `./scripts/install_hooks.sh` 로 설치)은 커밋도 push 도 하지
+  않습니다. **가운데(또는 첫) 자리가 올라 있지 않은 push 를 거절**하고 대신 쓸 명령을
+  안내합니다 — patch 만 올린 것은 릴리스가 아니라 빌드이기 때문입니다. 부작용이 없으므로
+  `--dry-run`·브랜치 선택·종료 코드가 모두 정직합니다.
 - 바뀐 것이 없는데 `cargo build` 를 다시 실행하면 캐시를 쓰므로 새 바이너리가 아닙니다 —
-  패치 번호도 그대로인 것이 맞습니다. 릴리스는 `scripts/build_release.sh` 를 쓰면 타깃마다
-  `build.rs` 를 건드려 항상 새 번호를 받습니다.
+  패치 번호도 그대로인 것이 맞습니다.
 - `scripts/bump_version.sh show` 로 지금 버전을 볼 수 있습니다.
 
 ## 빌드
@@ -638,7 +671,8 @@ ndir --help          # 간단한 키 안내
 | `Ctrl+→` / `Ctrl+←` | 칸 수 늘리기 / 줄이기 (2~4) |
 | `Ctrl+S` | 정렬 순환: 이름 → 확장자 → 크기 → 날짜 |
 | `Shift+N` / `E` / `S` / `T` | 이름 / 확장자 / 크기 / 날짜로 정렬 |
-| `h` / `Shift+Z` / `Shift+A` | 숨김 항목 표시 토글(기본은 숨김) / 숨김 + 속성 표시 |
+| `.` / `Shift+Z` / `Shift+A` | 숨김 항목 표시 토글(기본은 숨김) / 숨김 + 속성 표시 |
+| `Tab` | 짝 폴더로 이동 (다음 실행에도 기억) |
 | `Shift+G` / `Shift+L` | 실행 파일만 / 소문자 표시 |
 | `Shift+-` | 정렬 순서 뒤집기 |
 | `Alt+R` | 현재 폴더 다시 읽기 (`Ctrl+Shift+R` 도 동작) |
@@ -687,6 +721,17 @@ ndir --help          # 간단한 키 안내
 오류 없이 다 복사됐을 때만 지우고(못 읽는 하위 폴더가 있으면 원본 유지), 이동에서
 승인한 덮어쓰기는 복사 경로로 넘어가도 다시 묻지 않습니다. 실패는
 `Copy cancelled` 가 아니라 `Copy failed: …` 와 원인 몇 줄로 보고됩니다.
+
+시간 칸은 내용에 맞춰 폭을 잡으므로 시각이 잘리지 않습니다. 이름이 길면 남는 폭만 쓰고
+`…` 로 줄어듭니다. 그 줄에 커서를 두면 파일명이 **0.3초에 한 글자씩** 왼쪽으로 흐르며
+확장자까지 보여 준 뒤, 잠시 멈췄다가 다시 오른쪽으로 돌아옵니다 — 창을 넓히지 않고도
+전체 이름을 읽을 수 있습니다.
+
+시간 칸은 기본 `26-12-14 15:04` 이고, `설정 > Display > Date format` 에서 auto / `26-12-12` /
+`2026-12-12` / `12-12` / 날짜만 / 시각만 을 돌려 고릅니다. *auto* 는 OS 의 짧은 날짜 순서를
+따릅니다(Unix 는 로케일에 따른 `date +%x`; 로케일이 실제로 설치되지 않아 C 기본값으로
+떨어지면 `26-12-12` 유지). Windows 도 같은 기본값을 쓰며, 설정 값은 chrono 형식이라
+원하는 형식을 직접 넣어도 됩니다.
 
 NCD 창은 화면의 상하·좌우 85% 를 차지합니다. 복사·이동·압축 풀기·QCD 칸 등록처럼
 **목적지 폴더를 고르는 창**은 커서 옆에 붙어 뜹니다 — 고른 줄이 화면 위쪽에 있으면 그

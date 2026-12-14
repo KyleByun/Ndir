@@ -1117,6 +1117,9 @@ impl App {
                     SettingsTab::Display => {
                         let item = DisplayItem::ALL[st.row.min(DisplayItem::ALL.len() - 1)];
                         item.adjust(&mut self.cfg);
+                        // 시간 형식은 목록을 그릴 때 쓰는 캐시도 같이 갱신한다.
+                        self.date_fmt =
+                            crate::fsutil::resolve_date_format(&self.cfg.date_format);
                         self.refresh();
                     }
                     SettingsTab::Colors => {

@@ -36,6 +36,7 @@ pub enum DisplayItem {
     Lowercase,
     ExesOnly,
     Columns,
+    DateFormat,
     SortKey,
     Descending,
     DirsFirst,
@@ -45,12 +46,13 @@ pub enum DisplayItem {
 }
 
 impl DisplayItem {
-    pub const ALL: [DisplayItem; 11] = [
+    pub const ALL: [DisplayItem; 12] = [
         DisplayItem::ShowHidden,
         DisplayItem::ShowAttrs,
         DisplayItem::Lowercase,
         DisplayItem::ExesOnly,
         DisplayItem::Columns,
+        DisplayItem::DateFormat,
         DisplayItem::SortKey,
         DisplayItem::Descending,
         DisplayItem::DirsFirst,
@@ -66,6 +68,7 @@ impl DisplayItem {
             DisplayItem::Lowercase => "Lowercase names",
             DisplayItem::ExesOnly => "Executables only",
             DisplayItem::Columns => "Columns (2-4)",
+            DisplayItem::DateFormat => "Date format",
             DisplayItem::SortKey => "Sort key",
             DisplayItem::Descending => "Descending",
             DisplayItem::DirsFirst => "Directories first",
@@ -82,6 +85,7 @@ impl DisplayItem {
             DisplayItem::Lowercase => on_off(cfg.lowercase),
             DisplayItem::ExesOnly => on_off(cfg.exes_only),
             DisplayItem::Columns => cfg.columns.to_string(),
+            DisplayItem::DateFormat => date_format_label(&cfg.date_format),
             DisplayItem::SortKey => cfg.sort.label().to_string(),
             DisplayItem::Descending => on_off(cfg.descending),
             DisplayItem::DirsFirst => on_off(cfg.dirs_first),
@@ -99,6 +103,7 @@ impl DisplayItem {
             DisplayItem::Lowercase => cfg.lowercase = !cfg.lowercase,
             DisplayItem::ExesOnly => cfg.exes_only = !cfg.exes_only,
             DisplayItem::Columns => cfg.columns = if cfg.columns >= 4 { 2 } else { cfg.columns + 1 },
+            DisplayItem::DateFormat => cfg.date_format = next_date_format(&cfg.date_format),
             DisplayItem::SortKey => cfg.sort = cfg.sort.cycle(1),
             DisplayItem::Descending => cfg.descending = !cfg.descending,
             DisplayItem::DirsFirst => cfg.dirs_first = !cfg.dirs_first,
@@ -107,6 +112,38 @@ impl DisplayItem {
             DisplayItem::BarModifierSwitch => cfg.bar_modifier_switch = !cfg.bar_modifier_switch,
         }
         true
+    }
+}
+
+/// 설정 값을 사람이 읽을 이름으로. `auto` 는 실제 적용 형식까지 함께 보여 준다.
+pub fn date_format_label(setting: &str) -> String {
+    let setting = setting.trim();
+    for (value, label) in crate::fsutil::DATE_FORMATS {
+        if (setting.is_empty() && value == "auto") || setting == value {
+            if value == "auto" {
+                return format!("{label} = {}", crate::fsutil::resolve_date_format(setting));
+            }
+            return label.to_string();
+        }
+    }
+    setting.to_string()
+}
+
+/// 다음 시간 형식(auto → 26-12-12 → 2026-12-12 → 12-12 → 날짜만 → 시각만 → auto).
+pub fn next_date_format(setting: &str) -> String {
+    let setting = setting.trim();
+    let current = if setting.is_empty() { "auto" } else { setting };
+    let idx = crate::fsutil::DATE_FORMATS
+        .iter()
+        .position(|(value, _)| *value == current)
+        .unwrap_or(0);
+    let next = (idx + 1) % crate::fsutil::DATE_FORMATS.len();
+    let value = crate::fsutil::DATE_FORMATS[next].0;
+    // auto 는 빈 문자열로 저장한다(설정 파일이 간결해진다).
+    if value == "auto" {
+        String::new()
+    } else {
+        value.to_string()
     }
 }
 

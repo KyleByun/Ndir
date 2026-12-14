@@ -1,22 +1,41 @@
 #!/bin/sh
 # Ndir 버전 규칙: 가운데 자리는 GitHub 에 push 할 때 1 오른다.
-# (첫 자리는 손으로, 마지막은 build.rs 가 빌드마다 센다.)
 #
-# Git 은 훅을 부르기 **전에** 보낼 커밋을 이미 정해 둔다. 그래서 훅에서 커밋만 만들면
-# 그 커밋은 전송되지 않는다. 여기서는 버전을 올려 커밋한 뒤 **그 커밋을 직접 push** 하고,
-# 오래된 refspec 으로 나가려던 원래 push 는 중단시킨다(exit 1).
+# 이 훅은 **부작용이 없다**(커밋도 push 도 하지 않는다). Git 은 훅을 부르기 전에 보낼
+# 커밋을 정해 두므로, 훅에서 버전 커밋을 만들어 대신 push 하면
+#   (1) `--dry-run` 에서도 원격이 바뀌고,
+#   (2) 사용자가 지정한 ref 가 아니라 현재 브랜치가 올라가고,
+#   (3) 바깥 명령의 종료 코드가 실제 결과와 어긋난다.
+# 그래서 올리는 일은 `scripts/release_push.sh` 가 하고(버전 올림 → 커밋 → push 한 번),
+# 이 훅은 **가운데 자리가 올라 있지 않은 push 를 거절**해 규칙이 조용히 깨지지 않게 한다.
 #
-# 이미 버전 커밋이 HEAD 라면(앞선 push 가 거절되어 재시도하는 경우) 다시 올리지 않고
-# 그대로 보낸다 — 한 번의 릴리스에서 가운데 자리가 두 번 오르지 않게 한다.
+# 예외: 태그·브랜치 삭제, 원격에 아직 없는 브랜치(첫 push), VERSION 이 없는 옛 커밋.
 set -eu
 
-remote="${1:-origin}"
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-# 훅 입력: <local ref> <local sha> <remote ref> <remote sha> 한 줄씩.
-# 브랜치 push 일 때만 버전을 올린다(태그·브랜치 삭제는 건드리지 않는다).
-target=""
+# $1 의 MAJOR 또는 MINOR 가 $2 보다 높은가(patch 만으로는 통과하지 않는다).
+minor_or_major_bumped() {
+  a_major=$(printf '%s' "$1" | cut -d. -f1)
+  a_minor=$(printf '%s' "$1" | cut -d. -f2)
+  b_major=$(printf '%s' "$2" | cut -d. -f1)
+  b_minor=$(printf '%s' "$2" | cut -d. -f2)
+  if [ "$a_major" -gt "$b_major" ]; then
+    return 0
+  fi
+  if [ "$a_major" -lt "$b_major" ]; then
+    return 1
+  fi
+  [ "$a_minor" -gt "$b_minor" ]
+}
+
+input=$(mktemp 2>/dev/null || echo "/tmp/ndir-prepush-$$")
+trap 'rm -f "$input"' EXIT
+cat > "$input"
+[ -s "$input" ] || exit 0
+
+blocked=0
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ -n "${remote_ref:-}" ] || continue
   case "$remote_ref" in
@@ -26,39 +45,31 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   case "$local_sha" in
     0000000000000000000000000000000000000000) continue ;;
   esac
-  target="$remote_ref"
-  break
-done
+  case "${remote_sha:-}" in
+    0000000000000000000000000000000000000000|'') continue ;;
+  esac
 
-if [ -z "$target" ]; then
-  exit 0
-fi
+  local_version=$(git show "$local_sha:VERSION" 2>/dev/null | tr -d ' \n' || true)
+  remote_version=$(git show "$remote_sha:VERSION" 2>/dev/null | tr -d ' \n' || true)
+  [ -n "$local_version" ] || continue
+  [ -n "$remote_version" ] || continue
 
-branch="${target#refs/heads/}"
+  # 가운데 자리(또는 첫 자리)가 올라야 한다. patch 만 올린 push 는 규칙 위반이다
+  # (patch 는 빌드가 올리는 값이고, push 는 minor 를 올린다).
+  if minor_or_major_bumped "$local_version" "$remote_version"; then
+    continue
+  fi
 
-# 이미 올려 둔 버전 커밋이 HEAD 면(거절된 push 재시도) 그 커밋을 그대로 보낸다.
-if git log -1 --pretty=%s | grep -q '^Bump version to '; then
-  printf 'version already bumped (%s) — pushing as-is\n' "$(git log -1 --pretty=%s)" >&2
-  git push "$remote" "HEAD:$branch" >/dev/null
-  printf 'pushed HEAD to %s %s\n' "$remote" "$target" >&2
-  printf 'note: the "failed to push" line below is expected — the bumped commit is already on the remote\n' >&2
+  printf '\nPush blocked: the middle (or first) version digit was not bumped.\n' >&2
+  printf '  remote %s -> local %s\n' "$remote_version" "$local_version" >&2
+  printf 'Only the last digit changed — that is the build number, not a release.\n' >&2
+  printf 'Run this instead of git push:\n' >&2
+  printf '  ./scripts/release_push.sh            # bump minor, commit, push\n' >&2
+  printf '  ./scripts/release_push.sh --dry-run  # check only, no changes\n' >&2
+  blocked=1
+done < "$input"
+
+if [ "$blocked" -ne 0 ]; then
   exit 1
 fi
-
-before=$(./scripts/bump_version.sh show)
-./scripts/bump_version.sh minor >/dev/null
-after=$(./scripts/bump_version.sh show)
-printf 'Ndir version: %s -> %s (minor bump on push)\n' "$before" "$after" >&2
-
-# 버전 파일만 커밋한다(작업 중인 다른 변경은 건드리지 않는다).
-git add Cargo.toml Cargo.lock
-if ! git diff --cached --quiet -- Cargo.toml Cargo.lock; then
-  git commit -m "Bump version to $after" -- Cargo.toml Cargo.lock >/dev/null
-  printf 'committed "Bump version to %s"\n' "$after" >&2
-fi
-
-# 방금 만든 커밋을 그대로 보낸다(훅 재귀를 피하려고 --no-verify).
-git push --no-verify "$remote" "HEAD:$branch" >/dev/null
-printf 'pushed %s to %s %s\n' "$after" "$remote" "$target" >&2
-printf 'note: the "failed to push" line below is expected — the bumped commit is already on the remote\n' >&2
-exit 1
+exit 0

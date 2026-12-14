@@ -81,6 +81,32 @@ fn pad_left(s: &str, width: usize) -> String {
 }
 
 /// 파일 한 줄을 칸 폭에 맞춰 만든다.
+/// 크기·시간 칸은 내용에 맞춰 고정하고, 남는 폭을 이름에 준다.
+const SIZE_COL_W: usize = 9;
+
+/// 표시 폭 기준으로 `offset` 칸을 건너뛴 뒤 `width` 칸만큼 잘라 낸다(마퀴 스크롤용).
+fn slice_by_cells(text: &str, offset: usize, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut skipped = 0usize;
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if skipped < offset {
+            skipped += cw;
+            continue;
+        }
+        if used + cw > width {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out
+}
+
 pub fn entry_line(app: &App, e: &Entry, width: usize, selected: bool) -> Line<'static> {
     let mut fg = category_style(app, e);
     if fsutil::is_hidden(&e.name) && !selected {
@@ -106,10 +132,11 @@ pub fn entry_line(app: &App, e: &Entry, width: usize, selected: bool) -> Line<'s
         name = format!("*{name}");
     }
     let size = e.size_label();
+    // 시간은 **있는 그대로의 폭**을 확보한다 — 잘리면 시각을 읽을 수 없다.
     let time = if e.is_parent {
         String::new()
     } else {
-        e.short_time()
+        e.short_time(&app.date_fmt)
     };
     let attrs = if app.cfg.show_attrs {
         e.attrs()
@@ -126,20 +153,27 @@ pub fn entry_line(app: &App, e: &Entry, width: usize, selected: bool) -> Line<'s
     }
     let used = attr_w;
     let rest = width.saturating_sub(used);
-    if rest >= 33 {
-        let name_w = rest.saturating_sub(22);
-        spans.push(Span::styled(pad(&name, name_w), fg));
+    let time_w = time.width();
+    // 이름이 최소 8칸은 남도록 시간 칸을 줄인다(아주 좁은 화면 대비).
+    let fixed = SIZE_COL_W + 1 + time_w + 1;
+    if rest >= fixed + 8 {
+        let name_w = rest - fixed;
+        spans.push(Span::styled(
+            name_cell(app, &name, name_w, selected),
+            fg,
+        ));
         spans.push(Span::styled(" ", fg));
-        spans.push(Span::styled(pad_left(&size, 9), fg));
+        spans.push(Span::styled(pad_left(&size, SIZE_COL_W), fg));
         spans.push(Span::styled(" ", fg));
-        spans.push(Span::styled(pad_left(&time, 11), fg));
-    } else if rest >= 22 {
-        let name_w = rest.saturating_sub(10);
-        spans.push(Span::styled(pad(&name, name_w), fg));
+        spans.push(Span::styled(pad_left(&time, time_w), fg));
+    } else if rest >= SIZE_COL_W + 9 {
+        let name_w = rest.saturating_sub(SIZE_COL_W + 1);
+        spans.push(Span::styled(name_cell(app, &name, name_w, selected), fg));
         spans.push(Span::styled(" ", fg));
-        spans.push(Span::styled(pad_left(&size, 9), fg));
+        spans.push(Span::styled(pad_left(&size, SIZE_COL_W), fg));
     } else {
-        spans.push(Span::styled(pad(&name, rest), fg));
+        // 아주 좁은 칸(크기 칸도 못 넣는 폭)에서도 선택 행은 마퀴로 흐른다.
+        spans.push(Span::styled(name_cell(app, &name, rest, selected), fg));
     }
     let style = if selected {
         Style::default().bg(color(app.cfg.theme.sel_bg))
@@ -157,6 +191,47 @@ pub fn entry_line(app: &App, e: &Entry, width: usize, selected: bool) -> Line<'s
         }
     }
     Line::from(spans).style(style)
+}
+
+/// 그 줄에서 이름이 차지하는 칸 수(entry_line 의 배치 규칙과 같아야 한다).
+fn name_column_width(app: &App, e: &Entry, width: usize) -> usize {
+    let attr_w = if app.cfg.show_attrs { 11 } else { 0 };
+    let rest = width.saturating_sub(attr_w);
+    let time_w = if e.is_parent {
+        0
+    } else {
+        e.short_time(&app.date_fmt).width()
+    };
+    let fixed = SIZE_COL_W + 1 + time_w + 1;
+    if rest >= fixed + 8 {
+        rest - fixed
+    } else if rest >= SIZE_COL_W + 9 {
+        rest.saturating_sub(SIZE_COL_W + 1)
+    } else {
+        rest
+    }
+}
+
+/// 이름 칸을 만든다. 선택 행에서 이름이 길면 마퀴로 흐르고, 아니면 `…` 로 자른다.
+fn name_cell(app: &App, name: &str, width: usize, selected: bool) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let text_w = name.width();
+    if text_w <= width {
+        return pad(name, width);
+    }
+    if !selected {
+        // 선택하지 않은 줄은 잘라서 보여 준다(스크롤은 커서가 있는 줄에서만).
+        return pad(name, width);
+    }
+    let offset = app.marquee_offset(width, text_w);
+    let mut cell = slice_by_cells(name, offset, width);
+    let used = cell.width();
+    if used < width {
+        cell.push_str(&" ".repeat(width - used));
+    }
+    cell
 }
 
 pub fn draw(app: &mut App, frame: &mut Frame) {
@@ -394,9 +469,16 @@ fn draw_path_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     if !path.ends_with('/') && !path.ends_with('\\') {
         path.push('/');
     }
+    // 경로 뒤에 3칸을 띄고, 커서가 있는 항목의 이름(파일/디렉터리)을 보여 준다.
+    let cursor_name = app
+        .current_entry()
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
     let left = match app.filter.as_deref() {
-        Some(f) if !f.is_empty() => format!(" Path {path}*  [filter: {f}] "),
-        _ => format!(" Path {path}* "),
+        Some(f) if !f.is_empty() => {
+            format!(" Path {path}*  [filter: {f}]   {cursor_name} ")
+        }
+        _ => format!(" Path {path}*   {cursor_name} "),
     };
     let root = drive_label(&app.cwd);
     let right = format!(" Volume [{root}] ");
@@ -449,6 +531,11 @@ fn draw_list(app: &mut App, frame: &mut Frame, area: Rect) {
     app.hits.list_height = area.height;
     let cap = (rows * cols).max(1);
     let start = (app.sel / cap) * cap;
+    // 선택이 옮겨 가면 마퀴 스크롤을 맨 앞부터 다시 시작한다.
+    if app.marquee_sel != Some(app.sel) {
+        app.marquee_sel = Some(app.sel);
+        app.reset_marquee();
+    }
     let sep_style = Style::default().fg(color(app.cfg.theme.sep));
     for k in 0..cap {
         let idx = start + k;
@@ -474,6 +561,11 @@ fn draw_list(app: &mut App, frame: &mut Frame, area: Rect) {
             app.hits.sel_row = Some(rect.y);
         }
         let line = entry_line(app, e, w as usize, selected);
+        if selected {
+            // 이름이 칸보다 길면 다음 프레임에서도 스크롤을 이어 가야 한다.
+            app.marquee_on = line.width() > 0
+                && e.name.width() > name_column_width(app, e, w as usize);
+        }
         frame.render_widget(Paragraph::new(line), rect);
     }
     for c in 1..cols {
@@ -747,6 +839,108 @@ mod tests {
             .map(|x| (buf[(x, y)].symbol().to_string(), buf[(x, y)].fg))
             .collect()
     }
+
+    /// 마퀴: 0.3초마다 한 칸, 끝에서 잠깐 멈췄다가 되돌아온다.
+    /// Path 바: 경로 뒤 3칸, 그 다음 커서 항목 이름.
+    #[test]
+    fn path_bar_shows_the_cursor_entry_after_three_spaces() {
+        let dir = std::env::temp_dir().join("ndir_pathbar");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("adir")).unwrap();
+        std::fs::write(dir.join("a-file.txt"), "x").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        let line = |app: &mut App| -> String {
+            let backend = TestBackend::new(100, 12);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..100u16).map(|x| buf[(x, 1)].symbol().to_string()).collect()
+        };
+        // 첫 줄은 `..`, 그 다음이 폴더, 그 다음이 파일.
+        let text = line(&mut app);
+        assert!(text.contains(".."), "커서 항목이 보인다: {text:?}");
+        assert!(text.contains("*   "), "경로와 이름 사이 3칸: {text:?}");
+        app.move_sel(1);
+        let text = line(&mut app);
+        assert!(text.contains("adir"), "폴더 이름: {text:?}");
+        app.move_sel(1);
+        let text = line(&mut app);
+        assert!(text.contains("a-file.txt"), "파일 이름: {text:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 아주 좁은 칸에서도 선택 행은 마퀴로 흐른다(잘린 채 고정되지 않는다).
+    #[test]
+    fn narrow_selected_row_still_scrolls() {
+        let dir = std::env::temp_dir().join("ndir_narrow_marquee");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("very-long-file-name.txt"), "x").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        let idx = app.view.iter().position(|i| app.all[*i].name == "very-long-file-name.txt").unwrap();
+        app.sel = idx;
+        let e = app.all[app.view[idx]].clone();
+        // 폭 14 → 크기 칸도 못 넣는 구간(이름만 표시).
+        let first = entry_line(&app, &e, 14, true);
+        let first_text: String = first.spans.iter().map(|s| s.content.to_string()).collect();
+        app.marquee_start = std::time::Instant::now()
+            - std::time::Duration::from_millis(
+                (crate::app::MARQUEE_STEP_MS * (crate::app::MARQUEE_HOLD as u128 + 3)) as u64,
+            );
+        let later = entry_line(&app, &e, 14, true);
+        let later_text: String = later.spans.iter().map(|s| s.content.to_string()).collect();
+        assert_ne!(first_text, later_text, "좁은 칸에서도 흐른다: {first_text:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn marquee_scrolls_right_then_back() {
+        let dir = std::env::temp_dir().join("ndir_marquee");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        let name_w = 10;
+        let text_w = 20;
+        let step = crate::app::MARQUEE_STEP_MS;
+        let hold = crate::app::MARQUEE_HOLD as u128;
+        // 시작 시각을 과거로 옮겨 각 단계의 오프셋을 확인한다.
+        let offset_at = |app: &mut App, ms: u128| {
+            app.marquee_start = std::time::Instant::now() - std::time::Duration::from_millis(ms as u64);
+            app.marquee_offset(name_w, text_w)
+        };
+        assert_eq!(offset_at(&mut app, 0), 0, "처음엔 멈춰 있다");
+        assert_eq!(offset_at(&mut app, step * (hold - 1)), 0, "hold 동안 그대로");
+        assert_eq!(offset_at(&mut app, step * hold), 0, "hold 끝까지 그대로");
+        assert_eq!(offset_at(&mut app, step * (hold + 1)), 1, "그 다음 한 칸씩");
+        assert_eq!(offset_at(&mut app, step * (hold + 9)), 9);
+        assert_eq!(offset_at(&mut app, step * (hold + 10)), 10, "오른쪽 끝(확장자까지)");
+        assert_eq!(offset_at(&mut app, step * (hold + 10 + hold)), 10, "끝에서 잠깐 멈춘다");
+        assert_eq!(offset_at(&mut app, step * (hold + 10 + hold + 1)), 9, "되돌아오기 시작");
+        // 넘치지 않으면 스크롤하지 않는다.
+        assert_eq!(app.marquee_offset(30, 20), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 시간 칸은 잘리지 않고, 이름이 남는 폭을 쓴다.
+    #[test]
+    fn time_column_is_never_truncated() {
+        let dir = std::env::temp_dir().join("ndir_timecol");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let app = App::new(Config::default(), Some(dir.clone()));
+        let e = &app.all[app.view.iter().position(|i| app.all[*i].name == "a.txt").unwrap()];
+        let time = e.short_time(&app.date_fmt);
+        let line = entry_line(&app, e, 60, false);
+        let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(
+            text.contains(&time),
+            "시간이 온전히 보인다: {text:?} / 기대 {time:?}"
+        );
+        // 이름 칸 폭 = 전체 - (크기 9 + 구분 2 + 시간 폭)
+        let name_w = name_column_width(&app, e, 60);
+        assert_eq!(name_w + SIZE_COL_W + 2 + time.width(), 60, "폭이 정확히 맞는다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn modifier_bar_does_not_repeat_the_chord_per_key() {

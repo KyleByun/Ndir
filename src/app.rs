@@ -314,6 +314,11 @@ pub struct RunRequest {
 }
 
 /// 백그라운드 폴더 크기 측정 작업.
+/// 마퀴 스크롤: 한 칸 이동에 걸리는 시간(0.3초).
+pub const MARQUEE_STEP_MS: u128 = 300;
+/// 마퀴 스크롤: 양 끝에서 멈춰 있는 시간(칸 수 × 0.3초 = 약 1.5초).
+pub const MARQUEE_HOLD: usize = 5;
+
 pub struct MeasureJob {
     pub root: PathBuf,
     pub rx: Receiver<crate::size_index::MeasureMsg>,
@@ -377,6 +382,14 @@ pub struct App {
     pub last_click: Option<(std::time::Instant, u16, u16)>,
     /// Tab 으로 왔다갔다 하는 상대 폴더. 없으면 Tab 이 폴더 선택(NCD)을 연다.
     pub alt_dir: Option<PathBuf>,
+    /// 목록 시간 칸에 쓸 chrono 형식(설정의 `date_format` 을 시작할 때 풀어 둔다).
+    pub date_fmt: String,
+    /// 선택한 줄의 파일명이 칸보다 길어 마퀴 스크롤 중인지(그리는 중에 갱신).
+    pub marquee_on: bool,
+    /// 마퀴 스크롤 기준 시각 — 선택이 바뀌면 처음부터 다시 시작한다.
+    pub marquee_start: std::time::Instant,
+    /// 마지막으로 그린 선택 위치(바뀌면 마퀴를 처음부터).
+    pub marquee_sel: Option<usize>,
 }
 
 impl App {
@@ -387,6 +400,9 @@ impl App {
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
         let cmd_history = cfg.cmd_history.clone();
+        // cfg 를 옮기기 전에 설정에서 뽑아 둔다.
+        let tab_dir = cfg.tab_dir.clone();
+        let date_fmt = crate::fsutil::resolve_date_format(&cfg.date_format);
         let mut app = App {
             cfg,
             cwd,
@@ -417,7 +433,11 @@ impl App {
             dirs: 0,
             bytes: 0,
             last_click: None,
-            alt_dir: None,
+            alt_dir: tab_dir,
+            date_fmt,
+            marquee_on: false,
+            marquee_start: std::time::Instant::now(),
+            marquee_sel: None,
         };
         app.refresh();
         app
@@ -519,6 +539,35 @@ impl App {
         let next = self.sel as i32 + delta;
         self.sel = next.clamp(0, self.view.len() as i32 - 1) as usize;
         self.last_jump = None;
+        self.reset_marquee();
+    }
+
+    /// 마퀴 스크롤을 처음(맨 앞)부터 다시 시작한다 — 선택이 바뀔 때 부른다.
+    pub fn reset_marquee(&mut self) {
+        self.marquee_start = std::time::Instant::now();
+    }
+
+    /// 선택한 줄 이름의 마퀴 오프셋(표시 폭 기준). 넘치지 않으면 0.
+    ///
+    /// `0.3초에 한 칸` 씩 오른쪽 끝(확장자까지)으로 갔다가 다시 왼쪽으로 돌아온다.
+    /// 양 끝에서는 잠깐(`MARQUEE_HOLD` 칸 분량) 멈춰 읽을 시간을 준다.
+    pub fn marquee_offset(&self, name_w: usize, text_w: usize) -> usize {
+        if name_w == 0 || text_w <= name_w {
+            return 0;
+        }
+        let max = text_w - name_w;
+        let steps = (self.marquee_start.elapsed().as_millis() / MARQUEE_STEP_MS) as usize;
+        let cycle = MARQUEE_HOLD + max + MARQUEE_HOLD + max;
+        let t = steps % cycle.max(1);
+        if t < MARQUEE_HOLD {
+            0
+        } else if t < MARQUEE_HOLD + max {
+            t - MARQUEE_HOLD
+        } else if t < MARQUEE_HOLD * 2 + max {
+            max
+        } else {
+            max - (t - (MARQUEE_HOLD * 2 + max))
+        }
     }
 
     pub fn move_column(&mut self, delta: i32) {
@@ -731,9 +780,16 @@ impl App {
         let old = self.cwd.clone();
         self.chdir(path);
         if self.cwd != old {
-            self.alt_dir = Some(old);
+            self.set_alt_dir(Some(old));
             self.status = format!("Folder: {}", fsutil::short_path(&self.cwd));
         }
+    }
+
+    /// Tab 짝 폴더를 바꾸고 설정에 저장한다 — 다음 실행에서도 그대로 쓴다.
+    pub fn set_alt_dir(&mut self, dir: Option<PathBuf>) {
+        self.alt_dir = dir.clone();
+        self.cfg.tab_dir = dir;
+        let _ = self.cfg.save();
     }
 
     /// Tab: 짝이 되는 폴더가 있으면 서로 맞바꾸고, 없으면 NCD 로 폴더를 고르게 한다.
@@ -750,7 +806,7 @@ impl App {
         }
         let old = self.cwd.clone();
         self.chdir(alt);
-        self.alt_dir = Some(old);
+        self.set_alt_dir(Some(old));
         self.status = format!("Folder: {}", fsutil::short_path(&self.cwd));
     }
 
@@ -1925,6 +1981,27 @@ mod tests {
         let first = std::fs::canonicalize(&first).unwrap();
         let second = std::fs::canonicalize(&second).unwrap();
         (App::new(Config::default(), Some(first.clone())), first, second)
+    }
+
+    #[test]
+    fn tab_folder_is_remembered_in_the_settings() {
+        let dir = std::env::temp_dir().join(format!("ndir_tabdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        // 설정 파일에 남는지(직렬화) 확인한다 — 실제 파일은 건드리지 않는다.
+        let mut cfg = Config::default();
+        cfg.tab_dir = Some(dir.join("b"));
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.tab_dir.as_deref(), Some(dir.join("b").as_path()));
+        // 다음 실행에서 복원되어 Tab 이 바로 그 폴더로 간다.
+        let mut app = App::new(back, Some(dir.join("a")));
+        assert_eq!(app.alt_dir.as_deref(), Some(dir.join("b").as_path()));
+        app.toggle_dir();
+        assert_eq!(app.cwd, dir.join("b"), "복원된 짝으로 이동");
+        assert_eq!(app.alt_dir.as_deref(), Some(dir.join("a").as_path()), "되돌아올 짝도 유지");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

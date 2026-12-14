@@ -506,6 +506,10 @@ fn main() -> io::Result<()> {
         if app.task.is_some() || app.find_running() || app.measure.is_some() {
             dirty = true;
         }
+        // 긴 파일명은 커서가 머무는 동안 0.3초마다 한 칸씩 흐르므로 계속 다시 그린다.
+        if app.marquee_on {
+            dirty = true;
+        }
         if dirty {
             terminal.draw(|f| ui::draw(&mut app, f))?;
             if app.modal_has_cursor() {

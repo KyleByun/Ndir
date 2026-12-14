@@ -110,11 +110,12 @@ impl Entry {
         }
     }
 
-    pub fn short_time(&self) -> String {
+    /// 수정 시각을 `fmt`(chrono 형식) 로 표기한다. 없으면 `-`.
+    pub fn short_time(&self, fmt: &str) -> String {
         match self.modified {
             Some(t) => {
                 let dt: DateTime<Local> = t.into();
-                dt.format("%m-%d %H:%M").to_string()
+                dt.format(fmt).to_string()
             }
             None => "-".to_string(),
         }
@@ -148,6 +149,141 @@ impl Entry {
 
 pub fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
+}
+
+/// 목록 시간 칸의 기본 형식 — 연도를 두 자리로 보여 준다(`26-12-12 15:04`).
+pub const DEFAULT_DATE_FORMAT: &str = "%y-%m-%d %H:%M";
+/// 설정에서 고를 수 있는 시간 형식들(첫 항목이 `auto`).
+pub const DATE_FORMATS: [(&str, &str); 6] = [
+    ("auto", "Auto (from the system)"),
+    ("%y-%m-%d %H:%M", "26-12-12 15:04"),
+    ("%Y-%m-%d %H:%M", "2026-12-12 15:04"),
+    ("%m-%d %H:%M", "12-12 15:04"),
+    ("%y-%m-%d", "26-12-12"),
+    ("%H:%M", "15:04"),
+];
+
+/// 설정 값(`auto` 또는 형식 문자열)을 실제 chrono 형식으로 푼다.
+pub fn resolve_date_format(setting: &str) -> String {
+    let trimmed = setting.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return detect_date_format();
+    }
+    trimmed.to_string()
+}
+
+/// OS 의 짧은 날짜 표기를 읽어 형식을 정한다. 못 읽으면 `DEFAULT_DATE_FORMAT`.
+///
+/// Unix 는 `LC_TIME` 등 로케일을 따르는 `date +%x` 출력을 보고 **연·월·일 순서**만
+/// 가져온다(구분자는 앱의 `-` 로 통일, 연도는 두 자리). Windows 는 로케일 API 를 쓰지
+/// 않고 같은 기본값을 쓴다 — 지역 설정 문자열을 읽는 표준 방법이 없기 때문이다.
+pub fn detect_date_format() -> String {
+    #[cfg(unix)]
+    {
+        if let Some(order) = os_date_order() {
+            return match order {
+                DateOrder::YearMonthDay => "%y-%m-%d %H:%M",
+                DateOrder::MonthDayYear => "%m-%d-%y %H:%M",
+                DateOrder::DayMonthYear => "%d-%m-%y %H:%M",
+            }
+            .to_string();
+        }
+    }
+    DEFAULT_DATE_FORMAT.to_string()
+}
+
+/// OS 가 보여 주는 날짜의 연·월·일 순서.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateOrder {
+    YearMonthDay,
+    MonthDayYear,
+    DayMonthYear,
+}
+
+/// `date +%x` 출력에서 순서를 알아낸다(Unix).
+///
+/// 로케일이 실제로 설치되어 있지 않으면 `%x` 가 C 로케일 기본값(`12/14/26`)을 돌려준다.
+/// 그 값을 '시스템 설정 정보'로 오해하지 않도록, C 로케일 출력과 **같으면 정보 없음**으로
+/// 보고 기본값(YY-MM-DD)을 쓴다.
+#[cfg(unix)]
+fn os_date_order() -> Option<DateOrder> {
+    let out = std::process::Command::new("date").arg("+%x").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let c_locale = std::process::Command::new("date")
+        .env("LC_ALL", "C")
+        .arg("+%x")
+        .output()
+        .ok()?;
+    if text.trim() == String::from_utf8_lossy(&c_locale.stdout).trim() {
+        // 사용자가 정한 로케일이 실제로 적용되지 않았다 — 기본값을 쓴다.
+        return None;
+    }
+    // 오늘의 월·일 값으로 어느 자리가 월인지 확인한다(2/2 자리 조합을 가릴 수 있다).
+    let month = std::process::Command::new("date").arg("+%m").output().ok()?;
+    let day = std::process::Command::new("date").arg("+%d").output().ok()?;
+    let month: u32 = String::from_utf8_lossy(&month.stdout).trim().parse().ok()?;
+    let day: u32 = String::from_utf8_lossy(&day.stdout).trim().parse().ok()?;
+    parse_date_order(text.trim(), month, day)
+}
+
+/// 날짜 문자열의 숫자 덩어리를 보고 순서를 판단한다.
+///
+/// 예: `12/14/2026` → 월·일·연, `2026. 12. 14.` → 연·월·일, `14.12.2026` → 일·월·연.
+pub fn parse_date_order(text: &str, month: u32, day: u32) -> Option<DateOrder> {
+    let runs: Vec<(usize, u32)> = split_number_runs(text);
+    if runs.len() != 3 {
+        return None;
+    }
+    // 1) 네 자리 이상인 자리가 있으면 그 자리가 연도다.
+    // 2) 두 자리 연도면 오늘의 월·일이 아닌 자리를 연도로 본다.
+    let year_at = match runs.iter().position(|(len, _)| *len >= 3) {
+        Some(i) => i,
+        None => {
+            let month_at = runs.iter().position(|(_, v)| *v == month)?;
+            let day_at = runs.iter().position(|(_, v)| *v == day && runs[month_at].1 != day)?;
+            (0..3).find(|i| *i != month_at && *i != day_at)?
+        }
+    };
+    let rest: Vec<(usize, u32)> = runs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != year_at)
+        .map(|(i, (_, v))| (i, *v))
+        .collect();
+    // 남은 두 자리 중 오늘의 '월'과 같은 쪽을 찾는다.
+    let month_first = match (rest[0].1 == month, rest[1].1 == month) {
+        (true, false) => true,
+        (false, true) => false,
+        // 월을 가릴 수 없으면 '일'로 가른다(둘 다 같으면 첫 자리를 월로 본다).
+        _ => !(rest[0].1 == day && rest[1].1 != day),
+    };
+    match (year_at, month_first) {
+        (0, _) => Some(DateOrder::YearMonthDay),
+        (2, true) => Some(DateOrder::MonthDayYear),
+        (2, false) => Some(DateOrder::DayMonthYear),
+        _ => None,
+    }
+}
+
+/// 문자열에서 숫자 덩어리(연속된 숫자)를 (자리수, 값) 으로 뽑는다.
+fn split_number_runs(text: &str) -> Vec<(usize, u32)> {
+    let mut out: Vec<(usize, u32)> = Vec::new();
+    let mut digits = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            out.push((digits.len(), digits.parse().unwrap_or(0)));
+            digits.clear();
+        }
+    }
+    if !digits.is_empty() {
+        out.push((digits.len(), digits.parse().unwrap_or(0)));
+    }
+    out
 }
 
 pub fn scan_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
@@ -745,6 +881,41 @@ pub fn total_space(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_order_is_read_from_the_os_format() {
+        // en_US 12/14/2026, ko_KR 2026. 12. 14., de_DE 14.12.2026
+        assert_eq!(
+            parse_date_order("12/14/2026", 12, 14),
+            Some(DateOrder::MonthDayYear)
+        );
+        assert_eq!(
+            parse_date_order("2026. 12. 14.", 12, 14),
+            Some(DateOrder::YearMonthDay)
+        );
+        assert_eq!(
+            parse_date_order("14.12.2026", 12, 14),
+            Some(DateOrder::DayMonthYear)
+        );
+        // 두 자리 연도도 연도로 인식한다.
+        assert_eq!(parse_date_order("26-12-14", 12, 14), Some(DateOrder::YearMonthDay));
+        // 형식이 아니면 판단하지 않는다(기본값으로 떨어진다).
+        assert_eq!(parse_date_order("2026", 12, 14), None);
+    }
+
+    #[test]
+    fn auto_date_format_falls_back_to_two_digit_year() {
+        // 설정 값 해석: 빈 값/auto 는 감지 결과, 명시 값은 그대로.
+        assert_eq!(resolve_date_format("%H:%M"), "%H:%M");
+        let auto = resolve_date_format("");
+        assert!(
+            auto.contains("%y") || auto.contains("%Y"),
+            "연도가 들어간다: {auto}"
+        );
+        assert!(auto.contains("%H:%M"), "시각도 보여 준다: {auto}");
+        // 알 수 없는 형식이라도 그대로 쓴다(사용자가 직접 넣은 값).
+        assert_eq!(resolve_date_format("%d.%m"), "%d.%m");
+    }
 
     #[test]
     fn size_units_switch_at_thousand_steps() {
