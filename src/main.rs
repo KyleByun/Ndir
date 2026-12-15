@@ -122,11 +122,7 @@ fn desired_key_flags(app: &App) -> u8 {
     if !app.keyboard_enhanced {
         return 0;
     }
-    let typing = matches!(
-        app.modal,
-        app::Modal::Input(_) | app::Modal::ChooseDir(_)
-    );
-    if typing || !app.cfg.bar_modifier_switch {
+    if app.is_text_entry() || !app.cfg.bar_modifier_switch {
         FLAGS_BASE
     } else {
         FLAGS_BASE | FLAG_ALL_KEYS
@@ -628,5 +624,33 @@ mod install_tests {
         let dir = PathBuf::from("/tmp/x");
         let name = if cfg!(windows) { "ndir.exe" } else { "ndir" };
         assert_eq!(dir.join(name).file_name().unwrap(), name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::config::Config;
+
+    /// 글자 입력 창(찾기 등)에서는 플래그 8 을 빼야 Shift+8 이 `*` 로 온다.
+    #[test]
+    fn text_entry_modals_drop_the_all_keys_flag() {
+        let dir = std::env::temp_dir().join(format!("ndir_flags_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.keyboard_enhanced = true;
+        assert_ne!(
+            desired_key_flags(&app) & FLAG_ALL_KEYS,
+            0,
+            "목록에서는 모든 키 이벤트를 받는다"
+        );
+        app.open_find();
+        assert_eq!(
+            desired_key_flags(&app) & FLAG_ALL_KEYS,
+            0,
+            "찾기 창에서는 flag 8 을 끈다"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

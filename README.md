@@ -75,7 +75,8 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
   cursor (file or folder), so you always know what is selected without moving your eyes.
   The bottom bar writes the chord once (`Ctrl`) and highlights the key letter inside the
   action word — `Ctrl Copy`, `Ctrl Move`; keys that are not in the word (`Ctrl Z` for
-  compress) stay in front. The letters are yellow, and turn **red while `Ctrl` is held**
+  compress) stay in front. On the right it shows the hidden-files toggle (`. Hidden`,
+  `. [Hidden]` when on, clickable) next to NCD / QCD / Menu. The letters are yellow, and turn **red while `Ctrl` is held**
   (in terminals that report a bare `Ctrl` press)
 - **2 to 4 columns** of the same directory (`Ctrl+Right` / `Ctrl+Left`), flowing top to
   bottom like the original
@@ -93,7 +94,7 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
 - Copying inside the same folder auto-numbers the new file (`test.txt` → `test_2.txt`)
 - Delete goes to the **system trash**; `Shift+Del` deletes permanently
 - Zip archives: browse the contents, select entries with `Space`, extract only those
-- Live filter (`?`), path/mask filter (`Ctrl+F`), shell command with output popup (`/`)
+- Live filter (`?`), find files by name pattern (`Ctrl+F`), shell command with output popup (`/`)
 - File sizes in 1000-based units (`999`, `1.0K`, `2.5M`, `1.5G`)
 
 **Navigation**
@@ -136,7 +137,7 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
 
 ## Version rule
 
-`MAJOR.MINOR.PATCH` (for example `0.10.1`):
+`MAJOR.MINOR.PATCH` (for example `0.13.1`):
 
 | digit | goes up when | how |
 | --- | --- | --- |
@@ -151,10 +152,10 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
   `VERSION`/`Cargo.toml`/`Cargo.lock` and pushes once, so the exit code matches reality.
   `--dry-run` changes nothing. It refuses to run when the requested branch is not the one
   you have checked out (the version commit must be on the pushed branch).
-- `scripts/build_release.sh` first fetches the remote and, if another machine has already
-  published a higher number, adopts it — so two checkouts cannot ship the same number.
-  It then bumps the patch once, pins `NDIR_BUILD_NUM`/`NDIR_BUILD_EPOCH`, builds every
-  target, and copies only when all artifacts exist (a failed `cargo` aborts the script).
+- `scripts/build_release.sh` bumps the patch once, pins `NDIR_BUILD_NUM`/`NDIR_BUILD_EPOCH`
+  so every target gets the same number, builds all of them, and copies only when all
+  artifacts exist (a failed `cargo` aborts the script). Commit the new `VERSION` with the
+  release. Numbers are handed out per working copy — one copy per machine is assumed.
 - The `pre-push` hook (installed once per clone with `./scripts/install_hooks.sh`) never
   commits or pushes. It **refuses** a push whose middle (or first) digit was not raised —
   a patch-only bump is a build, not a release — and prints the command to use instead.
@@ -217,7 +218,7 @@ ndir --help          # short key reference
 | `PgUp` / `PgDn` | one screen up / down |
 | `Enter` | open directory, run program, view archive or text (documents open in the OS viewer) |
 | `Space` | mark / unmark the file |
-| `.` / `\` | parent directory / root |
+| `Backspace` / `\` | parent directory / root (`..` row also works) |
 | `[` / `]` | previous / next drive |
 | `Shift+D` | drives / volumes picker (Enter jumps to it) |
 | letter key | jump to the next file starting with that letter |
@@ -334,6 +335,18 @@ temp file plus rename so a crash never leaves it half-written. When the machine 
 each drive is a top-level row (`Home` jumps to them); in pick mode (`Shift+F`, `Tab`)
 `Enter` moves to the selected folder and `Esc` cancels.
 
+The destination picker (copy / move / extract) uses the same tree, so the same keys work
+there: `F2` rescan, `F3` change drive, `F6` rename, `F7` mkdir, `F8` delete, `F9` size —
+you can create or tidy a folder without leaving the picker, and it comes back with the
+new entry selected. `Esc` returns to the screen that opened the picker (the archive
+listing, when you came from there) even after you created or deleted a folder.
+The current folder (and its ancestors) cannot be deleted; the picker then stays open
+and shows the reason on its bottom line. Deleting runs in the background (`Esc` cancels)
+and the summary reports how many were removed and how many failed; failed paths and their
+causes are listed in a result window on top of the picker. Cancelling still reports how
+many were deleted and any errors seen so far; a target that is already gone is skipped,
+while a permission error counts as a failure.
+
 Inside the archive viewer: `Space` marks an entry, `a` marks all, and `e` extracts the
 marked entries (or everything when nothing is marked). Extraction asks for the target
 folder first — `Enter` extracts, `Esc` returns to the archive listing.
@@ -412,6 +425,13 @@ Windows and macOS use the platform config directory.
 - Some terminals (Ghostty, for instance) never deliver a bare `Shift`/`Ctrl` press. The
   bar then stays on the plain set; it does **not** guess from key combinations
   (that guess was removed because it changed the bar on ordinary Ctrl shortcuts).
+- Under the kitty keyboard protocol's "report all keys" mode a shifted key arrives as
+  its unshifted character plus `Shift` (`Shift+8` → `8`+Shift). Ndir maps the US-layout
+  shifted symbols back (`8`→`*`, `/`→`?`, `;`→`:` …) **only while a text field is open**
+  (Find, Filter, command, rename) and drops that mode there too, so typing `*.log` in the
+  Find dialog's Name field works in Ghostty. Browsing is left untouched, and the mapping
+  assumes a US layout. In the file list, `Shift+/` is handled directly as the Filter key
+  (the plain `/` opens the command line).
 - Tested on Linux (Wayland, Ghostty). Windows and macOS are cross-checked by
   `cargo check` only — the code paths exist but are unverified in a real session.
 - A terminal font whose Hangul glyphs are exactly twice as wide as the Latin ones
@@ -504,6 +524,8 @@ cargo build --release && ./target/release/ndir --install
 - 기능키 바, Path 바, 파일 목록, 상태줄, 액션 바로 이어지는 Mdir식 레이아웃.
   Path 바는 폴더 경로에 이어 **3칸 띄고 커서가 있는 항목의 이름**(파일 또는 폴더)을
   보여 줍니다 — 시선을 옮기지 않고도 무엇이 선택됐는지 알 수 있습니다.
+  액션 바 오른쪽에는 숨김 표시 토글(`. Hidden`, 켜지면 `. [Hidden]`, 클릭 가능)이
+  NCD / QCD / Menu 옆에 있습니다.
   하단 바는 조합키를 한 번만 쓰고(`Ctrl`) 동작 이름 안의 핫키 글자를 강조합니다 —
   `Ctrl Copy`, `Ctrl Move`. 이름에 없는 키(압축 `Z` 등)는 앞에 붙습니다. 핫키 글자는
   노란색이고, **`Ctrl` 을 누르고 있으면 붉은색**으로 바뀝니다(단독 `Ctrl` 입력을 보내는
@@ -522,7 +544,7 @@ cargo build --release && ./target/release/ndir --install
 - 같은 폴더로 복사하면 이름을 자동으로 붙입니다 (`test.txt` → `test_2.txt`)
 - 삭제는 **시스템 휴지통**으로. `Shift+Del`은 확인 없이 즉시 영구 삭제
 - zip 압축 파일은 목록을 보고, `Space`로 골라 **지정한 항목만** 풀 수 있습니다
-- 실시간 필터(`?`), 경로/파일스펙(`Ctrl+F`), 셸 명령과 결과 팝업(`/`)
+- 실시간 필터(`?`), 이름 무늬로 파일 찾기(`Ctrl+F`), 셸 명령과 결과 팝업(`/`)
 - 파일 크기는 1000 단위로 `999`, `1.0K`, `2.5M`, `1.5G` 처럼 표시
 
 **이동**
@@ -582,10 +604,19 @@ cargo build --release && ./target/release/ndir --install
   비어 있으면 `Enter` 가 쓸 폴더를 회색으로 보여 줍니다.
 - `Tab` 으로 두 곳을 오가고, `Esc` 는 취소입니다(목록에서 연 경우 목록으로, 압축 내용에서
   연 경우 그 화면으로 돌아갑니다).
+- **NCD 와 같은 기능키**: `F2` 다시 읽기, `F3` 드라이브, `F6` 이름 변경, `F7` 폴더 생성,
+  `F8` 삭제(`Shift+F8` 영구 삭제), `F9` 크기. 트리에서 폴더를 만들거나 정리한 뒤 고르기 창이
+  새 항목을 선택한 채로 다시 열립니다. 압축 내용 보기에서 연 경우, 그 안에서 폴더를
+  만들거나 지운 뒤에도 `Esc` 는 원래의 압축 보기 화면으로 돌아갑니다.
+- 현재 폴더(또는 그 조상)는 지울 수 없고, 그럴 때는 창을 닫지 않고 이유를 하단에 보여 줍니다.
+- 삭제는 백그라운드에서 처리되며(`Esc` 로 취소), 끝나면 결과를 하단에 `Delete done: 2 item(s)`
+  처럼 보여 줍니다. 일부만 지워졌으면 `partial`, 지우지 못한 항목이 있으면 실패 경로와
+  원인을 결과 창에 보여 줍니다. 취소해도 그때까지 지운 수와 이미 난 오류는 함께 알립니다 —
+  이미 사라진 대상은 건너뛰고 권한 오류는 실패로 셉니다.
 
 ## 버전 규칙
 
-`MAJOR.MINOR.PATCH` (예: `0.10.1`):
+`MAJOR.MINOR.PATCH` (예: `0.13.1`):
 
 | 자리 | 언제 오르나 | 방법 |
 | --- | --- | --- |
@@ -599,10 +630,10 @@ cargo build --release && ./target/release/ndir --install
 - 릴리스 push 는 `./scripts/release_push.sh` — 가운데 자리를 올리고 `VERSION`/`Cargo.toml`/
   `Cargo.lock` 을 커밋한 뒤 **한 번만** push 합니다(종료 코드가 실제 결과와 일치).
   `--dry-run` 은 아무것도 바꾸지 않으며, 요청한 브랜치가 현재 체크아웃과 다르면 거절합니다.
-- `scripts/build_release.sh` 는 먼저 원격을 확인해 **다른 기기가 이미 더 높은 번호를
-  발행했으면 그 값을 채택**합니다(두 작업 복사본이 같은 번호를 내보내지 않게). 그 다음
-  패치를 한 번 올려 `NDIR_BUILD_NUM`/`NDIR_BUILD_EPOCH` 로 고정하고 모든 타깃을 빌드하며,
-  `cargo` 가 실패하면 즉시 중단하고 산출물이 모두 있을 때만 `bin/` 으로 복사합니다.
+- `scripts/build_release.sh` 는 패치를 한 번 올려 `NDIR_BUILD_NUM`/`NDIR_BUILD_EPOCH` 로
+  고정한 뒤 모든 타깃을 빌드하고, 산출물이 모두 있을 때만 `bin/` 으로 복사합니다
+  (`cargo` 가 실패하면 즉시 중단). 새 `VERSION` 은 릴리스와 함께 커밋하세요. 번호는 작업
+  복사본 하나를 기준으로 매깁니다(기계마다 복사본 하나를 가정).
 - `pre-push` 훅(클론마다 `./scripts/install_hooks.sh` 로 설치)은 커밋도 push 도 하지
   않습니다. **가운데(또는 첫) 자리가 올라 있지 않은 push 를 거절**하고 대신 쓸 명령을
   안내합니다 — patch 만 올린 것은 릴리스가 아니라 빌드이기 때문입니다. 부작용이 없으므로
@@ -664,7 +695,7 @@ ndir --help          # 간단한 키 안내
 | `PgUp` / `PgDn` | 한 화면 위 / 아래 |
 | `Enter` | 디렉토리 열기, 프로그램 실행, 압축·텍스트 보기 |
 | `Space` | 파일 선택(마킹) |
-| `.` / `\` | 상위 디렉토리 / 루트 |
+| `Backspace` / `\` | 상위 디렉토리 / 루트 (`..` 행도 같은 동작) |
 | `[` / `]` | 이전 / 다음 드라이브 |
 | `Shift+D` | 드라이브(볼륨) 선택 창 — Enter 로 이동 |
 | 문자키 | 그 글자로 시작하는 다음 파일로 이동 |
@@ -826,6 +857,12 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   엽니다. 상·하단 바에 `C-Q` / `C-O` 로 표시됩니다.
 - Ghostty 처럼 modifier 단독 입력을 전달하지 않는 터미널에서는 상단 바가 바뀌지 않습니다.
   조합키로 추측해 바꾸던 동작은 오히려 혼동을 주어 없앴습니다.
+- 키티 키보드 프로토콜의 "모든 키 보고"(플래그 8) 모드에서는 Shift+8 이 `8`+Shift 처럼
+  **shift 없는 글자 + Shift** 로 옵니다. Ndir 은 **글자 입력 칸(찾기·필터·명령·이름 변경)이
+  열려 있을 때만** US 배열의 기호를 되살리고(`8`→`*`, `/`→`?`, `;`→`:` …) 그 모드도 끄므로
+  Ghostty 에서도 찾기 창의 Name 칸에 `*.log` 를 입력할 수 있습니다. 목록 탐색 중에는
+  아무것도 바꾸지 않으며, 변환은 US 배열을 가정합니다. 목록에서는 `Shift+/` 를 필터 키로
+  직접 처리합니다(그냥 `/` 는 명령 입력창).
 - 실행 검증은 리눅스(Wayland, Ghostty)에서 했습니다. 윈도우와 macOS 는 `cargo check`
   로만 확인했으므로 실제 세션에서의 동작은 아직 검증되지 않았습니다.
 - 한글 글리프 폭이 라틴 글자 폭의 정확히 2배인 고정폭 글꼴(D2Coding 등)을 쓰면 칸이

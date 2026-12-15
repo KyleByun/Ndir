@@ -193,6 +193,7 @@ pub fn detect_date_format() -> String {
 }
 
 /// OS 가 보여 주는 날짜의 연·월·일 순서.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateOrder {
     YearMonthDay,
@@ -232,6 +233,7 @@ fn os_date_order() -> Option<DateOrder> {
 /// 날짜 문자열의 숫자 덩어리를 보고 순서를 판단한다.
 ///
 /// 예: `12/14/2026` → 월·일·연, `2026. 12. 14.` → 연·월·일, `14.12.2026` → 일·월·연.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn parse_date_order(text: &str, month: u32, day: u32) -> Option<DateOrder> {
     let runs: Vec<(usize, u32)> = split_number_runs(text);
     if runs.len() != 3 {
@@ -269,6 +271,7 @@ pub fn parse_date_order(text: &str, month: u32, day: u32) -> Option<DateOrder> {
 }
 
 /// 문자열에서 숫자 덩어리(연속된 숫자)를 (자리수, 값) 으로 뽑는다.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn split_number_runs(text: &str) -> Vec<(usize, u32)> {
     let mut out: Vec<(usize, u32)> = Vec::new();
     let mut digits = String::new();

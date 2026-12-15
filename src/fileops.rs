@@ -22,21 +22,26 @@ impl App {
         } else {
             ChooseDirMode::Copy
         };
-        self.modal = Modal::ChooseDir(self.new_choose_dir(mode, sources));
+        self.modal = Modal::ChooseDir(self.new_choose_dir(mode, sources, None));
         self.return_modal = None;
     }
 
     /// zip 을 풀 대상 폴더를 고르는 창을 연다.
     /// `back` 이 있으면 Esc 로 그 화면(압축 내용 보기 등)에 돌아간다.
     pub fn start_extract(&mut self, archive: PathBuf, selected: Vec<String>, back: Option<Modal>) {
-        self.return_modal = back.map(Box::new);
         let mode = ChooseDirMode::ExtractZip { archive, selected };
-        self.modal = Modal::ChooseDir(self.new_choose_dir(mode, Vec::new()));
+        self.modal = Modal::ChooseDir(self.new_choose_dir(mode, Vec::new(), back.map(Box::new)));
+        self.return_modal = None;
     }
 
     /// 폴더 고르기 창의 처음 상태 — 현재 폴더에서 시작하는 트리, 포커스는 트리.
     /// 현재 폴더를 펼쳐 두어 그 아래 폴더가 바로 보이게 한다.
-    fn new_choose_dir(&self, mode: ChooseDirMode, sources: Vec<PathBuf>) -> ChooseDirState {
+    fn new_choose_dir(
+        &self,
+        mode: ChooseDirMode,
+        sources: Vec<PathBuf>,
+        back: Option<Box<Modal>>,
+    ) -> ChooseDirState {
         let mut tree = self.mcd_state(&self.cwd.clone());
         tree.expand_here();
         ChooseDirState {
@@ -47,7 +52,17 @@ impl App {
             focus: DirFocus::Tree,
             input: String::new(),
             cursor: 0,
+            back,
         }
+    }
+
+    /// 고르기 창을 닫고 원래 화면(압축 보기 등)으로 돌아간다.
+    pub fn close_choose_dir(&mut self, back: Option<Box<Modal>>) {
+        self.return_modal = None;
+        self.modal = match back {
+            Some(m) => *m,
+            None => Modal::None,
+        };
     }
 
     /// Ctrl-Z: 지금 고른 항목을 zip 하나로 묶는다. 이름 입력창을 띄운다.
@@ -178,18 +193,47 @@ impl App {
             return;
         }
         if mcd {
-            for p in &paths {
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(p);
-                } else {
-                    let _ = fs::remove_file(p);
-                }
-            }
-            self.status = format!("Permanently deleted {} item(s)", paths.len());
-            self.mcd_rebuild_after(paths.first());
+            self.delete_in_tree(paths, true);
             return;
         }
         self.do_delete(paths, true);
+    }
+
+    /// 트리(NCD·목적지 고르기) 안에서 지운다.
+    ///
+    /// 삭제는 **워커 스레드**가 한다(큰 폴더에서도 화면이 멈추지 않고 Esc 로 취소할 수 있다).
+    /// 끝나면 `tree_after_task` 표시를 보고 `restore_tree_after_task` 가 같은 트리로 돌아간다.
+    fn delete_in_tree(&mut self, paths: Vec<PathBuf>, permanent: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        self.marked.clear();
+        // 확인창이 떠 있었다면 닫고 작업 표시로 넘어간다(트리는 return_modal 에 있다).
+        if matches!(self.modal, Modal::Confirm(_)) {
+            self.modal = Modal::None;
+        }
+        self.tree_after_task = true;
+        self.task = Some(if permanent {
+            task::spawn_delete(paths)
+        } else {
+            task::spawn_trash(paths)
+        });
+        self.status = if permanent {
+            "Deleting...".to_string()
+        } else {
+            "Moving to Trash...".to_string()
+        };
+    }
+
+    /// 작업이 끝난 뒤 그 작업을 시작한 트리(NCD·고르기 창)로 돌아간다.
+    /// 오류가 있으면 트리 위에 결과 창을 띄우고, 닫으면 트리로 돌아간다.
+    pub fn restore_tree_after_task(&mut self, details: &str) {
+        self.mcd_rebuild_after(None);
+        if !details.is_empty() {
+            // 트리 위에 결과 창을 띄우고, 닫으면 트리로 돌아간다.
+            let tree = std::mem::replace(&mut self.modal, Modal::None);
+            self.open_message_over("Task result", details, tree);
+        }
     }
 
     fn confirm_and_delete_impl(&mut self, paths: Vec<PathBuf>, mcd: bool, permanent: bool) {
@@ -203,7 +247,13 @@ impl App {
             return;
         }
         if !self.cfg.confirm_delete {
-            self.do_delete(paths, permanent);
+            // 확인창을 끄면 바로 지운다. 트리 안이면 비동기 대신 즉시 지우고
+            // 같은 트리를 다시 만들어 돌아온다(고르기 창이 사라지지 않게).
+            if mcd {
+                self.delete_in_tree(paths, permanent);
+            } else {
+                self.do_delete(paths, permanent);
+            }
             return;
         }
         let names: Vec<String> = paths
@@ -278,19 +328,8 @@ impl App {
                     self.restore_return_modal();
                     return;
                 }
-                if mcd && permanent {
-                    for p in &paths {
-                        if p.is_dir() {
-                            let _ = fs::remove_dir_all(p);
-                        } else {
-                            let _ = fs::remove_file(p);
-                        }
-                    }
-                    self.mcd_rebuild_after(paths.first());
-                } else if mcd {
-                    let moved = paths.iter().filter(|p| trash::delete(p).is_ok()).count();
-                    self.status = format!("Moved to Trash: {moved} item(s)");
-                    self.mcd_rebuild_after(paths.first());
+                if mcd {
+                    self.delete_in_tree(paths, permanent);
                 } else {
                     self.do_delete(paths, permanent);
                 }
@@ -302,17 +341,45 @@ impl App {
         }
     }
 
-    /// MCD 안에서 작업한 뒤 트리를 다시 만든다.
+    /// NCD·폴더 고르기 트리 안에서 작업(이름 변경·생성·삭제)한 뒤 트리를 다시 만든다.
+    ///
+    /// 돌아갈 화면(`return_modal`)이 무엇이었는지에 따라 그 모양 그대로 다시 연다 —
+    /// 폴더 고르기 창이었으면 고르기 창(모드·대상·Target 입력)을 유지한 채 트리만 새로 읽는다.
     fn mcd_rebuild_after(&mut self, focus: Option<&PathBuf>) {
         let focus_path = focus
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .or_else(|| match self.return_modal.as_deref() {
                 Some(Modal::Mcd(st)) => st.selected_path(),
+                Some(Modal::ChooseDir(st)) => st.tree.selected_path(),
                 _ => None,
             })
             .unwrap_or_else(|| self.cwd.clone());
-        self.return_modal = None;
-        self.modal = Modal::Mcd(self.mcd_state(&focus_path.clone()));
+        let previous = self.return_modal.take();
+        match previous.map(|m| *m) {
+            Some(Modal::ChooseDir(mut st)) => {
+                // 트리만 새로 읽는다. 부모를 펼쳐 방금 만진 항목이 보이게 하고, 있으면 골라 둔다.
+                let mut tree = self.mcd_state(&focus_path.clone());
+                tree.expand_here();
+                if let Some(target) = focus {
+                    if let Some(idx) = tree.visible().iter().position(|r| &r.path == target) {
+                        tree.sel = idx;
+                    }
+                }
+                st.tree = tree;
+                st.focus = DirFocus::Tree;
+                if !self.status.is_empty() {
+                    st.tree.set_status(self.status.clone());
+                }
+                self.modal = Modal::ChooseDir(st);
+            }
+            _ => {
+                let mut st = self.mcd_state(&focus_path.clone());
+                if !self.status.is_empty() {
+                    st.set_status(self.status.clone());
+                }
+                self.modal = Modal::Mcd(st);
+            }
+        }
         self.refresh();
     }
 

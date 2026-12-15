@@ -338,6 +338,26 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `ab*.log` 처럼 앞뒤가 붙은 무늬도 그대로 맞는다.
+    #[test]
+    fn glob_with_prefix_and_suffix() {
+        let dir = tmpdir("glob");
+        fs::write(dir.join("ab1.log"), "x").unwrap();
+        fs::write(dir.join("abc.log"), "y").unwrap();
+        fs::write(dir.join("ab1.txt"), "z").unwrap();
+        fs::write(dir.join("xab.log"), "w").unwrap();
+        let mut st =
+            FindResultsState::start(dir.clone(), "ab*.log".to_string(), String::new(), false);
+        let hits = collect(&mut st);
+        let mut names: Vec<String> = hits
+            .iter()
+            .map(|h| h.path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["ab1.log", "abc.log"], "ab 로 시작하고 .log 로 끝나는 것만");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn finds_lines_inside_files() {
         let dir = tmpdir("content");

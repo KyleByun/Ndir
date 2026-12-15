@@ -74,8 +74,60 @@ fn accepts_repeat(code: KeyCode) -> bool {
     )
 }
 
-fn normalize_key(key: KeyEvent) -> KeyEvent {
+/// Shift 를 누른 채 보낸 '기본 글자'를 실제로 입력된 기호로 바꾼다(US 배열 기준).
+///
+/// kitty 프로토콜의 `REPORT_ALL_KEYS`(플래그 8)에서는 Shift+8 이 `CSI 56;2;42u`
+/// (키=8, 수정자=Shift, 텍스트=*)로 오고, crossterm 은 텍스트 칸을 버려
+/// `Char('8') + SHIFT` 로 준다. 이걸 되살리지 않으면 `*` `?` `:` 같은 기호를 입력할 수 없다.
+fn shifted_symbol(c: char) -> Option<char> {
+    Some(match c {
+        '`' => '~',
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        _ => return None,
+    })
+}
+
+/// `typing` 은 지금 글자를 입력받는 창인가(찾기·필터·명령·이름 변경·폴더 Target).
+///
+/// Shift 기호 복원은 **글자 입력 창에서만** 한다. 목록 탐색처럼 글자를 읽지 않는 곳에서는
+/// 기호를 되살릴 이유가 없고, 다른 키보드 배열·키패드에서 같은 조합이 다른 뜻일 수 있으므로
+/// 입력이 필요한 곳으로 범위를 좁힌다.
+fn normalize_key(key: KeyEvent, typing: bool) -> KeyEvent {
     let code = kitty_key_code(key.code);
+    // Ctrl/Alt 조합은 그대로 둔다(Shift+글자의 대문자 변환은 아래에서만).
+    let plain_shift = typing
+        && key.modifiers.contains(KeyModifiers::SHIFT)
+        && !key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT);
+    let code = match code {
+        KeyCode::Char(c) if plain_shift && c.is_ascii_lowercase() => {
+            KeyCode::Char(c.to_ascii_uppercase())
+        }
+        KeyCode::Char(c) if plain_shift => match shifted_symbol(c) {
+            Some(sym) => KeyCode::Char(sym),
+            None => code,
+        },
+        other => other,
+    };
     if code == key.code {
         key
     } else {
@@ -165,7 +217,7 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        let key = normalize_key(key);
+        let key = normalize_key(key, self.is_text_entry());
         if self.consume_modifier(&key) {
             return;
         }
@@ -253,7 +305,13 @@ impl App {
             // Ctrl-Shift-F: 최근 찾기 기록.
             KeyCode::Char(c) if ctrl && shift && c.eq_ignore_ascii_case(&'f') => self.open_find_history(),
             KeyCode::Char(c) if ctrl => self.ctrl_char(c),
+            // Shift+/ 는 `?`(필터)다. kitty 플래그 8 에서는 `Char('/')+SHIFT` 로 오고,
+            // 탐색 화면에서는 기호를 되살리지 않으므로(입력 창이 아님) 여기서 직접 받는다.
             KeyCode::Char('?') => {
+                let text = self.filter.clone().unwrap_or_default();
+                self.open_input(InputKind::Filter, "Filter (ESC to cancel)", &text);
+            }
+            KeyCode::Char('/') if shift => {
                 let text = self.filter.clone().unwrap_or_default();
                 self.open_input(InputKind::Filter, "Filter (ESC to cancel)", &text);
             }
@@ -585,10 +643,12 @@ impl App {
     /// 트리에 포커스가 있을 때는 글자를 입력해도 Target 이 바뀌지 않는다(엉뚱한 곳에 풀리는 일 방지).
     fn key_choose_dir(&mut self, mut st: ChooseDirState, key: KeyEvent) -> Option<Modal> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            // Esc: 아래에 있던 화면으로 돌아간다(압축 내용 보기 → 그 화면, 목록 → 목록).
+            // Esc: 이 창을 연 화면으로 돌아간다(압축 내용 보기 → 그 화면, 목록 → 목록).
+            // 트리 안 작업(F6/F7/F8)이 `return_modal` 을 쓰므로 복귀 대상은 창이 들고 있다.
             KeyCode::Esc => {
-                self.restore_return_modal();
+                self.close_choose_dir(st.back.take());
                 return None;
             }
             // Enter: 지금 포커스가 있는 쪽(트리 폴더 / Target 입력)으로 시작한다.
@@ -619,6 +679,50 @@ impl App {
                     st.tree.set_show_hidden(show);
                     self.cfg.ncd_show_hidden = show;
                     let _ = self.cfg.save();
+                }
+                // 아래 기능키는 NCD 트리와 같은 동작이다 — 목적지 폴더를 고르다가
+                // 바로 새 폴더를 만들거나 이름을 바꿀 수 있어야 한다.
+                KeyCode::F(2) => st.tree.rescan(),
+                KeyCode::F(3) => st.tree.cycle_drive(true),
+                KeyCode::F(6) => {
+                    if let Some(p) = st.tree.selected_path() {
+                        self.return_modal = Some(Box::new(Modal::ChooseDir(st)));
+                        self.begin_rename(p, true);
+                        return None;
+                    }
+                }
+                KeyCode::F(7) => {
+                    if let Some(p) = st.tree.selected_path() {
+                        self.return_modal = Some(Box::new(Modal::ChooseDir(st)));
+                        self.begin_mkdir(p, true);
+                        return None;
+                    }
+                }
+                KeyCode::F(8) => {
+                    if let Some(p) = st.tree.selected_path() {
+                        if st.tree.is_drive_root(&p) {
+                            st.tree.set_status("Cannot delete a drive root");
+                        } else if self.cwd.starts_with(&p) {
+                            // 현재 폴더(또는 그 조상)는 지울 수 없다 — 창은 그대로 둔다.
+                            st.tree
+                                .set_status("Cannot delete the current directory or its parents");
+                        } else {
+                            self.return_modal = Some(Box::new(Modal::ChooseDir(st)));
+                            if shift {
+                                self.delete_now(vec![p], true);
+                            } else {
+                                self.confirm_and_delete(vec![p], true);
+                            }
+                            return None;
+                        }
+                    }
+                }
+                KeyCode::F(9) => {
+                    if let Some(p) = st.tree.selected_path() {
+                        self.modal = Modal::ChooseDir(st);
+                        self.start_measure(p);
+                        return None;
+                    }
                 }
                 // 글자는 NCD 처럼 빨리찾기로만 쓰고 Target 에는 넣지 않는다.
                 KeyCode::Char(c) if !ctrl => st.tree.jump_to_letter(c),
@@ -1376,7 +1480,11 @@ impl App {
 
     fn key_message(&mut self, mut st: MessageState, key: KeyEvent) -> Option<Modal> {
         match key.code {
-            KeyCode::Esc | KeyCode::Enter => None,
+            // 아래에 복귀할 화면(트리 등)이 있으면 그리로, 없으면 닫는다.
+            KeyCode::Esc | KeyCode::Enter => {
+                self.restore_return_modal();
+                None
+            }
             KeyCode::Down => {
                 st.scroll(1);
                 Some(Modal::Message(st))
@@ -1549,6 +1657,36 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
     }
 
+    /// kitty 플래그 8 에서 Shift+8 은 Char('8')+SHIFT 로 온다 — 기호로 되살려야 한다.
+    #[test]
+    fn shift_symbols_from_the_kitty_protocol_are_restored() {
+        let shifted = |c: char| {
+            normalize_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT), true).code
+        };
+        assert_eq!(shifted('8'), KeyCode::Char('*'));
+        assert_eq!(shifted('/'), KeyCode::Char('?'));
+        assert_eq!(shifted(';'), KeyCode::Char(':'));
+        assert_eq!(shifted('-'), KeyCode::Char('_'));
+        assert_eq!(shifted('a'), KeyCode::Char('A'), "대문자도 되살린다");
+        // Ctrl/Alt 조합은 건드리지 않는다.
+        let combo = normalize_key(
+            KeyEvent::new(
+                KeyCode::Char('f'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            true,
+        );
+        assert_eq!(combo.code, KeyCode::Char('f'));
+        // Shift 가 없으면 그대로.
+        assert_eq!(normalize_key(mk('8'), true).code, KeyCode::Char('8'));
+        // 글자 입력 창이 아니면(목록 탐색) 되살리지 않는다.
+        assert_eq!(
+            normalize_key(KeyEvent::new(KeyCode::Char('8'), KeyModifiers::SHIFT), false).code,
+            KeyCode::Char('8'),
+            "탐색 중에는 기호를 지어내지 않는다"
+        );
+    }
+
     #[test]
     fn kitty_private_use_function_keys_are_translated() {
         assert_eq!(kitty_key_code(mk('\u{e014}').code), KeyCode::F(1));
@@ -1615,7 +1753,7 @@ mod tests {
             kind: KeyEventKind::Repeat,
             state: crossterm::event::KeyEventState::NONE,
         };
-        let normalized = normalize_key(repeat);
+        let normalized = normalize_key(repeat, false);
         assert_eq!(normalized.code, KeyCode::Down);
         assert_eq!(normalized.kind, KeyEventKind::Repeat);
         assert!(accepts_repeat(normalized.code));

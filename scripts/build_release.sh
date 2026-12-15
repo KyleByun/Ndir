@@ -1,41 +1,14 @@
 #!/bin/sh
 # 릴리스 바이너리를 만든다: 네이티브(release) + musl + windows-gnu → bin/.
 #
-# 버전 규칙의 마지막 자리(패치)는 빌드마다 1 오르지만, **한 번에 여러 타깃을 빌드하면
-# 모두 같은 번호**를 가져야 한다. 그래서 이 스크립트가 `VERSION` 을 한 번만 갱신하고
-# NDIR_BUILD_NUM/NDIR_BUILD_EPOCH 로 고정해 모든 타깃에 같은 값을 넘긴다.
-# `VERSION` 은 git 에 커밋되므로 다른 OS 에서 빌드해도 같은 번호를 이어 받는다.
+# 버전 규칙의 마지막 자리(패치)는 빌드마다 1 오른다. `scripts/bump_version.sh patch` 가
+# VERSION·Cargo.toml·Cargo.lock 을 함께 갱신하고, 그 번호를 NDIR_BUILD_NUM/NDIR_BUILD_EPOCH
+# 로 고정해 **모든 타깃이 같은 번호**로 빌드되게 한다.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 mkdir -p bin
-
-# 번호는 **원격 최신보다 높아야** 한다. 다른 OS/클론이 먼저 릴리스했는데 그 커밋을 아직
-# 받지 않았다면 로컬 VERSION 만 올려 같은 번호를 다시 발급하게 되므로, 원격을 먼저 본다.
-sync_remote_version() {
-  remote="${1:-origin}"
-  branch=$(git rev-parse --abbrev-ref HEAD)
-  # 원격을 조용히 확인한다(네트워크가 없으면 그냥 넘어간다 — 오프라인 빌드는 막지 않는다).
-  if ! git fetch --quiet "$remote" "$branch" 2>/dev/null; then
-    printf 'note: could not reach %s — using the local VERSION\n' "$remote" >&2
-    return 0
-  fi
-  remote_version=$(git show "FETCH_HEAD:VERSION" 2>/dev/null | tr -d ' \n' || true)
-  local_version=$(./scripts/bump_version.sh show)
-  [ -n "$remote_version" ] || return 0
-  if [ "$remote_version" = "$local_version" ]; then
-    return 0
-  fi
-  # 원격이 더 높으면 그 값을 기준으로 삼는다(이미 발급된 번호를 다시 쓰지 않는다).
-  if ./scripts/version_gt.sh "$remote_version" "$local_version"; then
-    printf 'remote is ahead (%s > %s) — taking the remote number\n' \
-      "$remote_version" "$local_version" >&2
-    ./scripts/bump_version.sh set "$remote_version" >/dev/null
-  fi
-}
-
-sync_remote_version "${NDIR_REMOTE:-origin}"
 
 # 패치 번호를 한 번만 올린다(VERSION 파일이 단일 기준).
 ./scripts/bump_version.sh patch >/dev/null

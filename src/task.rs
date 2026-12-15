@@ -501,15 +501,31 @@ impl Worker {
         if self.cancelled() {
             return false;
         }
-        let Ok(md) = fs::symlink_metadata(path) else {
-            return true;
+        // 이미 사라진 대상은 조용히 넘어가고(다른 프로그램이 지운 경우), 권한 오류처럼
+        // 실제로 지우지 못한 경우는 오류로 남긴다 — 남아 있는데 성공으로 보이면 안 된다.
+        let md = match fs::symlink_metadata(path) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(e) => {
+                self.errors.push(format!("{}: {e}", path.display()));
+                return true;
+            }
         };
         if md.is_dir() && !md.file_type().is_symlink() {
-            let Ok(rd) = fs::read_dir(path) else {
-                self.errors.push(format!("{}: read failed", path.display()));
-                return true;
+            let rd = match fs::read_dir(path) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    self.errors.push(format!("{}: {e}", path.display()));
+                    return true;
+                }
             };
-            let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            let mut children: Vec<PathBuf> = Vec::new();
+            for entry in rd {
+                match entry {
+                    Ok(e) => children.push(e.path()),
+                    Err(e) => self.errors.push(format!("{}: {e}", path.display())),
+                }
+            }
             children.sort();
             for child in children {
                 if !self.delete_item(&child) {
@@ -531,13 +547,15 @@ impl Worker {
     }
 
     fn finish(self, verb: &str) {
-        // 취소가 먼저, 그 다음 실패(하나도 못 옮김), 나머지는 완료로 알린다.
+        // 취소가 먼저, 그 다음 실패(하나도 못 옮김), 일부만 됐으면 partial, 나머지는 완료.
         let word = if self.cancelled() {
             "cancelled"
-        } else if self.copied == 0 && !self.errors.is_empty() {
+        } else if self.errors.is_empty() {
+            "done"
+        } else if self.copied == 0 {
             "failed"
         } else {
-            "done"
+            "partial"
         };
         let mut summary = format!("{verb} {word}: {} item(s)", self.copied);
         if !self.errors.is_empty() {
@@ -875,8 +893,18 @@ pub fn spawn_delete(paths: Vec<PathBuf>) -> TaskHandle {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_worker = Arc::clone(&cancel);
-    let total = count_items(&paths, &cancel_worker);
+    let prescan_paths = paths.clone();
+    let prescan_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || {
+        // 항목 수 집계도 워커 안에서 한다 — 큰 트리에서도 창이 뜨고 Esc 로 취소할 수 있다.
+        let _ = tx.send(TaskMsg::Progress {
+            done: 0,
+            total: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+            current: "Preparing…".to_string(),
+        });
+        let total = count_items(&prescan_paths, &prescan_cancel);
         let mut w = Worker {
             tx: tx.clone(),
             cancel: cancel_worker,
@@ -893,34 +921,28 @@ pub fn spawn_delete(paths: Vec<PathBuf>) -> TaskHandle {
             skipped: 0,
             approved_dst: None,
         };
-        let mut ok = true;
+        // 집계된 수를 화면에 알린다(그 전까지는 "Preparing…").
+        w.report(Path::new(""), true);
         for p in &paths {
             if w.cancelled() {
-                ok = false;
                 break;
             }
             if !w.delete_item(p) {
-                ok = false;
                 break;
             }
         }
-        if ok {
-            w.finish("Delete");
-        } else {
-            let _ = w.tx.send(TaskMsg::Done {
-                summary: "Delete cancelled".to_string(),
-            });
-        }
+        // 취소로 끝나도 이미 기록한 오류·처리 건수는 finish 로 함께 알린다.
+        w.finish("Delete");
     });
     TaskHandle {
         title: "Delete".to_string(),
         rx,
         cancel,
         done: 0,
-        total,
+        total: 0,
         done_bytes: 0,
         total_bytes: 0,
-        current: String::new(),
+        current: "Preparing…".to_string(),
     }
 }
 
@@ -1444,6 +1466,110 @@ mod tests {
             "오류 안내를 보내지 않는다"
         );
         assert!(msgs.iter().any(|m| matches!(m, TaskMsg::Done { summary } if summary.contains("cancelled"))));
+    }
+
+    /// 지우지 못한 항목은 실패로 보고하고 남은 경로를 알려 준다(성공으로 속이지 않는다).
+    #[test]
+    #[cfg(unix)]
+    fn delete_reports_permission_errors_instead_of_success() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("delperm");
+        fs::create_dir_all(dir.join("locked/inner")).unwrap();
+        fs::write(dir.join("locked/inner/x.txt"), "x").unwrap();
+        fs::write(dir.join("ok.txt"), "ok").unwrap();
+        let locked = dir.join("locked");
+        let mut perms = fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&locked, perms).unwrap();
+
+        let task = spawn_delete(vec![dir.join("ok.txt"), locked.clone()]);
+        let outcome = run_task_full(task);
+
+        let mut perms = fs::metadata(&locked).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&locked, perms).unwrap();
+        assert!(!dir.join("ok.txt").exists(), "지울 수 있는 것은 지워진다");
+        assert!(locked.exists(), "못 지운 것은 남는다");
+        assert!(
+            outcome.summary.contains("partial") && outcome.summary.contains("1 failed"),
+            "실패를 드러낸다: {}",
+            outcome.summary
+        );
+        assert!(
+            outcome.info.iter().any(|s| s.contains("Permission denied")),
+            "원인을 알려 준다: {:?}",
+            outcome.info
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 대상 메타데이터를 읽지 못하면(권한) 성공이 아니라 오류로 남긴다.
+    #[test]
+    #[cfg(unix)]
+    fn delete_records_a_metadata_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("delmeta");
+        fs::create_dir_all(dir.join("box/target")).unwrap();
+        let box_dir = dir.join("box");
+        let mut perms = fs::metadata(&box_dir).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&box_dir, perms).unwrap();
+
+        let task = spawn_delete(vec![dir.join("box/target")]);
+        let outcome = run_task_full(task);
+
+        let mut perms = fs::metadata(&box_dir).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&box_dir, perms).unwrap();
+        assert!(dir.join("box/target").exists(), "그대로 남아 있다");
+        assert!(
+            !outcome.summary.starts_with("Delete done"),
+            "성공으로 표시하지 않는다: {}",
+            outcome.summary
+        );
+        assert!(
+            outcome.info.iter().any(|s| s.contains("Permission denied")),
+            "원인을 알려 준다: {:?}",
+            outcome.info
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 취소해도 이미 기록한 오류는 함께 전달한다(`finish` 가 취소와 오류를 같이 쓴다).
+    #[test]
+    fn delete_cancel_is_reported_as_cancelled() {
+        let dir = tmpdir("delcancel");
+        for i in 0..50 {
+            fs::create_dir_all(dir.join(format!("d{i}"))).unwrap();
+        }
+        let task = spawn_delete(vec![dir.clone()]);
+        task.request_cancel();
+        let outcome = run_task_full(task);
+        assert!(
+            outcome.summary.contains("cancelled"),
+            "취소로 알린다: {}",
+            outcome.summary
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 삭제도 집계 전에 "Preparing…" 을 먼저 알린다(집계가 화면을 막지 않는다는 표시).
+    #[test]
+    fn delete_announces_preparing_before_scanning() {
+        let dir = tmpdir("delprep");
+        fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        fs::write(dir.join("a/b/c/f.txt"), "x").unwrap();
+        let task = spawn_delete(vec![dir.clone()]);
+        let first = task.rx.recv().expect("첫 소식");
+        match first {
+            TaskMsg::Progress { current, .. } => {
+                assert!(current.contains("Preparing"), "첫 소식은 준비 중: {current:?}");
+            }
+            _ => panic!("첫 소식이 Progress 가 아니다"),
+        }
+        let outcome = run_task_full(task);
+        assert!(outcome.summary.contains("done"), "{}", outcome.summary);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

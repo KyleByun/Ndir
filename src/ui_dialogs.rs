@@ -193,8 +193,8 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_confirm(app, frame, area, &st);
             app.modal = Modal::Confirm(st);
         }
-        Modal::ChooseDir(st) => {
-            draw_choose_dir(app, frame, area, &st);
+        Modal::ChooseDir(mut st) => {
+            draw_choose_dir(app, frame, area, &mut st);
             app.modal = Modal::ChooseDir(st);
         }
         Modal::Conflict(st) => {
@@ -393,7 +393,7 @@ fn draw_choose_dir(
     app: &App,
     frame: &mut Frame,
     area: Rect,
-    st: &crate::app::ChooseDirState,
+    st: &mut crate::app::ChooseDirState,
 ) {
     use crate::app::DirFocus;
     // 목적지 고르기 — 커서 쪽에 붙은 85% 창(목록이 가려지지 않게).
@@ -527,21 +527,30 @@ fn draw_choose_dir(
         ));
     }
 
-    let hint = match (st.focus, &st.mode) {
-        (DirFocus::Tree, crate::app::ChooseDirMode::ExtractZip { .. }) => {
-            "Up/Down move  Left/Right fold  .: hidden  Enter extract here  Tab: target  Esc back"
+    // 측정 중이면 NCD 처럼 하단에 진행 바를 보여 준다(F9).
+    if let Some(job) = &app.measure {
+        draw_measure_bar(app, frame, rect, job);
+        return;
+    }
+    // 트리 상태 메시지(폴더 생성·삭제 결과 등)가 있으면 힌트 대신 잠깐 보여 준다.
+    let status = st.tree.active_status().map(|s| s.to_string());
+    let hint = if let Some(msg) = status {
+        msg
+    } else {
+        match (st.focus, &st.mode) {
+            // Enter/Tab/Esc 는 제목에 있으므로 하단에는 트리 조작만 적는다(NCD 와 같은 규칙).
+            (DirFocus::Tree, _) => {
+                "Up/Down: move  Left/Right: fold  .: hidden  F2: rescan  F3: drive  F6: rename  F7: mkdir  F8: delete  F9: size".to_string()
+            }
+            (DirFocus::Input, crate::app::ChooseDirMode::ExtractZip { .. }) => {
+                "Type a folder  Enter extract  Tab: tree  Esc back".to_string()
+            }
+            (DirFocus::Input, _) => "Type a folder  Enter start  Tab: tree  Esc cancel".to_string(),
         }
-        (DirFocus::Tree, _) => {
-            "Up/Down move  Left/Right fold  .: hidden  Enter start here  Tab: target  Esc cancel"
-        }
-        (DirFocus::Input, crate::app::ChooseDirMode::ExtractZip { .. }) => {
-            "Type a folder  Enter extract  Tab: tree  Esc back"
-        }
-        (DirFocus::Input, _) => "Type a folder  Enter start  Tab: tree  Esc cancel",
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            trunc(hint, text_w),
+            trunc(&hint, text_w),
             Style::default().fg(Color::Gray),
         ))
         .style(popup_style(app)),
@@ -949,7 +958,7 @@ fn draw_mcd(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::mcd::McdSt
         "Up/Down: move  Left: up  Right: expand  .: hidden".to_string()
     } else {
         // 창이 85% 라 좁은 화면에서는 뒤가 잘린다 — 중요한 F9·h 를 앞에 둔다.
-        "Up/Down: move  Left: fold  Right: expand  .: hidden  F9: size  F2: rescan  F3: drive  F6: rename  F7: mkdir  F8: delete".to_string()
+        "Up/Down: move  Left/Right: fold  .: hidden  F9: size  F2: rescan  F3: drive  F6: rename  F7: mkdir  F8: delete".to_string()
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
@@ -1597,6 +1606,10 @@ fn help_lines() -> Vec<String> {
         "  With 2+ drives the top rows are drives: Home jumps up, Right expands one".to_string(),
         "  Opened by Shift-F or Tab it picks a folder: Enter moves there, Esc cancels".to_string(),
         String::new(),
+        "[Folder picker (copy / move / extract)]".to_string(),
+        "  Same keys as the NCD tree: F2 rescan F3 drive F6 rename F7 mkdir F8 delete F9 size".to_string(),
+        "  Tab: Target line  Enter: start there  Esc: cancel".to_string(),
+        String::new(),
         "[Mouse]".to_string(),
         "  Click select, double-click open, wheel scroll, right-click cancel".to_string(),
         "  Click the bottom action bar or the top hotkey bar to run them.".to_string(),
@@ -2029,6 +2042,7 @@ mod tests {
                     focus: crate::app::DirFocus::Tree,
                     input: String::new(),
                     cursor: 0,
+                    back: None,
                 });
             });
             assert_frame(&rows, &format!("choose-dir {w}x{h}"));

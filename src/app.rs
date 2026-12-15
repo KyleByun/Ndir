@@ -97,6 +97,10 @@ pub struct ChooseDirState {
     pub focus: DirFocus,
     pub input: String,
     pub cursor: usize,
+    /// Esc 로 돌아갈 화면(압축 내용 보기 등). 목록에서 열었으면 None.
+    /// `return_modal` 은 트리 안 작업(F6/F7/F8)에서 이 창으로 되돌아오는 데 쓰이므로
+    /// 창 자체의 복귀 대상은 여기에 따로 보관한다.
+    pub back: Option<Box<Modal>>,
 }
 
 pub struct ConflictState {
@@ -390,6 +394,8 @@ pub struct App {
     pub marquee_start: std::time::Instant,
     /// 마지막으로 그린 선택 위치(바뀌면 마퀴를 처음부터).
     pub marquee_sel: Option<usize>,
+    /// 트리(NCD·폴더 고르기) 안에서 시작한 작업 — 끝나면 같은 트리로 돌아간다.
+    pub tree_after_task: bool,
 }
 
 impl App {
@@ -438,6 +444,7 @@ impl App {
             marquee_on: false,
             marquee_start: std::time::Instant::now(),
             marquee_sel: None,
+            tree_after_task: false,
         };
         app.refresh();
         app
@@ -966,19 +973,27 @@ impl App {
                         ));
                     }
                     self.measure = None;
-                    if let Modal::Mcd(st) = &mut self.modal {
+                    match &mut self.modal {
                         // 방금 잰 값으로 덮어쓴다(같은 창에서 다시 재도 새 값이 보이게).
-                        st.refresh_sizes();
-                        st.set_status(msg);
-                    } else {
-                        self.status = msg;
+                        Modal::Mcd(st) => {
+                            st.refresh_sizes();
+                            st.set_status(msg);
+                        }
+                        // 폴더 고르기 창의 트리도 F9 로 잰다.
+                        Modal::ChooseDir(st) => {
+                            st.tree.refresh_sizes();
+                            st.tree.set_status(msg);
+                        }
+                        _ => self.status = msg,
                     }
                     return true;
                 }
                 Ok(MeasureMsg::Cancelled) => {
                     self.measure = None;
-                    if let Modal::Mcd(st) = &mut self.modal {
-                        st.set_status("Measuring cancelled");
+                    match &mut self.modal {
+                        Modal::Mcd(st) => st.set_status("Measuring cancelled"),
+                        Modal::ChooseDir(st) => st.tree.set_status("Measuring cancelled"),
+                        _ => {}
                     }
                     return true;
                 }
@@ -1005,6 +1020,14 @@ impl App {
     }
 
     pub fn open_message(&mut self, title: &str, body: &str) {
+        // 보통은 닫으면 목록으로 돌아간다 — 이전에 남은 복귀 대상은 버린다.
+        self.return_modal = None;
+        self.modal = Modal::Message(MessageState::new(title, body));
+    }
+
+    /// 아래 화면(트리 등) 위에 결과 창을 띄운다. 닫으면 그 화면으로 돌아간다.
+    pub fn open_message_over(&mut self, title: &str, body: &str, back: Modal) {
+        self.return_modal = Some(Box::new(back));
         self.modal = Modal::Message(MessageState::new(title, body));
     }
 
@@ -1124,12 +1147,18 @@ impl App {
                 }
                 TaskMsg::Info(s) => self.task_info.push(s),
                 TaskMsg::Done { summary } => {
-                    self.status = summary;
                     self.task = None;
-                    self.modal = Modal::None;
-                    self.refresh();
+                    self.status = summary;
                     let info = self.task_info.join("\n\n");
                     self.task_info.clear();
+                    if self.tree_after_task {
+                        // 트리 안에서 시작한 작업 — 같은 트리(고르기 창 포함)로 돌아간다.
+                        self.tree_after_task = false;
+                        self.restore_tree_after_task(&info);
+                        return;
+                    }
+                    self.modal = Modal::None;
+                    self.refresh();
                     if !info.is_empty() {
                         self.open_message("Task result", &info);
                     }
@@ -1151,6 +1180,16 @@ impl App {
     }
 
     /// 지금 화면에서 커서를 보여야 하는지 — 실제로 글자를 받는 곳이 있을 때만.
+    /// 지금 글자를 입력받는 창인가 — kitty 플래그 8(모든 키를 CSI-u 로)을 잠시 끈다.
+    /// 그 플래그가 켜져 있으면 Shift+8 이 `Char('8')+SHIFT` 로 와 `*` 를 입력할 수 없고
+    /// IME 조합도 깨진다.
+    pub fn is_text_entry(&self) -> bool {
+        matches!(
+            self.modal,
+            Modal::Input(_) | Modal::ChooseDir(_) | Modal::Find(_)
+        )
+    }
+
     pub fn modal_has_cursor(&self) -> bool {
         match &self.modal {
             Modal::Input(_) => true,
@@ -1600,15 +1639,248 @@ mod tests {
 
     /// 폴더 고르기 창을 연다(복사 대상 선택).
     fn open_picker(app: &mut App) {
+        // 실제 new_choose_dir 와 같게 현재 폴더를 펼쳐 둔다.
+        let mut tree = app.mcd_state(&app.cwd);
+        tree.expand_here();
         app.modal = Modal::ChooseDir(ChooseDirState {
             anchored: true,
             mode: ChooseDirMode::Copy,
             sources: vec![app.cwd.join("a.txt")],
-            tree: app.mcd_state(&app.cwd),
+            tree,
             focus: DirFocus::Tree,
             input: String::new(),
             cursor: 0,
+            back: None,
         });
+    }
+
+    /// 폴더 고르기 창의 트리에서 F7 로 새 폴더를 만들고 고르기 창으로 돌아온다.
+    /// 진행 중인 작업이 끝날 때까지 폴링한다(테스트용).
+    fn finish_task(app: &mut App) {
+        let start = std::time::Instant::now();
+        while app.task.is_some() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.poll_task();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll_task();
+        assert!(app.task.is_none(), "작업이 끝나야 한다");
+    }
+
+    /// 고르기 창 트리에서 경로 하나를 선택한다(테스트용 — 터미널 폭에 기대지 않는다).
+    fn select_in_picker(app: &mut App, path: &std::path::Path) {
+        let Modal::ChooseDir(st) = &mut app.modal else {
+            panic!("고르기 창이 열려 있어야 한다");
+        };
+        let rows = st.tree.visible();
+        let idx = rows
+            .iter()
+            .position(|r| r.path == path)
+            .unwrap_or_else(|| panic!("트리에 없는 경로: {}", path.display()));
+        st.tree.sel = idx;
+    }
+
+    /// 고르기 창이 '돌아갈 화면'을 스스로 들고 있어, 트리 작업(F7) 뒤 Esc 로 그 화면에 돌아간다.
+    #[test]
+    fn picker_keeps_its_back_screen_across_tree_operations() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = std::env::temp_dir().join(format!("ndir_pickback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        open_picker(&mut app);
+        // 압축 보기 대신 아무 모달이나 '원래 화면'으로 지정한다(기전은 같다).
+        if let Modal::ChooseDir(st) = &mut app.modal {
+            st.back = Some(Box::new(Modal::Qcd(QcdState { sel: 1, picking: false })));
+        }
+        select_in_picker(&mut app, &dir);
+        app.handle_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE));
+        for ch in ["n", "e", "w"] {
+            app.handle_key(KeyEvent::new(
+                KeyCode::Char(ch.chars().next().unwrap()),
+                KeyModifiers::NONE,
+            ));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(dir.join("new").is_dir(), "폴더가 만들어졌다");
+        assert!(matches!(app.modal, Modal::ChooseDir(_)), "고르기 창으로 돌아온다");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        match &app.modal {
+            Modal::Qcd(st) => assert_eq!(st.sel, 1, "원래 화면으로 돌아간다"),
+            _ => panic!("원래 화면(back)으로 돌아가야 한다"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F8 로 현재 폴더(또는 그 조상)를 지우려 하면 창을 닫지 않고 이유를 보여 준다.
+    #[test]
+    fn picker_f8_protects_the_current_folder() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = std::env::temp_dir().join(format!("ndir_pickprot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.join("sub")));
+        open_picker(&mut app);
+        // 현재 폴더(sub) 자신 → 보호: 창 유지 + 이유 표시
+        select_in_picker(&mut app, &dir.join("sub"));
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        match &mut app.modal {
+            Modal::ChooseDir(st) => {
+                assert!(dir.join("sub").is_dir(), "폴더는 그대로");
+                let msg = st.tree.active_status().unwrap_or_default().to_string();
+                assert!(msg.contains("Cannot delete"), "이유를 보여 준다: {msg}");
+            }
+            _ => panic!("고르기 창이 닫히면 안 된다"),
+        }
+        // 조상(dir)도 같다.
+        let Modal::ChooseDir(st) = &mut app.modal else { unreachable!() };
+        let rows = st.tree.visible();
+        if let Some(idx) = rows.iter().position(|r| r.path == dir) {
+            st.tree.sel = idx;
+            app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+            assert!(matches!(app.modal, Modal::ChooseDir(_)), "조상도 창 유지");
+            assert!(dir.is_dir(), "조상은 그대로");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 지우지 못한 항목이 있으면 실패로 보고한다(성공 메시지로 속이지 않는다).
+    #[test]
+    #[cfg(unix)]
+    fn picker_f8_reports_a_failed_delete() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ndir_pickfail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("locked/inner")).unwrap();
+        std::fs::write(dir.join("locked/inner/x.txt"), "x").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.cfg.confirm_delete = false;
+        app.cfg.delete_to_trash = false;
+        open_picker(&mut app);
+        select_in_picker(&mut app, &dir.join("locked"));
+        // 부모 폴더를 읽기 전용으로 만들어 삭제가 실패하게 한다.
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&dir, perms).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        finish_task(&mut app);
+        // 권한 복구(정리 가능하게).
+        let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dir, perms).unwrap();
+        assert!(dir.join("locked").exists(), "실패했으니 남아 있어야 한다");
+        let shown = format!("{}", app.status);
+        assert!(shown.contains("failed"), "실패로 표시: {shown}");
+        assert!(!shown.starts_with("Permanently deleted 1"), "성공으로 속이지 않는다: {shown}");
+        // 고르기 창(또는 오류 창) 이 살아 있다 — 오류 창이면 Esc 로 고르기 창으로.
+        if matches!(app.modal, Modal::Message(_)) {
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+        assert!(matches!(app.modal, Modal::ChooseDir(_)), "고르기 창으로 돌아온다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 삭제 확인을 끈 상태에서도 F8 뒤 고르기 창이 유지되고 항목이 지워진다.
+    #[test]
+    fn picker_f8_without_confirm_deletes_and_keeps_the_picker() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = std::env::temp_dir().join(format!("ndir_picknoq_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/inner")).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.cfg.confirm_delete = false;
+        app.cfg.delete_to_trash = false;
+        open_picker(&mut app);
+        select_in_picker(&mut app, &dir.join("sub"));
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        assert!(app.task.is_some(), "삭제는 워커가 한다");
+        finish_task(&mut app);
+        assert!(matches!(app.modal, Modal::ChooseDir(_)), "고르기 창 유지");
+        assert!(!dir.join("sub").exists(), "항목이 지워진다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn choose_dir_tree_creates_a_folder_with_f7() {
+        let dir = std::env::temp_dir().join(format!("ndir_pickmkdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.join("dst")));
+        app.cwd = dir.join("dst");
+        app.refresh();
+        open_picker(&mut app);
+        let key = |app: &mut App, c: crossterm::event::KeyCode, m: crossterm::event::KeyModifiers| {
+            app.handle_key(crossterm::event::KeyEvent::new(c, m));
+        };
+        // 트리에서 `dst` 를 고르고 F7 → New directory 입력창
+        select_in_picker(&mut app, &dir.join("dst"));
+        key(&mut app, crossterm::event::KeyCode::F(7), crossterm::event::KeyModifiers::NONE);
+        match &app.modal {
+            Modal::Input(st) => assert_eq!(st.title, "New directory"),
+            _ => panic!("폴더 이름 입력창이 열려야 한다"),
+        }
+        for ch in ["n", "e", "w"] {
+            key(
+                &mut app,
+                crossterm::event::KeyCode::Char(ch.chars().next().unwrap()),
+                crossterm::event::KeyModifiers::NONE,
+            );
+        }
+        key(&mut app, crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+        assert!(dir.join("dst/new").is_dir(), "새 폴더가 만들어진다");
+        match &app.modal {
+            Modal::ChooseDir(st) => {
+                assert_eq!(
+                    st.tree.selected_path().as_deref(),
+                    Some(dir.join("dst/new").as_path()),
+                    "만든 폴더가 선택된다"
+                );
+            }
+            _ => panic!("고르기 창으로 돌아와야 한다"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 폴더 고르기 창에서 F6 이름 변경·F8 삭제도 NCD 처럼 동작한다.
+    #[test]
+    fn choose_dir_tree_renames_and_deletes() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = std::env::temp_dir().join(format!("ndir_pickdel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dst/gone")).unwrap();
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.join("dst")));
+        app.refresh();
+        open_picker(&mut app);
+        // 현재 폴더(dst)를 펼쳐 `gone` 을 보이게 한 뒤 그 항목을 고른다(환경에 기대지 않게).
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        select_in_picker(&mut app, &dir.join("dst/gone"));
+        app.handle_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+        match &app.modal {
+            Modal::Input(st) => assert_eq!(st.title, "Rename"),
+            _ => panic!("Rename 입력창이 열려야 한다"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        for ch in ["k", "e", "p", "t"] {
+            app.handle_key(KeyEvent::new(
+                KeyCode::Char(ch.chars().next().unwrap()),
+                KeyModifiers::NONE,
+            ));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(dir.join("dst/kept").is_dir(), "이름이 바뀐다: {:?}", std::fs::read_dir(dir.join("dst")).map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
+        // F8 → 확인창 → Enter(예) → 삭제되고 고르기 창으로 돌아온다
+        app.handle_key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+        match &app.modal {
+            Modal::Confirm(_) => {}
+            _ => panic!("삭제 확인창이 열려야 한다"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        finish_task(&mut app);
+        assert!(!dir.join("dst/kept").exists(), "삭제된다");
+        assert!(matches!(app.modal, Modal::ChooseDir(_)), "고르기 창으로 돌아온다");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1981,6 +2253,73 @@ mod tests {
         let first = std::fs::canonicalize(&first).unwrap();
         let second = std::fs::canonicalize(&second).unwrap();
         (App::new(Config::default(), Some(first.clone())), first, second)
+    }
+
+    /// Ghostty(kitty 플래그 8)에서 Shift+8 이 `Char('8')+SHIFT` 로 와도 이름 칸에 `*` 가 들어간다.
+    #[test]
+    fn list_shift_slash_opens_the_filter() {
+        let dir = std::env::temp_dir().join(format!("ndir_shiftfilter_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('/'),
+            crossterm::event::KeyModifiers::SHIFT,
+        ));
+        match &app.modal {
+            Modal::Input(st) => assert_eq!(st.title, "Filter (ESC to cancel)", "필터 창이 열린다"),
+            _ => panic!("입력 창이 열려 있어야 한다"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_plain_slash_opens_the_command() {
+        let dir = std::env::temp_dir().join(format!("ndir_plainslash_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('/'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.modal {
+            Modal::Input(st) => assert_eq!(st.title, "Command", "명령 창이 열린다"),
+            _ => panic!("입력 창이 열려 있어야 한다"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_name_field_accepts_a_star_typed_with_shift() {
+        let dir = std::env::temp_dir().join(format!("ndir_findstar_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.open_find();
+        assert!(app.is_text_entry(), "찾기 창은 글자 입력 창이다");
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('8'),
+            crossterm::event::KeyModifiers::SHIFT,
+        ));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('.'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('l'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('o'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.modal {
+            Modal::Find(st) => assert_eq!(st.pattern, "*.log", "Shift+8 이 * 로 들어간다"),
+            _ => panic!("찾기 창이 열려 있어야 한다"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
