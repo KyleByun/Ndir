@@ -41,6 +41,21 @@ impl ServerField {
     }
 }
 
+/// 서버 편집 창 아래에 보여 줄 인증 방식 설명 한 줄.
+pub fn auth_hint(auth: AuthKind) -> &'static str {
+    match auth {
+        AuthKind::Agent => {
+            "agent: keys loaded in ssh-agent (ssh-add ~/.ssh/id_ed25519); no password. Key file is a fallback."
+        }
+        AuthKind::Key => {
+            "key: private key file — Enter on Key file picks from ~/.ssh; (auto) tries id_ed25519, id_ecdsa, id_rsa."
+        }
+        AuthKind::Password => {
+            "password: user name + password — tick Save password to store it encrypted in the vault."
+        }
+    }
+}
+
 /// 인증 방식에 따라 편집 창에 보여 줄 필드 목록.
 ///
 /// - `agent`: 비밀번호 칸이 없다. Key file 은 선택 사항(에이전트에 그 키가 없을 때만 시도).
@@ -58,23 +73,13 @@ pub fn fields_for(auth: AuthKind) -> &'static [ServerField] {
 /// 키 파일 선택 목록의 한 항목.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyChoice {
-    /// 지정하지 않음 — `~/.ssh` 의 기본 키(id_ed25519, id_ecdsa, id_rsa)를 차례로 시도한다.
+    /// 키 파일을 비워 둔다 — `agent` 는 에이전트를 쓴 뒤 `~/.ssh` 기본 키를,
+    /// `key` 는 `~/.ssh` 기본 키(id_ed25519, id_ecdsa, id_rsa)를 차례로 시도한다.
     Auto,
-    /// `~/.ssh` 에서 찾은 개인키 파일.
+    /// 개인키 파일(목록에서 찾은 것 또는 설정에 이미 있던 경로).
     File(String),
     /// 경로를 직접 입력한다.
     Manual,
-}
-
-impl KeyChoice {
-    /// 목록에 보여 줄 이름.
-    pub fn label(&self) -> String {
-        match self {
-            KeyChoice::Auto => "(auto — id_ed25519, id_ecdsa, id_rsa)".to_string(),
-            KeyChoice::File(path) => crate::fsutil::short_path(std::path::Path::new(path)),
-            KeyChoice::Manual => "(type a path…)".to_string(),
-        }
-    }
 }
 
 /// 키 파일 선택기 상태(서버 편집 창 안에서 Key file 칸의 Enter 로 연다).
@@ -82,26 +87,44 @@ impl KeyChoice {
 pub struct KeyPicker {
     pub choices: Vec<KeyChoice>,
     pub sel: usize,
+    /// 어느 인증 방식에서 열렸는지 — `(auto)` 의 설명이 달라진다.
+    pub auth: AuthKind,
 }
 
 impl KeyPicker {
     /// 현재 값과 `~/.ssh` 의 개인키 목록으로 선택기를 만든다.
-    pub fn load(current: &Option<String>) -> KeyPicker {
+    ///
+    /// 지금 설정된 경로가 목록에 없거나 `~` 축약 경로여도 **현재 항목을 그대로 유지**한다
+    /// (그냥 Enter 를 눌러도 기존 경로가 지워지지 않게).
+    pub fn load(current: &Option<String>, auth: AuthKind) -> KeyPicker {
         let mut choices = vec![KeyChoice::Auto];
-        for path in crate::ssh::connect::list_private_keys() {
-            choices.push(KeyChoice::File(path.to_string_lossy().to_string()));
+        let mut current_norm: Option<String> = current
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(crate::ssh::ssh_config::expand_home);
+        let mut keys: Vec<String> = crate::ssh::connect::list_private_keys()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        // 현재 경로가 목록에 있으면 그 항목을, 없으면 목록 맨 앞에 따로 넣는다.
+        let mut sel = 0usize;
+        if let Some(cur) = current_norm.take() {
+            match keys.iter().position(|k| same_key_path(k, &cur)) {
+                Some(idx) => {
+                    sel = idx + 1; // Auto 다음
+                }
+                None => {
+                    keys.insert(0, cur);
+                    sel = 1;
+                }
+            }
+        }
+        for path in keys {
+            choices.push(KeyChoice::File(path));
         }
         choices.push(KeyChoice::Manual);
-        let sel = current
-            .as_deref()
-            .and_then(|cur| {
-                choices.iter().position(|c| match c {
-                    KeyChoice::File(p) => p == cur,
-                    _ => false,
-                })
-            })
-            .unwrap_or(0);
-        KeyPicker { choices, sel }
+        KeyPicker { choices, sel, auth }
     }
 
     /// 위/아래 이동(끝에서 돌아온다).
@@ -115,6 +138,31 @@ impl KeyPicker {
 
     pub fn selected(&self) -> Option<&KeyChoice> {
         self.choices.get(self.sel)
+    }
+
+    /// 목록에 보여 줄 이름(인증 방식에 맞는 `(auto)` 설명 포함).
+    pub fn label(&self, choice: &KeyChoice) -> String {
+        match choice {
+            KeyChoice::Auto => match self.auth {
+                AuthKind::Agent => "(auto — agent first, then ~/.ssh default keys)".to_string(),
+                _ => "(auto — id_ed25519, id_ecdsa, id_rsa)".to_string(),
+            },
+            KeyChoice::File(path) => crate::fsutil::short_path(std::path::Path::new(path)),
+            KeyChoice::Manual => "(type a path…)".to_string(),
+        }
+    }
+}
+
+/// 두 키 경로가 같은 파일을 가리키는지 — `~` 를 편 뒤 경로 구성요소로 비교한다.
+fn same_key_path(a: &str, b: &str) -> bool {
+    let a = crate::ssh::ssh_config::expand_home(a);
+    let b = crate::ssh::ssh_config::expand_home(b);
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(&a), std::fs::canonicalize(&b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -517,6 +565,69 @@ mod tests {
         assert_eq!(st.field(), ServerField::RemoteDir);
         st.move_field(1);
         assert_eq!(st.field(), ServerField::Name);
+    }
+
+    #[test]
+    fn key_picker_keeps_a_custom_current_path_and_expands_home() {
+        // 목록에 없는 사용자 지정 경로 — Auto 다음에 그 경로가 들어가고 선택된다.
+        let custom = Some("/opt/keys/my_key".to_string());
+        let picker = KeyPicker::load(&custom, AuthKind::Key);
+        assert_eq!(picker.choices[0], KeyChoice::Auto);
+        assert_eq!(
+            picker.choices[1],
+            KeyChoice::File("/opt/keys/my_key".to_string()),
+            "목록 밖 현재 경로를 유지"
+        );
+        assert_eq!(picker.selected(), Some(&pickup_file("/opt/keys/my_key")));
+        // 그냥 Enter 를 눌러도 기존 값이 유지된다.
+        assert!(matches!(picker.selected(), Some(KeyChoice::File(_))));
+
+        // 현재 경로가 없으면 (auto) 가 선택된다.
+        let none = KeyPicker::load(&None, AuthKind::Key);
+        assert_eq!(none.sel, 0);
+        assert_eq!(none.selected(), Some(&KeyChoice::Auto));
+
+        // `~` 축약 경로는 펼쳐서 비교한다(목록 항목과 같은 파일이면 중복으로 넣지 않는다).
+        let home = dirs::home_dir().unwrap();
+        let abs = home.join(".ssh").join("id_ed25519");
+        if abs.exists() {
+            let tilde = Some("~/.ssh/id_ed25519".to_string());
+            let p = KeyPicker::load(&tilde, AuthKind::Key);
+            let matches: Vec<&KeyChoice> = p
+                .choices
+                .iter()
+                .filter(|c| matches!(c, KeyChoice::File(x) if same_key_path(x, &abs.to_string_lossy())))
+                .collect();
+            assert_eq!(matches.len(), 1, "같은 파일을 두 번 넣지 않는다: {:?}", p.choices);
+            assert!(matches!(p.selected(), Some(KeyChoice::File(_))));
+        }
+    }
+
+    fn pickup_file(path: &str) -> KeyChoice {
+        KeyChoice::File(path.to_string())
+    }
+
+    #[test]
+    fn key_picker_auto_label_matches_the_auth_method() {
+        let agent = KeyPicker::load(&None, AuthKind::Agent);
+        assert!(
+            agent.label(&KeyChoice::Auto).contains("agent first"),
+            "agent 의 auto 는 에이전트 우선을 설명한다: {}",
+            agent.label(&KeyChoice::Auto)
+        );
+        let key = KeyPicker::load(&None, AuthKind::Key);
+        assert!(
+            key.label(&KeyChoice::Auto).contains("id_ed25519"),
+            "key 의 auto 는 기본 키 파일을 설명한다"
+        );
+        assert!(agent.label(&KeyChoice::Manual).contains("path"));
+    }
+
+    #[test]
+    fn auth_hints_describe_each_method() {
+        assert!(auth_hint(AuthKind::Agent).contains("ssh-add"));
+        assert!(auth_hint(AuthKind::Key).contains("private key"));
+        assert!(auth_hint(AuthKind::Password).contains("Save password"));
     }
 
     #[test]

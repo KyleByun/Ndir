@@ -394,15 +394,25 @@ async fn authenticate(
             if try_agent(handle, user).await? {
                 return Ok(());
             }
-            // agent 에 키가 없으면 지정된 키 파일이 있으면 시도한다.
-            if let Some(path) = key_file {
-                if try_key(handle, user, Path::new(path), passphrase).await? {
-                    return Ok(());
-                }
+            // 에이전트에 받아 줄 키가 없으면 키 파일로 시도한다 — 지정한 키, 없으면
+            // ~/.ssh 의 기본 키(id_ed25519, id_ecdsa, id_rsa). 선택기의 `(auto)` 가
+            // 약속하는 동작과 같다.
+            let candidates: Vec<PathBuf> = match key_file {
+                Some(p) => vec![PathBuf::from(p)],
+                None => default_key_candidates(),
+            };
+            if candidates.is_empty() {
+                return Err(SshError::AuthFailed(
+                    "the ssh-agent has no accepted key and ~/.ssh has no default key".into(),
+                ));
             }
-            Err(SshError::AuthFailed(
-                "the ssh-agent has no accepted key".into(),
-            ))
+            match first_accepted_key(handle, user, candidates, passphrase).await {
+                Ok(()) => Ok(()),
+                Err(SshError::AuthFailed(why)) => Err(SshError::AuthFailed(format!(
+                    "the ssh-agent has no accepted key ({why})"
+                ))),
+                Err(e) => Err(e),
+            }
         }
         AuthKind::Key => {
             let candidates: Vec<PathBuf> = match key_file {
@@ -414,33 +424,42 @@ async fn authenticate(
                     "no private key found in ~/.ssh".into(),
                 ));
             }
-            let mut last_err: Option<SshError> = None;
-            for path in candidates {
-                if !path.exists() {
-                    continue;
-                }
-                match try_key(handle, user, &path, passphrase).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {
-                        last_err = Some(SshError::AuthFailed(format!(
-                            "server rejected the key {}",
-                            path.display()
-                        )))
-                    }
-                    Err(e) => last_err = Some(e),
-                }
-            }
-            Err(last_err.unwrap_or_else(|| {
-                SshError::KeyError("no usable private key found".into())
-            }))
+            first_accepted_key(handle, user, candidates, passphrase).await
         }
     }
 }
 
+/// 후보 키 파일들을 차례로 시도해 서버가 받아 주는 첫 키로 인증한다.
+async fn first_accepted_key(
+    handle: &mut Handle<ClientHandler>,
+    user: &str,
+    candidates: Vec<PathBuf>,
+    passphrase: Option<&Secret>,
+) -> Result<(), SshError> {
+    let mut last_err: Option<SshError> = None;
+    for path in candidates {
+        if !path.exists() {
+            continue;
+        }
+        match try_key(handle, user, &path, passphrase).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                last_err = Some(SshError::AuthFailed(format!(
+                    "server rejected the key {}",
+                    path.display()
+                )))
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| SshError::KeyError("no usable private key found".into())))
+}
+
 /// `~/.ssh` 에 있는 개인키 파일 목록(서버 편집 화면의 키 선택 목록).
 ///
-/// `.pub`, `known_hosts*`, `config`, `authorized_keys` 같은 비-키 파일은 뺀다 — 내용이
-/// `-----BEGIN` 으로 시작하는 파일만 개인키로 본다.
+/// `.pub`, `known_hosts*`, `config`, `authorized_keys` 같은 비-키 파일은 뺀다 — 첫 줄이
+/// PEM/OpenSSH **개인키** 헤더(`-----BEGIN ... PRIVATE KEY-----`)인 파일만 고른다.
+/// 인증서(`BEGIN CERTIFICATE`)나 공개키(`BEGIN PUBLIC KEY`)는 개인키가 아니라 제외한다.
 pub fn list_private_keys() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -465,12 +484,29 @@ pub fn list_private_keys_in(dir: &std::path::Path) -> Vec<PathBuf> {
             continue;
         }
         let Ok(head) = std::fs::read(&path) else { continue };
-        if head.starts_with(b"-----BEGIN") {
+        if is_private_key_header(&head) {
             out.push(path);
         }
     }
     out.sort();
     out
+}
+
+/// 파일 앞부분의 첫 줄이 개인키 헤더인지.
+///
+/// OpenSSH(`BEGIN OPENSSH PRIVATE KEY`), RSA/EC/DSA(`BEGIN RSA PRIVATE KEY` …),
+/// PKCS#8(`BEGIN PRIVATE KEY`, `BEGIN ENCRYPTED PRIVATE KEY`)만 개인키로 본다.
+/// `BEGIN CERTIFICATE`, `BEGIN PUBLIC KEY`, `BEGIN RSA PUBLIC KEY` 는 아니다.
+fn is_private_key_header(head: &[u8]) -> bool {
+    let first_line = head
+        .split(|b| *b == b'\n')
+        .next()
+        .unwrap_or(head);
+    let line = String::from_utf8_lossy(first_line);
+    let line = line.trim();
+    line.starts_with("-----BEGIN ")
+        && line.ends_with("PRIVATE KEY-----")
+        && line.contains("PRIVATE KEY")
 }
 
 /// 지정한 경로가 없을 때 찾아볼 흔한 개인키 이름.
@@ -579,12 +615,41 @@ mod tests {
         std::fs::write(dir.join("id_rsa"), "-----BEGIN RSA PRIVATE KEY-----\n").unwrap();
         std::fs::write(dir.join("known_hosts"), "host ssh-ed25519 AAAA").unwrap();
         std::fs::write(dir.join("config"), "Host nas\n").unwrap();
+        // 인증서와 PEM 공개키는 개인키가 아니다.
+        std::fs::write(
+            dir.join("cert.pem"),
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("pubkey.pem"),
+            "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("rsapub.pem"),
+            "-----BEGIN RSA PUBLIC KEY-----\nMIIB\n-----END RSA PUBLIC KEY-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("enc.key"),
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(dir.join("subdir")).unwrap();
         let names: Vec<String> = list_private_keys_in(&dir)
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
-        assert_eq!(names, vec!["id_ed25519".to_string(), "id_rsa".to_string()]);
+        assert_eq!(
+            names,
+            vec![
+                "enc.key".to_string(),
+                "id_ed25519".to_string(),
+                "id_rsa".to_string()
+            ],
+            "개인키 헤더만 고른다(인증서·공개키 제외)"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

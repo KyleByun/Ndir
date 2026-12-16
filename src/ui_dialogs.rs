@@ -2382,15 +2382,27 @@ mod tests {
         assert!(agent.contains("Key file"), "agent: 키 파일 칸: {agent}");
         assert!(!agent.contains("Password"), "agent: 비밀번호 칸 없음: {agent}");
         assert!(!agent.contains("Save password"));
+        assert!(
+            agent.contains("ssh-add"),
+            "agent: 하단에 인증 설명: {agent}"
+        );
 
         let key = render(AuthKind::Key);
         assert!(key.contains("Key file"), "key: 키 파일 칸: {key}");
         assert!(!key.contains("Password"), "key: 비밀번호 칸 없음");
+        assert!(
+            key.contains("private key file"),
+            "key: 하단에 인증 설명: {key}"
+        );
 
         let pw = render(AuthKind::Password);
         assert!(!pw.contains("Key file"), "password: 키 파일 칸 숨김: {pw}");
         assert!(pw.contains("Password"), "password: 비밀번호 칸");
         assert!(pw.contains("Save password"));
+        assert!(
+            pw.contains("encrypted in the vault"),
+            "password: 하단에 인증 설명: {pw}"
+        );
     }
 
     /// 높이가 13줄이어도 필드 대신 지문 화면이라 지문 전체가 보인다(예전에는 필드가 자리를 먹었다).
@@ -2772,7 +2784,11 @@ fn draw_server_edit(
     }
     let fields = st.fields();
     let w = area.width.saturating_sub(6).clamp(44, 74).min(area.width);
-    let want = fields.len() as u16 + 4;
+    // 인증 방식 설명을 아래에 줄바꿈해 보여 줄 만큼 높이를 잡는다(필드 + 설명 + 상태).
+    let inner_w_est = w.saturating_sub(2).max(1) as usize;
+    let hint = crate::remote_ui::auth_hint(st.def.auth);
+    let hint_rows = crate::remote_ui::wrapped_line_count(&format!(" {hint}"), inner_w_est) as u16;
+    let want = fields.len() as u16 + hint_rows + 4;
     let h = want.min(area.height.saturating_sub(2)).max(8);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
@@ -2818,6 +2834,23 @@ fn draw_server_edit(
         Paragraph::new(lines).style(popup_style(app)),
         Rect::new(inner.x, inner.y, inner.width, body_h.min(body_rows)),
     );
+    // 인증 방식 설명(팝업 하단) — 상태 줄 바로 위 영역에 줄바꿈해 넣는다.
+    let hint_y = inner.y + body_rows.min(inner.height);
+    let hint_space = inner
+        .height
+        .saturating_sub(body_rows)
+        .saturating_sub(1);
+    if hint_space > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                format!(" {hint}"),
+                Style::default().fg(Color::LightCyan),
+            ))
+            .style(popup_style(app))
+            .wrap(Wrap { trim: false }),
+            Rect::new(inner.x, hint_y, inner.width, hint_space),
+        );
+    }
     // 상태 한 줄 — 테스트 중이거나 결과 메시지.
     let status = if st.testing {
         " Testing connection...".to_string()
@@ -2887,7 +2920,7 @@ fn draw_key_picker(
         } else {
             popup_style(app)
         };
-        let raw = format!(" {}  {}", choice_mark(choice), choice.label());
+        let raw = format!(" {}  {}", choice_mark(choice), picker.label(choice));
         lines.push(Line::from(Span::styled(
             pad_name(&trunc(&raw, width), width),
             style,

@@ -409,12 +409,16 @@ Register a server once, then copy files or folders to it over SFTP.
   User, Auth (`agent` / `key` / `password`), Remote dir always; `agent` and `key` also
   show **Key file**, while **password** hides Key file and shows Password + Save password
   instead. On the Key file field `Enter` opens a picker with the private keys found in
-  `~/.ssh` (files whose content starts with `-----BEGIN`; `.pub`, `known_hosts` and
-  `config` are skipped), plus `(auto)` (leave it empty and try `id_ed25519`, `id_ecdsa`,
-  `id_rsa` in that order) and `(type a path…)` for another path. `s` saves — it connects
-  once first, records the host-key fingerprint and only saves when that test passed —
-  and `t` tests without saving. In the pane: `n` add, `e` edit, `d` delete, `t` test,
-  `i` imports the Host aliases of `~/.ssh/config`.
+  `~/.ssh` (only files whose first line is a private-key header, `BEGIN … PRIVATE KEY` —
+  certificates and public keys are skipped), plus `(auto)` (leave it empty and try
+  `id_ed25519`, `id_ecdsa`, `id_rsa` in that order) and `(type a path…)` for another path.
+  A path already in the config (even outside `~/.ssh`, or written with `~`) stays in the
+  list and is selected, so pressing `Enter` again never clears it. A short hint for the
+  chosen auth method is shown at the bottom of the dialog. `s` saves — it connects once
+  first, records the host-key fingerprint and only saves when that test passed — then
+  returns to the Settings > Network server list (Esc does the same); `t` tests without
+  saving. In the pane: `n` add, `e` edit, `d` delete, `t` test, `i` imports the Host
+  aliases of `~/.ssh/config`.
 - **`Alt-N`** starts a copy to a server from the file list: pick the server, type
   user/password when the server uses password auth (skipped while the password is in the
   vault), then pick the target folder in an NCD-style tree. Inside the tree `F6` rename,
@@ -442,8 +446,9 @@ Register a server once, then copy files or folders to it over SFTP.
   after a failure, the error names the backup (`.<name>.ndir-bak-<pid>`) and keeps it.
 - Auth: **agent** uses the keys already loaded in your ssh-agent (`ssh-add ~/.ssh/id_ed25519`
   once; Linux/macOS `SSH_AUTH_SOCK`, Windows `\\.\pipe\openssh-ssh-agent` or Pageant) — the
-  agent signs the challenge, no password and no key file are needed (a Key file, if
-  given, is only tried when the agent has no accepted key). **key** uses a private key
+  agent signs the challenge, no password and no key file are needed; when the agent has
+  no accepted key, the Key file is tried if set, otherwise the default `~/.ssh` keys
+  (`id_ed25519`, `id_ecdsa`, `id_rsa`). **key** uses a private key
   file (`~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa` by default). **password** uses the
   user's password.
   Host keys are checked against `~/.ssh/known_hosts` and against the fingerprint saved
@@ -911,12 +916,15 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   Host, Port, User, Auth(`agent` / `key` / `password`), Remote dir 는 항상, `agent`·`key`
   는 **Key file** 칸이 보이고, `password` 는 Key file 칸이 사라지고 대신 Password +
   Save password 가 보입니다. Key file 칸에서 `Enter` 를 누르면 `~/.ssh` 에서 찾은 개인키
-  (`-----BEGIN` 으로 시작하는 파일, `.pub`/`known_hosts`/`config` 제외) 목록과
+  (첫 줄이 `BEGIN … PRIVATE KEY` 헤더인 파일만 — 인증서·공개키는 제외) 목록과
   `(auto)`(비워 두면 `id_ed25519` → `id_ecdsa` → `id_rsa` 순서로 시도),
-  `(type a path…)`(다른 경로 직접 입력)이 뜹니다. `s` 는 실제로 한 번 접속해 호스트키
-  지문을 기록하고 **연결이 성공했을 때만** 저장하며, `t` 는 저장 없이 테스트만 합니다.
-  목록에서 `n` 추가, `e` 편집, `d` 삭제, `t` 테스트, `i` 는 `~/.ssh/config` 의 Host
-  별칭을 가져옵니다.
+  `(type a path…)`(다른 경로 직접 입력)이 뜹니다. 설정에 이미 있는 경로(`~` 축약·`~/.ssh`
+  밖의 경로 포함)는 목록에 유지하고 선택해 두므로 그냥 `Enter` 를 눌러도 기존 경로가
+  지워지지 않습니다. 편집 창 아래에는 고른 인증 방식의 간단한 설명이 나옵니다. `s` 는
+  실제로 한 번 접속해 호스트키 지문을 기록하고 **연결이 성공했을 때만** 저장한 뒤
+  **Settings > Network 서버 목록으로 돌아오며**(Esc 도 같은 화면으로), `t` 는 저장 없이
+  테스트만 합니다. 목록에서 `n` 추가, `e` 편집, `d` 삭제, `t` 테스트, `i` 는
+  `~/.ssh/config` 의 Host 별칭을 가져옵니다.
 - 파일 목록에서 **`Alt-N`** 을 누르면 서버로 복사가 시작됩니다: 서버 선택 → 비밀번호
   인증이면 id/pwd 입력(볼트에 비밀번호가 있으면 생략) → NCD 모양 트리에서 대상 폴더 선택.
   트리 안에서 `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제(`y/n` 확인), `F2` 다시 읽기,
@@ -939,10 +947,11 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   교체에서 복원까지 실패하면 오류에 백업 경로(`.{name}.ndir-bak-<pid>`)를 남기고 백업을
   지우지 않습니다.
 - 인증은 세 가지입니다. **agent** 는 ssh-agent 에 미리 올려 둔 키(`ssh-add ~/.ssh/id_ed25519`)
-  로 인증합니다 — 에이전트가 서명하므로 비밀번호도 키 파일도 필요 없고(Key file 을 적어
-  두면 에이전트가 받아 주지 않을 때만 시도), Linux/macOS 는 `SSH_AUTH_SOCK`, Windows 는
-  `\\.\pipe\openssh-ssh-agent` 또는 Pageant 를 씁니다. **key** 는 개인키 파일(기본
-  `~/.ssh/id_ed25519`·`id_ecdsa`·`id_rsa` 순), **password** 는 사용자 비밀번호입니다.
+  로 인증합니다 — 에이전트가 서명하므로 비밀번호도 키 파일도 필요 없고, 에이전트에 받아 줄
+  키가 없으면 Key file(지정한 것, 없으면 `~/.ssh` 기본 키 `id_ed25519`·`id_ecdsa`·`id_rsa`
+  순)로 시도합니다. Linux/macOS 는 `SSH_AUTH_SOCK`, Windows 는 `\.\pipe\openssh-ssh-agent`
+  또는 Pageant 를 씁니다. **key** 는 개인키 파일(기본 `~/.ssh/id_ed25519`·`id_ecdsa`·`id_rsa`
+  순), **password** 는 사용자 비밀번호입니다.
   호스트키는 `~/.ssh/known_hosts` 와 서버에 저장된 지문으로 확인하며, 지문이 바뀌면
   연결을 거부합니다.
   처음 보는 호스트키는 **인증 전에** 멈춥니다 — 전용 확인 화면(서버 필드 대신 지문)에서

@@ -821,7 +821,9 @@ impl App {
 
     /// 서버 편집 팝업을 연다(뒤의 창은 `return_modal` 에 보관한다).
     pub fn open_server_edit(&mut self, def: crate::servers::ServerDef, is_new: bool) {
-        if !matches!(self.modal, Modal::ServerEdit(_)) {
+        // 뒤로 돌아갈 창이 실제로 열려 있을 때만 보관한다 — `Modal::None`(파일 목록)을
+        // 보관하면 저장 후 설정 화면이 아니라 목록으로 나가 버린다.
+        if !matches!(self.modal, Modal::ServerEdit(_) | Modal::None) {
             let back = std::mem::replace(&mut self.modal, Modal::None);
             self.return_modal = Some(Box::new(back));
         }

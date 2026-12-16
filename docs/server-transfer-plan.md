@@ -346,3 +346,15 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 - Key file 칸에서 Enter → `KeyPicker`: `~/.ssh` 에서 찾은 개인키(`-----BEGIN` 으로 시작하는 파일,
   `.pub`/비-키 파일 제외) + `(auto)`(비우면 id_ed25519 → id_ecdsa → id_rsa) + `(type a path…)`.
   `connect::list_private_keys_in(dir)` 로 목록을 만들고 단위 테스트로 제외 규칙 확인.
+
+## 20. C9 리뷰 지적 + 서버 편집 UI 개선 (2026-12-16)
+
+| 항목 | 수정 |
+| --- | --- |
+| C9 #1 선택기가 기존 사용자 지정 키를 `(auto)` 로 바꿈 | `KeyPicker::load(current, auth)` 가 현재 경로를 `~` 펼쳐 목록과 비교하고, 목록 밖이면 `(auto)` 다음에 그 경로를 넣어 선택한다. 그냥 Enter 를 눌러도 기존 경로가 유지된다(`same_key_path` 로 canonicalize 비교). 테스트: `key_picker_keeps_a_custom_current_path_and_expands_home`, `server_edit_key_field_opens_the_key_picker`(재오픈 → 현재 항목 선택 → Enter 유지 → Up+Enter 로 auto) |
+| C9 #2 agent `(auto)` 설명과 실제 동작 불일치 | `connect::authenticate` 의 Agent 경로가 에이전트 실패 후 Key file(지정 또는 `~/.ssh` 기본 키 `id_ed25519`·`id_ecdsa`·`id_rsa`)로 시도한다. 선택기의 `(auto)` 설명도 인증 방식별로 다르다(agent: "agent first, then ~/.ssh default keys", key: "id_ed25519, id_ecdsa, id_rsa"). 테스트: `key_picker_auto_label_matches_the_auth_method` |
+| C9 #3 인증서·공개키가 개인키 목록에 들어감 | `list_private_keys_in` 이 첫 줄이 `-----BEGIN … PRIVATE KEY-----` 인 파일만 고른다(`is_private_key_header`). CERTIFICATE / PUBLIC KEY / RSA PUBLIC KEY 제외. 테스트 확장 |
+| 사용자 요청: 인증 방식 선택 시 팝업 하단 안내 | `remote_ui::auth_hint(auth)` + `draw_server_edit` 가 필드 아래·상태 줄 위에 줄바꿈해 표시(높이도 자동). 테스트: 렌더에서 `ssh-add` / `private key file` / `encrypted in the vault` 확인 |
+| 사용자 요청: `s` 저장 후 Network 서버 추가 화면으로 복귀 | Settings Network 탭에서 `open_server_edit` 를 부르는 시점에 `self.modal` 이 이미 `Modal::None`(handle_key 가 꺼낸 상태)이라 복귀 창이 `None` 으로 저장돼 **파일 목록으로 나가던 버그**를 고쳤다. key_settings Network 분기와 network_tab_key n/e 가 `Settings` 를 `return_modal` 에 보관하고, `open_server_edit` 는 현재 창이 `None` 이면 기존 `return_modal` 을 덮지 않는다. 테스트: `network_add_server_esc_returns_to_the_network_tab`, `saving_a_server_returns_to_the_network_list`(sshd 로 실제 저장 → Settings Network 탭의 목록에 서버가 보임) |
+
+검증: `cargo test --locked` 231 passed, 3타깃 `cargo check` 경고 0, 0.15.6 빌드.

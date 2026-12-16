@@ -620,9 +620,36 @@ fn server_edit_key_field_opens_the_key_picker() {
         }
         _ => panic!("편집 창이어야 한다"),
     }
-    // 다시 열고 Auto 선택 → 비운다.
+    // 다시 열면 지금 값(/tmp/k)이 목록 밖이어도 그 항목이 선택돼 있다 — 그냥 Enter 를
+    // 눌러도 기존 경로가 지워지지 않는다.
     app.handle_key(key(crossterm::event::KeyCode::Enter));
-    app.handle_key(key(crossterm::event::KeyCode::Enter)); // sel = 0 (Auto)
+    match &app.modal {
+        Modal::ServerEdit(st) => {
+            let picker = st.key_picker.as_ref().expect("선택기");
+            assert_eq!(
+                picker.selected(),
+                Some(&KeyChoice::File("/tmp/k".to_string())),
+                "현재 경로가 선택되어 있어야 한다"
+            );
+        }
+        _ => panic!("편집 창이어야 한다"),
+    }
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
+    match &app.modal {
+        Modal::ServerEdit(st) => {
+            assert!(st.key_picker.is_none());
+            assert_eq!(
+                st.def.key_file.as_deref(),
+                Some("/tmp/k"),
+                "그냥 Enter 는 기존 경로를 유지한다"
+            );
+        }
+        _ => panic!("편집 창이어야 한다"),
+    }
+    // 다시 열고 Up 으로 (auto) 를 골라 비운다.
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
+    app.handle_key(key(crossterm::event::KeyCode::Up));
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
     match &app.modal {
         Modal::ServerEdit(st) => {
             assert!(st.key_picker.is_none());
@@ -637,6 +664,103 @@ fn server_edit_key_field_opens_the_key_picker() {
         Modal::ServerEdit(st) => assert!(st.key_picker.is_none(), "Esc 로 선택기만 닫힌다"),
         _ => panic!("편집 창이어야 한다"),
     }
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Settings > Network 에서 Add server 로 들어갔다가 Esc 하면 Network 탭으로 돌아온다.
+#[test]
+fn network_add_server_esc_returns_to_the_network_tab() {
+    let dir = std::env::temp_dir().join(format!("ndir_netesc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    app.screen = (100, 30);
+    app.open_settings_tab(crate::settings::SettingsTab::Network);
+    let key = |code: crossterm::event::KeyCode| {
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    };
+    // 0번 줄(Add server)에서 Enter
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
+    assert!(
+        matches!(app.modal, Modal::ServerEdit(_)),
+        "Add Server 창이 열려야 한다: {}",
+        modal_name(&app.modal)
+    );
+    app.handle_key(key(crossterm::event::KeyCode::Esc));
+    match &app.modal {
+        Modal::Settings(st) => assert_eq!(
+            st.current_tab(),
+            crate::settings::SettingsTab::Network,
+            "Esc 는 Network 탭으로 돌아온다"
+        ),
+        other => panic!(
+            "Network 탭으로 돌아와야 한다: {}",
+            modal_name(other)
+        ),
+    }
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// s 로 저장하면 파일 목록으로 나가지 않고 Network 서버 목록으로 돌아온다.
+#[test]
+fn saving_a_server_returns_to_the_network_list() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("ndir_netsave_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    app.screen = (100, 30);
+    app.open_settings_tab(crate::settings::SettingsTab::Network);
+    let key = |code: crossterm::event::KeyCode| {
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    };
+    app.handle_key(key(crossterm::event::KeyCode::Enter)); // Add server
+    assert!(matches!(app.modal, Modal::ServerEdit(_)));
+    // 필드를 채우는 대신 테스트 서버 정의(지문 신뢰 완료)를 넣는다.
+    let def = sshd.trusted_def();
+    if let Modal::ServerEdit(st) = &mut app.modal {
+        st.def = def.clone();
+    }
+    app.handle_key(key(crossterm::event::KeyCode::Char('s')));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    while std::time::Instant::now() < deadline {
+        app.poll_probe();
+        if matches!(app.modal, Modal::Settings(_)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    match &app.modal {
+        Modal::Settings(st) => {
+            assert_eq!(st.current_tab(), crate::settings::SettingsTab::Network);
+            assert!(
+                st.status.contains("Saved"),
+                "저장 결과 안내: {}",
+                st.status
+            );
+            assert!(
+                st.servers.iter().any(|s| s.name == def.name),
+                "서버 목록에 추가된다: {:?}",
+                st.servers
+            );
+        }
+        other => panic!(
+            "저장 후에는 Network 서버 목록으로 돌아와야 한다: {}",
+            modal_name(other)
+        ),
+    }
+    assert!(
+        servers::load().iter().any(|s| s.name == def.name),
+        "servers.json 에 저장된다"
+    );
     drop(app);
     std::fs::remove_dir_all(&dir).ok();
 }

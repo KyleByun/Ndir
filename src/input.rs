@@ -1276,13 +1276,16 @@ impl App {
                     }
                     SettingsTab::Network => {
                         // 0번 줄은 "Add server" 버튼, 그 아래가 서버 목록이다.
+                        // 저장·Esc 뒤에는 Network 탭(서버 목록)으로 돌아오게 창을 보관한다.
                         if st.row == 0 {
+                            self.return_modal = Some(Box::new(Modal::Settings(st)));
                             self.open_server_edit(crate::servers::ServerDef::blank(), true);
                             return None;
                         }
                         if let Some(def) =
                             st.row.checked_sub(1).and_then(|i| st.servers.get(i)).cloned()
                         {
+                            self.return_modal = Some(Box::new(Modal::Settings(st)));
                             self.open_server_edit(def, false);
                             return None;
                         }
@@ -1618,11 +1621,14 @@ impl App {
             .cloned();
         match key.code {
             KeyCode::Char('n') => {
+                // 저장·Esc 뒤에는 Network 탭으로 돌아오게 창을 보관한다.
+                self.return_modal = Some(Box::new(Modal::Settings(st)));
                 self.open_server_edit(crate::servers::ServerDef::blank(), true);
                 return None;
             }
             KeyCode::Char('e') => {
                 if let Some(def) = selected {
+                    self.return_modal = Some(Box::new(Modal::Settings(st)));
                     self.open_server_edit(def, false);
                     return None;
                 }
@@ -1752,7 +1758,10 @@ impl App {
             KeyCode::Enter => {
                 if st.field() == crate::remote_ui::ServerField::KeyFile {
                     // 키 파일은 ~/.ssh 목록에서 고르거나 직접 입력한다.
-                    st.key_picker = Some(crate::remote_ui::KeyPicker::load(&st.def.key_file));
+                    st.key_picker = Some(crate::remote_ui::KeyPicker::load(
+                        &st.def.key_file,
+                        st.def.auth,
+                    ));
                 } else if st.field().is_text() {
                     st.edit_text = st.value_text();
                     st.editing = true;
