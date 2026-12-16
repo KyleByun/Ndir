@@ -1697,6 +1697,30 @@ impl App {
             }
             return Some(Modal::ServerEdit(st));
         }
+        // 키 파일 선택기(Key file 칸에서 Enter 로 연다) — Up/Down, Enter 선택, Esc 닫기.
+        if st.key_picker.is_some() {
+            let mut close = false;
+            let mut chosen: Option<crate::remote_ui::KeyChoice> = None;
+            if let Some(picker) = st.key_picker.as_mut() {
+                match key.code {
+                    KeyCode::Esc => close = true,
+                    KeyCode::Up => picker.move_sel(-1),
+                    KeyCode::Down => picker.move_sel(1),
+                    KeyCode::Enter => {
+                        chosen = picker.selected().cloned();
+                        close = true;
+                    }
+                    _ => {}
+                }
+            }
+            if close {
+                st.key_picker = None;
+            }
+            if let Some(choice) = chosen {
+                st.apply_key_choice(&choice);
+            }
+            return Some(Modal::ServerEdit(st));
+        }
         if st.editing {
             match key.code {
                 KeyCode::Esc => {
@@ -1726,7 +1750,10 @@ impl App {
             KeyCode::Up => st.move_field(-1),
             KeyCode::Down => st.move_field(1),
             KeyCode::Enter => {
-                if st.field().is_text() {
+                if st.field() == crate::remote_ui::ServerField::KeyFile {
+                    // 키 파일은 ~/.ssh 목록에서 고르거나 직접 입력한다.
+                    st.key_picker = Some(crate::remote_ui::KeyPicker::load(&st.def.key_file));
+                } else if st.field().is_text() {
                     st.edit_text = st.value_text();
                     st.editing = true;
                 } else {

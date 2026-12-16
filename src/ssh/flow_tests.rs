@@ -550,3 +550,93 @@ fn alt_n_host_key_confirm_refuses_y_when_the_fingerprint_does_not_fit() {
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
+
+/// Key file 칸에서 Enter 를 누르면 ~/.ssh 목록 선택기가 열리고 고를 수 있다.
+#[test]
+fn server_edit_key_field_opens_the_key_picker() {
+    use crate::remote_ui::{KeyChoice, ServerEditState, ServerField};
+    use crate::servers::AuthKind;
+    let dir = std::env::temp_dir().join(format!("ndir_keypick_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    app.screen = (100, 30);
+    let mut def = servers::ServerDef::blank();
+    def.name = "nas".to_string();
+    def.host = "127.0.0.1".to_string();
+    def.user = "kyle".to_string();
+    def.auth = AuthKind::Key;
+    app.modal = Modal::ServerEdit(ServerEditState::new(def, String::new(), false));
+
+    let key = |code: crossterm::event::KeyCode| {
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    };
+    // KeyFile 칸까지 내려간다(Name, Host, Port, User, Auth, KeyFile).
+    for _ in 0..5 {
+        app.handle_key(key(crossterm::event::KeyCode::Down));
+    }
+    match &app.modal {
+        Modal::ServerEdit(st) => assert_eq!(st.field(), ServerField::KeyFile),
+        _ => panic!("편집 창이어야 한다"),
+    }
+    // Enter → 선택기
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
+    let choices = match &app.modal {
+        Modal::ServerEdit(st) => st
+            .key_picker
+            .as_ref()
+            .map(|p| p.choices.clone())
+            .expect("선택기가 열려야 한다"),
+        _ => panic!("편집 창이어야 한다"),
+    };
+    assert_eq!(choices.first(), Some(&KeyChoice::Auto), "첫 항목은 자동");
+    assert_eq!(choices.last(), Some(&KeyChoice::Manual), "마지막은 직접 입력");
+    for c in &choices[1..choices.len() - 1] {
+        assert!(
+            matches!(c, KeyChoice::File(_)),
+            "가운데는 ~/.ssh 개인키 파일이어야 한다: {c:?}"
+        );
+    }
+    // 직접 입력: Up 으로 마지막(Manual)으로 돌아가 Enter
+    app.handle_key(key(crossterm::event::KeyCode::Up));
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
+    match &app.modal {
+        Modal::ServerEdit(st) => {
+            assert!(st.key_picker.is_none());
+            assert!(st.editing, "직접 입력은 글자 입력 모드로");
+        }
+        _ => panic!("편집 창이어야 한다"),
+    }
+    // 글자 입력 후 Enter → key_file 반영
+    for ch in "/tmp/k".chars() {
+        app.handle_key(key(crossterm::event::KeyCode::Char(ch)));
+    }
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
+    match &app.modal {
+        Modal::ServerEdit(st) => {
+            assert!(!st.editing);
+            assert_eq!(st.def.key_file.as_deref(), Some("/tmp/k"));
+        }
+        _ => panic!("편집 창이어야 한다"),
+    }
+    // 다시 열고 Auto 선택 → 비운다.
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
+    app.handle_key(key(crossterm::event::KeyCode::Enter)); // sel = 0 (Auto)
+    match &app.modal {
+        Modal::ServerEdit(st) => {
+            assert!(st.key_picker.is_none());
+            assert_eq!(st.def.key_file, None, "auto 는 키 파일을 비운다");
+        }
+        _ => panic!("편집 창이어야 한다"),
+    }
+    // Esc 로 선택기 닫기
+    app.handle_key(key(crossterm::event::KeyCode::Enter));
+    app.handle_key(key(crossterm::event::KeyCode::Esc));
+    match &app.modal {
+        Modal::ServerEdit(st) => assert!(st.key_picker.is_none(), "Esc 로 선택기만 닫힌다"),
+        _ => panic!("편집 창이어야 한다"),
+    }
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
+}

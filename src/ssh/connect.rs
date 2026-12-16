@@ -437,6 +437,42 @@ async fn authenticate(
     }
 }
 
+/// `~/.ssh` 에 있는 개인키 파일 목록(서버 편집 화면의 키 선택 목록).
+///
+/// `.pub`, `known_hosts*`, `config`, `authorized_keys` 같은 비-키 파일은 뺀다 — 내용이
+/// `-----BEGIN` 으로 시작하는 파일만 개인키로 본다.
+pub fn list_private_keys() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    list_private_keys_in(&home.join(".ssh"))
+}
+
+/// 지정한 폴더의 개인키 파일 목록(이름 순). 테스트에서 홈 대신 임시 폴더를 쓴다.
+pub fn list_private_keys_in(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".pub") {
+            continue;
+        }
+        let Ok(md) = entry.metadata() else { continue };
+        if !md.is_file() || md.len() > 1024 * 1024 {
+            continue;
+        }
+        let Ok(head) = std::fs::read(&path) else { continue };
+        if head.starts_with(b"-----BEGIN") {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
 /// 지정한 경로가 없을 때 찾아볼 흔한 개인키 이름.
 fn default_key_candidates() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
@@ -527,6 +563,29 @@ mod tests {
         let s = Secret::new("hunter2");
         assert_eq!(format!("{s:?}"), "Secret(***)");
         assert_eq!(s.expose(), "hunter2");
+    }
+
+    #[test]
+    fn list_private_keys_skips_public_and_other_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "ndir_keys_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("id_ed25519"), "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+        std::fs::write(dir.join("id_ed25519.pub"), "ssh-ed25519 AAAA").unwrap();
+        std::fs::write(dir.join("id_rsa"), "-----BEGIN RSA PRIVATE KEY-----\n").unwrap();
+        std::fs::write(dir.join("known_hosts"), "host ssh-ed25519 AAAA").unwrap();
+        std::fs::write(dir.join("config"), "Host nas\n").unwrap();
+        std::fs::create_dir_all(dir.join("subdir")).unwrap();
+        let names: Vec<String> = list_private_keys_in(&dir)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["id_ed25519".to_string(), "id_rsa".to_string()]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

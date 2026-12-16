@@ -336,3 +336,13 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 부수 수정: `secret.rs` 테스트가 전역 `NDIR_CONFIG_DIR` 환경변수를 바꿔 병렬 테스트의 설정 경로를 흔들던 간헐 실패(`alt_n_key_opens_the_server_picker` 의 `servers::save` NotFound)를 없앴다 — 볼트 함수에 폴더 인자를 받는 `*_in` 내부 함수를 두고 테스트는 환경변수 없이 그 폴더를 쓴다.
 
 검증: `cargo test --locked` 221 passed(5회 연속), 3타깃 `cargo check` 경고 0, `build_release.sh` 0.15.4.
+
+## 19. 서버 편집 창 필드 정리 (2026-12-16)
+
+- 인증 방식에 따라 필드가 달라진다(`remote_ui::fields_for`):
+  - `agent`: Name, Host, Port, User, Auth, Key file(에이전트에 키가 없을 때만 쓰는 선택 폴백), Remote dir — 비밀번호 칸 없음.
+  - `key`: Name, Host, Port, User, Auth, Key file, Remote dir.
+  - `password`: Name, Host, Port, User, Auth, Password, Save password, Remote dir — **Key file 숨김**.
+- Key file 칸에서 Enter → `KeyPicker`: `~/.ssh` 에서 찾은 개인키(`-----BEGIN` 으로 시작하는 파일,
+  `.pub`/비-키 파일 제외) + `(auto)`(비우면 id_ed25519 → id_ecdsa → id_rsa) + `(type a path…)`.
+  `connect::list_private_keys_in(dir)` 로 목록을 만들고 단위 테스트로 제외 규칙 확인.

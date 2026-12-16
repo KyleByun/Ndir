@@ -21,18 +21,6 @@ pub enum ServerField {
 }
 
 impl ServerField {
-    pub const ALL: [ServerField; 9] = [
-        ServerField::Name,
-        ServerField::Host,
-        ServerField::Port,
-        ServerField::User,
-        ServerField::Auth,
-        ServerField::KeyFile,
-        ServerField::Password,
-        ServerField::SavePassword,
-        ServerField::RemoteDir,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             ServerField::Name => "Name",
@@ -51,7 +39,83 @@ impl ServerField {
     pub fn is_text(self) -> bool {
         !matches!(self, ServerField::Auth | ServerField::SavePassword)
     }
+}
 
+/// 인증 방식에 따라 편집 창에 보여 줄 필드 목록.
+///
+/// - `agent`: 비밀번호 칸이 없다. Key file 은 선택 사항(에이전트에 그 키가 없을 때만 시도).
+/// - `key`: Key file 칸이 보인다(목록에서 고르거나 직접 입력).
+/// - `password`: Password / Save password 칸이 보이고 **Key file 은 숨긴다**.
+pub fn fields_for(auth: AuthKind) -> &'static [ServerField] {
+    use ServerField::*;
+    match auth {
+        AuthKind::Agent => &[Name, Host, Port, User, Auth, KeyFile, RemoteDir],
+        AuthKind::Key => &[Name, Host, Port, User, Auth, KeyFile, RemoteDir],
+        AuthKind::Password => &[Name, Host, Port, User, Auth, Password, SavePassword, RemoteDir],
+    }
+}
+
+/// 키 파일 선택 목록의 한 항목.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyChoice {
+    /// 지정하지 않음 — `~/.ssh` 의 기본 키(id_ed25519, id_ecdsa, id_rsa)를 차례로 시도한다.
+    Auto,
+    /// `~/.ssh` 에서 찾은 개인키 파일.
+    File(String),
+    /// 경로를 직접 입력한다.
+    Manual,
+}
+
+impl KeyChoice {
+    /// 목록에 보여 줄 이름.
+    pub fn label(&self) -> String {
+        match self {
+            KeyChoice::Auto => "(auto — id_ed25519, id_ecdsa, id_rsa)".to_string(),
+            KeyChoice::File(path) => crate::fsutil::short_path(std::path::Path::new(path)),
+            KeyChoice::Manual => "(type a path…)".to_string(),
+        }
+    }
+}
+
+/// 키 파일 선택기 상태(서버 편집 창 안에서 Key file 칸의 Enter 로 연다).
+#[derive(Clone, Debug)]
+pub struct KeyPicker {
+    pub choices: Vec<KeyChoice>,
+    pub sel: usize,
+}
+
+impl KeyPicker {
+    /// 현재 값과 `~/.ssh` 의 개인키 목록으로 선택기를 만든다.
+    pub fn load(current: &Option<String>) -> KeyPicker {
+        let mut choices = vec![KeyChoice::Auto];
+        for path in crate::ssh::connect::list_private_keys() {
+            choices.push(KeyChoice::File(path.to_string_lossy().to_string()));
+        }
+        choices.push(KeyChoice::Manual);
+        let sel = current
+            .as_deref()
+            .and_then(|cur| {
+                choices.iter().position(|c| match c {
+                    KeyChoice::File(p) => p == cur,
+                    _ => false,
+                })
+            })
+            .unwrap_or(0);
+        KeyPicker { choices, sel }
+    }
+
+    /// 위/아래 이동(끝에서 돌아온다).
+    pub fn move_sel(&mut self, delta: i32) {
+        let n = self.choices.len() as i32;
+        if n == 0 {
+            return;
+        }
+        self.sel = ((self.sel as i32 + delta).rem_euclid(n)) as usize;
+    }
+
+    pub fn selected(&self) -> Option<&KeyChoice> {
+        self.choices.get(self.sel)
+    }
 }
 
 /// 서버 편집 팝업 상태.
@@ -74,6 +138,8 @@ pub struct ServerEditState {
     pub pending_save: bool,
     /// 처음 본 호스트키의 지문 — 사용자가 `y` 로 신뢰를 확인하면 `def.host_key` 에 넣는다.
     pub pending_trust: Option<String>,
+    /// 키 파일 선택기가 열려 있으면 Some.
+    pub key_picker: Option<KeyPicker>,
     /// 새로 추가하는 서버인지(아니면 기존 서버 편집).
     pub is_new: bool,
     /// 편집 전 이름(기존 서버를 찾아 교체할 때 쓴다).
@@ -94,21 +160,40 @@ impl ServerEditState {
             testing: false,
             pending_save: false,
             pending_trust: None,
+            key_picker: None,
             is_new,
             original_name,
         }
     }
 
-    pub fn field(&self) -> ServerField {
-        ServerField::ALL[self.field.min(ServerField::ALL.len() - 1)]
+    /// 지금 인증 방식에서 보여 줄 필드 목록.
+    pub fn fields(&self) -> &'static [ServerField] {
+        fields_for(self.def.auth)
     }
 
-    /// 필드 이동(위/아래).
+    pub fn field(&self) -> ServerField {
+        let fields = self.fields();
+        fields[self.field.min(fields.len() - 1)]
+    }
+
+    /// 필드 이동(위/아래). 보이는 필드 안에서만 돈다.
     pub fn move_field(&mut self, delta: i32) {
-        let n = ServerField::ALL.len() as i32;
+        let n = self.fields().len() as i32;
         self.field = ((self.field as i32 + delta).rem_euclid(n)) as usize;
         self.editing = false;
         self.edit_text.clear();
+    }
+
+    /// 인증 방식이 바뀐 뒤 커서를 보이는 필드 안으로 맞춘다(같은 필드가 남아 있으면 유지).
+    fn reclamp_field(&mut self, previous: ServerField) {
+        let fields = self.fields();
+        self.field = fields
+            .iter()
+            .position(|f| *f == previous)
+            .unwrap_or_else(|| self.field.min(fields.len() - 1));
+        self.editing = false;
+        self.edit_text.clear();
+        self.key_picker = None;
     }
 
     /// 지금 필드의 값(입력 시작할 때 미리 채운다).
@@ -119,7 +204,12 @@ impl ServerEditState {
             ServerField::Port => self.def.port.to_string(),
             ServerField::User => self.def.user.clone(),
             ServerField::Auth => self.def.auth.label().to_string(),
-            ServerField::KeyFile => self.def.key_file.clone().unwrap_or_default(),
+            ServerField::KeyFile => match &self.def.key_file {
+                Some(p) => crate::fsutil::short_path(std::path::Path::new(p)),
+                // agent 는 키 파일 없이도 동작한다(에이전트에 맡김).
+                None if self.def.auth == AuthKind::Agent => "(agent only)".to_string(),
+                None => "(auto)".to_string(),
+            },
             ServerField::Password => self.password.clone(),
             ServerField::SavePassword => on_off(self.def.save_password),
             ServerField::RemoteDir => self.def.remote_dir.clone().unwrap_or_default(),
@@ -157,11 +247,30 @@ impl ServerEditState {
     }
 
     /// 토글 필드(Auth / Save password)를 한 단계 바꾼다.
+    ///
+    /// Auth 를 바꾸면 보이는 필드가 바뀐다 — Key file 은 key 일 때만, Password/Save password 는
+    /// password 일 때만 보인다.
     pub fn toggle(&mut self) {
         match self.field() {
-            ServerField::Auth => self.def.auth = self.def.auth.next(),
+            ServerField::Auth => {
+                let previous = self.field();
+                self.def.auth = self.def.auth.next();
+                self.reclamp_field(previous);
+            }
             ServerField::SavePassword => self.def.save_password = !self.def.save_password,
             _ => {}
+        }
+    }
+
+    /// 키 선택기에서 고른 값을 반영한다.
+    pub fn apply_key_choice(&mut self, choice: &KeyChoice) {
+        match choice {
+            KeyChoice::Auto => self.def.key_file = None,
+            KeyChoice::File(path) => self.def.key_file = Some(path.clone()),
+            KeyChoice::Manual => {
+                self.edit_text = self.def.key_file.clone().unwrap_or_default();
+                self.editing = true;
+            }
         }
     }
 
@@ -361,7 +470,8 @@ mod tests {
         st.def.host = "h".into();
         st.def.user = "u".into();
         st.def.auth = AuthKind::Password;
-        st.field = 6; // Password
+        st.field = 5; // Password (Name,Host,Port,User,Auth,Password,…)
+        assert_eq!(st.field(), ServerField::Password);
         st.apply_text("secret".into());
         assert_eq!(st.display_value(ServerField::Password), "••••••");
         assert!(st.validate().is_ok());
@@ -376,6 +486,50 @@ mod tests {
         assert_eq!(st.field(), ServerField::RemoteDir);
         st.move_field(1);
         assert_eq!(st.field(), ServerField::Name);
+    }
+
+    #[test]
+    fn fields_follow_the_auth_method() {
+        let mut st = ServerEditState::new(ServerDef::blank(), String::new(), true);
+        assert_eq!(st.def.auth, AuthKind::Agent);
+        assert!(st.fields().contains(&ServerField::KeyFile), "agent: 키 파일 폴백 칸");
+        assert!(!st.fields().contains(&ServerField::Password));
+        assert!(!st.fields().contains(&ServerField::SavePassword));
+
+        st.field = 4; // Auth
+        assert_eq!(st.field(), ServerField::Auth);
+        st.toggle();
+        assert_eq!(st.def.auth, AuthKind::Key);
+        assert!(st.fields().contains(&ServerField::KeyFile));
+        assert!(!st.fields().contains(&ServerField::Password));
+
+        st.toggle();
+        assert_eq!(st.def.auth, AuthKind::Password);
+        assert!(
+            !st.fields().contains(&ServerField::KeyFile),
+            "비밀번호면 Key file 숨김"
+        );
+        assert!(st.fields().contains(&ServerField::Password));
+        assert!(st.fields().contains(&ServerField::SavePassword));
+        assert_eq!(st.field(), ServerField::Auth, "커서는 Auth 에 남는다");
+        // 보이는 필드 수 안에서만 돈다.
+        st.field = st.fields().len() - 1;
+        assert_eq!(st.field(), ServerField::RemoteDir);
+        st.move_field(1);
+        assert_eq!(st.field(), ServerField::Name);
+    }
+
+    #[test]
+    fn key_choice_sets_or_clears_the_key_file() {
+        let mut st = ServerEditState::new(ServerDef::blank(), String::new(), true);
+        st.apply_key_choice(&KeyChoice::File("/home/k/.ssh/id_ed25519".into()));
+        assert_eq!(st.def.key_file.as_deref(), Some("/home/k/.ssh/id_ed25519"));
+        st.apply_key_choice(&KeyChoice::Auto);
+        assert_eq!(st.def.key_file, None);
+        st.apply_key_choice(&KeyChoice::File("/home/k/.ssh/id_rsa".into()));
+        st.apply_key_choice(&KeyChoice::Manual);
+        assert!(st.editing, "직접 입력은 글자 입력 모드로");
+        assert_eq!(st.edit_text, "/home/k/.ssh/id_rsa", "현재 값을 미리 채운다");
     }
 }
 

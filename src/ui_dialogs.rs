@@ -2359,6 +2359,40 @@ mod tests {
         }
     }
 
+    /// 인증 방식에 따라 편집 창의 필드가 달라진다 — password 면 Key file 이 사라진다.
+    #[test]
+    fn server_edit_shows_fields_for_the_auth_method() {
+        use crate::servers::AuthKind;
+        let render = |auth: AuthKind| -> String {
+            let rows = render_modal(80, 24, |app| {
+                let mut def = crate::servers::ServerDef::blank();
+                def.name = "nas".to_string();
+                def.host = "192.168.0.10".to_string();
+                def.user = "kyle".to_string();
+                def.auth = auth;
+                app.modal = Modal::ServerEdit(crate::remote_ui::ServerEditState::new(
+                    def,
+                    String::new(),
+                    false,
+                ));
+            });
+            rows.iter().map(|r| r.concat()).collect()
+        };
+        let agent = render(AuthKind::Agent);
+        assert!(agent.contains("Key file"), "agent: 키 파일 칸: {agent}");
+        assert!(!agent.contains("Password"), "agent: 비밀번호 칸 없음: {agent}");
+        assert!(!agent.contains("Save password"));
+
+        let key = render(AuthKind::Key);
+        assert!(key.contains("Key file"), "key: 키 파일 칸: {key}");
+        assert!(!key.contains("Password"), "key: 비밀번호 칸 없음");
+
+        let pw = render(AuthKind::Password);
+        assert!(!pw.contains("Key file"), "password: 키 파일 칸 숨김: {pw}");
+        assert!(pw.contains("Password"), "password: 비밀번호 칸");
+        assert!(pw.contains("Save password"));
+    }
+
     /// 높이가 13줄이어도 필드 대신 지문 화면이라 지문 전체가 보인다(예전에는 필드가 자리를 먹었다).
     #[test]
     fn unknown_host_key_fits_at_thirteen_rows() {
@@ -2717,10 +2751,11 @@ fn draw_find_history(
     );
 }
 
-/// 서버 편집 팝업 — 필드 9개와 상태 줄.
+/// 서버 편집 팝업 — 인증 방식에 따라 보이는 필드와 상태 줄.
 ///
 /// 처음 보는 호스트키를 확인하는 중(`pending_trust`)이면 필드 대신 **지문 확인 화면**을
 /// 그린다 — 서버 필드가 자리를 차지해 지문이 잘리는 일을 없앤다.
+/// Key file 칸에서 Enter 를 누르면 **키 선택기**(`key_picker`)를 그린다.
 fn draw_server_edit(
     app: &App,
     frame: &mut Frame,
@@ -2731,8 +2766,13 @@ fn draw_server_edit(
         draw_trust_confirm(app, frame, area, st, fp);
         return;
     }
+    if let Some(picker) = st.key_picker.as_ref() {
+        draw_key_picker(app, frame, area, picker);
+        return;
+    }
+    let fields = st.fields();
     let w = area.width.saturating_sub(6).clamp(44, 74).min(area.width);
-    let want = crate::remote_ui::ServerField::ALL.len() as u16 + 4;
+    let want = fields.len() as u16 + 4;
     let h = want.min(area.height.saturating_sub(2)).max(8);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
@@ -2751,7 +2791,7 @@ fn draw_server_edit(
     }
     let width = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
-    for (i, field) in crate::remote_ui::ServerField::ALL.iter().enumerate() {
+    for (i, field) in fields.iter().enumerate() {
         let focused = i == st.field;
         let editing = focused && st.editing;
         let value = if editing {
@@ -2772,7 +2812,7 @@ fn draw_server_edit(
             style,
         )));
     }
-    let body_rows = crate::remote_ui::ServerField::ALL.len() as u16;
+    let body_rows = fields.len() as u16;
     let body_h = inner.height.saturating_sub(1);
     frame.render_widget(
         Paragraph::new(lines).style(popup_style(app)),
@@ -2802,14 +2842,81 @@ fn draw_server_edit(
     }
     // 입력 중이면 커서를 글자 끝에 둔다.
     if st.editing {
-        let field = crate::remote_ui::ServerField::ALL[st.field.min(
-            crate::remote_ui::ServerField::ALL.len() - 1,
-        )];
+        let field = st.field();
         let used = format!(" {} : {}", pad_name(field.label(), 13), st.edit_text).width();
         let cx = inner.x + used.min(width.saturating_sub(1)) as u16;
         if st.field < body_h as usize {
             paint_cursor(app, frame, cx, inner.y + st.field as u16);
         }
+    }
+}
+
+/// 키 파일 선택기 — `~/.ssh` 의 개인키 목록에서 고르거나 직접 입력한다.
+fn draw_key_picker(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    picker: &crate::remote_ui::KeyPicker,
+) {
+    let w = area.width.saturating_sub(6).clamp(44, 74).min(area.width);
+    let want = picker.choices.len() as u16 + 4;
+    let h = want.min(area.height.saturating_sub(2)).max(8);
+    let rect = popup_rect(area, w, h);
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                "Key file",
+                &[("Up/Down", "choose"), ("Enter", "pick"), ("Esc", "back")],
+            ),
+        ),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let rows_h = inner.height.saturating_sub(2).max(1) as usize;
+    let off = picker.sel.saturating_sub(rows_h.saturating_sub(1));
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, choice) in picker.choices.iter().enumerate().skip(off).take(rows_h) {
+        let style = if i == picker.sel {
+            sel_style(app)
+        } else {
+            popup_style(app)
+        };
+        let raw = format!(" {}  {}", choice_mark(choice), choice.label());
+        lines.push(Line::from(Span::styled(
+            pad_name(&trunc(&raw, width), width),
+            style,
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, rows_h as u16),
+    );
+    let foot = format!(
+        " {}/{}  ~/.ssh keys, (auto) tries the default names ",
+        picker.sel + 1,
+        picker.choices.len()
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(&foot, width),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+/// 키 선택 항목 앞의 표시 — 파일은 `*`, 자동/직접 입력은 공백.
+fn choice_mark(choice: &crate::remote_ui::KeyChoice) -> &'static str {
+    match choice {
+        crate::remote_ui::KeyChoice::File(_) => "*",
+        _ => " ",
     }
 }
 
