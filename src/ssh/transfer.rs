@@ -59,6 +59,7 @@ struct PartMeta {
 }
 
 /// 파일 하나 처리 중 나온 오류 — 취소와 실패를 구분한다(취소는 실패로 세지 않는다).
+#[derive(Debug, PartialEq, Eq)]
 enum UploadErr {
     Cancelled,
     Failed(String),
@@ -385,7 +386,9 @@ async fn upload_file(
                 .unwrap_or(false),
             Err(_) => false,
         };
-        if meta_ok && part_matches_source(sftp, &part, &local_path, part_size).await {
+        if meta_ok
+            && part_matches_source(sftp, &part, &local_path, part_size, cancel).await?
+        {
             offset = part_size;
         } else {
             let _ = sftp.remove_file(&part).await;
@@ -442,7 +445,11 @@ async fn upload_file(
         )));
     }
 
-    // 5) 교체 — 원자적 posix-rename, 없으면 백업 3단계.
+    // 5) 교체 직전 마지막 취소 확인 — 완성된 part 를 검증만 하고 지나가는 경우에도
+    //    취소했으면 기존 원격 파일을 건드리지 않는다.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UploadErr::Cancelled);
+    }
     replace_remote(sftp, &part, &remote_path, &dir, &name).await?;
     let _ = sftp.remove_file(&meta_path).await;
     if let Some(mtime) = file.mtime {
@@ -457,28 +464,50 @@ async fn upload_file(
 
 /// part 앞 `len` 바이트가 로컬 원본의 같은 구간과 같은지 스트리밍 비교한다.
 ///
-/// 이어받기 전 검증 — part 가 다른 원본의 앞부분이거나 내용이 바뀌었으면 false.
+/// 이어받기 전 검증 — part 가 다른 원본의 앞부분이거나 내용이 바뀌었으면 `Ok(false)`.
+/// 비교 중 취소하면 `Err(UploadErr::Cancelled)`(실패로 세지 않는다).
 /// 비교는 원격에서 그 구간을 다시 읽어서 한다(이어받기는 드문 경우라 정확성을 우선한다).
 async fn part_matches_source(
     sftp: &SftpSession,
     part: &str,
     local_path: &Path,
     len: u64,
-) -> bool {
+    cancel: &AtomicBool,
+) -> Result<bool, UploadErr> {
+    let mut noop = || {};
+    part_matches_source_with(sftp, part, local_path, len, cancel, &mut noop).await
+}
+
+/// `after_chunk` 는 테스트에서 중간 취소를 주입하는 훅(실제 호출은 no-op).
+async fn part_matches_source_with(
+    sftp: &SftpSession,
+    part: &str,
+    local_path: &Path,
+    len: u64,
+    cancel: &AtomicBool,
+    after_chunk: &mut dyn FnMut(),
+) -> Result<bool, UploadErr> {
     if len == 0 {
-        return true;
+        return Ok(true);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UploadErr::Cancelled);
     }
     let Ok(mut local) = std::fs::File::open(local_path) else {
-        return false;
+        return Ok(false);
     };
     let Ok(mut remote) = sftp.open(part).await else {
-        return false;
+        return Ok(false);
     };
     let mut local_buf = vec![0u8; COPY_CHUNK];
     let mut remote_buf = vec![0u8; COPY_CHUNK];
     let mut remaining = len;
     let mut same = true;
     while remaining > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = remote.close().await;
+            return Err(UploadErr::Cancelled);
+        }
         let want = (remaining as usize).min(COPY_CHUNK);
         if local.read_exact(&mut local_buf[..want]).is_err()
             || remote.read_exact(&mut remote_buf[..want]).await.is_err()
@@ -488,9 +517,10 @@ async fn part_matches_source(
             break;
         }
         remaining -= want as u64;
+        after_chunk();
     }
     let _ = remote.close().await;
-    same
+    Ok(same)
 }
 
 /// 0바이트 원본용 — 빈 part 파일을 실제로 만든다.
@@ -722,15 +752,8 @@ fn run_compare(
     if let Some(names) = &names {
         remote = super::compare::filter_top_names(remote, names);
         // 고르지 않은 최상위 항목의 경고는 버린다(비교 범위 밖).
-        warnings.retain(|w| {
-            let rest = w
-                .split_once(": ")
-                .map(|(_, r)| r)
-                .unwrap_or(w.as_str());
-            let path = rest.split(": ").next().unwrap_or("");
-            let top = path.split('/').next().unwrap_or("");
-            names.iter().any(|n| n == top)
-        });
+        // 단 기준 폴더 자체의 오류(`rel == ""`)는 모든 선택 항목에 영향을 주므로 남긴다.
+        warnings.retain(|w| w.in_scope(names));
     }
     let mut result = super::compare::compare_trees(&local, &remote);
     result.warnings = warnings;
@@ -949,41 +972,161 @@ mod tests {
         let root = remote.to_string_lossy().to_string();
         let src = local.join("src.bin");
 
-        assert!(
+        let ok = AtomicBool::new(false);
+        assert_eq!(
             conn.block_on(part_matches_source(
                 &session,
                 &format!("{root}/good.part"),
                 &src,
-                4
+                4,
+                &ok,
             )),
+            Ok(true),
             "같은 앞부분이면 이어받아도 된다"
         );
-        assert!(
-            !conn.block_on(part_matches_source(
+        assert_eq!(
+            conn.block_on(part_matches_source(
                 &session,
                 &format!("{root}/bad.part"),
                 &src,
-                4
+                4,
+                &ok,
             )),
+            Ok(false),
             "내용이 다르면 이어받지 않는다"
         );
-        assert!(
-            !conn.block_on(part_matches_source(
+        assert_eq!(
+            conn.block_on(part_matches_source(
                 &session,
                 &format!("{root}/short.part"),
                 &src,
-                4
+                4,
+                &ok,
             )),
+            Ok(false),
             "part 가 요청 길이보다 짧으면 이어받지 않는다"
         );
-        assert!(
-            !conn.block_on(part_matches_source(
+        assert_eq!(
+            conn.block_on(part_matches_source(
                 &session,
                 &format!("{root}/nope.part"),
                 &src,
-                4
+                4,
+                &ok,
             )),
+            Ok(false),
             "part 가 없으면 이어받지 않는다"
+        );
+        conn.close();
+        std::fs::remove_dir_all(&local).ok();
+    }
+
+    #[test]
+    fn part_verification_reports_cancel_mid_compare() {
+        let Some(sshd) = crate::ssh::test_sshd::TestSshd::start() else {
+            return;
+        };
+        let local = std::env::temp_dir().join(format!(
+            "ndir_partcancel_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&local);
+        std::fs::create_dir_all(&local).unwrap();
+        // 청크 2개 크기 — 첫 청크 뒤에 취소를 주입한다.
+        let data = vec![5u8; COPY_CHUNK * 2];
+        std::fs::write(local.join("src.bin"), &data).unwrap();
+        let remote = sshd.remote_dir("dest");
+        std::fs::write(remote.join("p.part"), &data).unwrap();
+        let (conn, session) = open_session(&sshd);
+        let root = remote.to_string_lossy().to_string();
+        let src = local.join("src.bin");
+
+        let cancel = AtomicBool::new(false);
+        let mut hook = || cancel.store(true, Ordering::Relaxed);
+        let result = conn.block_on(part_matches_source_with(
+            &session,
+            &format!("{root}/p.part"),
+            &src,
+            data.len() as u64,
+            &cancel,
+            &mut hook,
+        ));
+        assert!(
+            matches!(result, Err(UploadErr::Cancelled)),
+            "비교 도중 취소는 실패가 아니라 취소로 전달된다"
+        );
+        conn.close();
+        std::fs::remove_dir_all(&local).ok();
+    }
+
+    #[test]
+    fn cancelled_verification_keeps_the_existing_remote_file() {
+        let Some(sshd) = crate::ssh::test_sshd::TestSshd::start() else {
+            return;
+        };
+        let local = std::env::temp_dir().join(format!(
+            "ndir_vercancel_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&local);
+        std::fs::create_dir_all(&local).unwrap();
+        // 이미 다 올라간 part(원본과 같은 내용·크기) + 기존 원격 파일.
+        std::fs::write(local.join("a.bin"), b"0123456789").unwrap();
+        let remote = sshd.remote_dir("dest");
+        std::fs::write(remote.join("a.bin"), b"OLD CONTENTS").unwrap();
+        std::fs::write(remote.join(".a.bin.ndir-part"), b"0123456789").unwrap();
+        std::fs::write(
+            remote.join(".a.bin.ndir-part.meta"),
+            br#"{"size":10,"mtime":null}"#,
+        )
+        .unwrap();
+        let (conn, session) = open_session(&sshd);
+
+        let plan = UploadPlan {
+            local_root: local.clone(),
+            remote_root: remote.to_string_lossy().to_string(),
+            files: vec![UploadFile {
+                rel: "a.bin".to_string(),
+                size: 10,
+                mtime: None,
+            }],
+            dirs: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let (tx, _rx) = channel();
+        let cancel = AtomicBool::new(true);
+        // 원격에 기존 파일이 있으니 충돌 창을 띄우지 않도록 미리 덮어쓰기로 정해 둔다.
+        let mut rules = ConflictRules::default();
+        rules.record(ConflictChoice::OverwriteAll);
+        let mut stats = Stats {
+            uploaded: 0,
+            skipped: 0,
+            uploaded_bytes: 0,
+        };
+        let mut last = Instant::now();
+        let result = conn.block_on(upload_file(
+            &session,
+            &plan,
+            &plan.files[0],
+            &mut rules,
+            &tx,
+            &cancel,
+            &mut stats,
+            0,
+            1,
+            10,
+            &mut last,
+        ));
+        assert!(
+            matches!(result, Err(UploadErr::Cancelled)),
+            "완성된 part 를 검증만 하는 경우에도 취소는 취소로 전달된다"
+        );
+        assert_eq!(
+            std::fs::read(remote.join("a.bin")).unwrap(),
+            b"OLD CONTENTS",
+            "취소했으면 기존 원격 파일이 그대로다"
         );
         conn.close();
         std::fs::remove_dir_all(&local).ok();

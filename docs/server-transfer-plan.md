@@ -304,3 +304,14 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 | 6 | 마지막 파일 취소가 실패로 표시 | `UploadErr::{Cancelled, Failed}` 로 구분, 쓰기 루프의 취소는 `Cancelled` 로 전파되어 `Upload cancelled: … failed` 와 기존 오류·건수를 함께 보고. 테스트: 취소-전-시작, 첫 파일 실패 후 둘째 파일 취소, `upload_file` 직접 취소 |
 
 검증: `cargo test --locked` 206 passed(위 신규 테스트 포함), linux·windows-gnu·linux-musl `cargo check` 경고 0.
+
+## 16. C5 리뷰 지적 반영 (2026-12-16)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 2 | 이어받기 검증 중 취소해도 원격 파일이 교체될 수 있음 | `part_matches_source` 가 취소를 확인한다(`part_matches_source_with(cancel)` → `Err(UploadErr::Cancelled)`). 청크마다 확인하고, 교체 직전에도 한 번 더 확인한다(완성된 part 를 검증만 하고 지나가는 경우 포함). 테스트: 비교 도중 취소 주입(`part_verification_reports_cancel_mid_compare`), 완성된 part + 취소 → 기존 원격 파일 유지(`cancelled_verification_keeps_the_existing_remote_file`) |
+| 3 | 선택 항목 비교에서 기준 폴더 읽기 오류가 필터에 버려짐 | 경고를 `WalkWarning{side, rel, message}` 로 구조화. `in_scope(names)` 는 `rel == ""`(기준 폴더 자체)이면 항상 유지한다. 테스트: `scope_filter_keeps_base_folder_warnings`, `compare_keeps_base_folder_errors_for_a_selected_name` |
+| 4 | 좁은 터미널에서 호스트키 지문이 잘린 채 y 신뢰 | 서버 편집 팝업은 지문을 아래 영역에 줄바꿈해 전체를 표시(높이도 줄 수에 맞춰 늘림). 확인 창은 `wrapped_line_count` 로 줄바꿈된 줄 수만큼 높이를 계산. 테스트: `unknown_host_key_shows_the_full_fingerprint_in_a_narrow_terminal`(44/60/100칸), `confirm_popup_counts_wrapped_lines` |
+| 1 | 배포 바이너리에 C4/C5 수정 미반영 | `scripts/build_release.sh` 로 0.15.2 재빌드(linux-musl·windows-gnu·native). 새 문자열(`restoring the old file failed`, `this compare is incomplete`, `Unknown host key`)이 두 바이너리에 있음을 확인 |
+
+검증: `cargo test --locked` 212 passed, 3타깃 `cargo check` 경고 0, `bin/ndir-linux-x86_64 --version` = 0.15.2.

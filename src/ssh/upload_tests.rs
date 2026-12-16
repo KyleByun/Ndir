@@ -289,7 +289,7 @@ fn upload_cancel_keeps_the_counts_and_earlier_errors() {
         dirs: Vec::new(),
         warnings: Vec::new(),
     };
-    let mut handle = spawn_upload(auth(&sshd), plan);
+    let handle = spawn_upload(auth(&sshd), plan);
     let cancel = handle.cancel.clone();
     let deadline = Instant::now() + WAIT;
     let mut infos = Vec::new();
@@ -606,8 +606,52 @@ fn compare_reports_unreadable_remote_folders() {
         return;
     }
     assert!(
-        result.warnings.iter().any(|w| w.contains("remote") && w.contains("secret")),
+        result
+            .warnings
+            .iter()
+            .any(|w| w.side == super::compare::WalkSide::Remote && w.rel == "secret"),
         "읽지 못한 원격 폴더가 경고에 남는다: {:?}",
+        result.warnings
+    );
+}
+
+/// 선택 항목(`names`) 비교에서 기준 폴더 자체를 못 읽으면 경고가 버려지지 않는다.
+#[cfg(unix)]
+#[test]
+fn compare_keeps_base_folder_errors_for_a_selected_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("cmpbase");
+    std::fs::write(local.path().join("a.txt"), b"aaa").unwrap();
+    let remote = sshd.remote_dir("dest");
+    // 기준 폴더를 읽지 못하게 막는다(선택한 파일은 a.txt).
+    std::fs::set_permissions(local.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read_dir(local.path()).is_err();
+
+    let job = spawn_compare(
+        auth(&sshd),
+        local.path().to_path_buf(),
+        remote.to_string_lossy().to_string(),
+        Some(vec!["a.txt".to_string()]),
+    );
+    let result = job
+        .rx
+        .recv_timeout(WAIT)
+        .expect("compare result")
+        .expect("compare ok");
+    std::fs::set_permissions(local.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !unreadable {
+        // root 권한으로 도는 환경에서는 이 시나리오를 만들 수 없다.
+        return;
+    }
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.side == super::compare::WalkSide::Local && w.rel.is_empty()),
+        "기준 폴더 읽기 오류는 선택 범위 필터에서 살아남는다: {:?}",
         result.warnings
     );
 }

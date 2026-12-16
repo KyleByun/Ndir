@@ -71,6 +71,57 @@ pub struct CompareRow {
     pub remote: Option<TreeEntry>,
 }
 
+/// 어느 쪽 트리를 읽다 실패했는지.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkSide {
+    Local,
+    Remote,
+}
+
+impl WalkSide {
+    pub fn label(self) -> &'static str {
+        match self {
+            WalkSide::Local => "local",
+            WalkSide::Remote => "remote",
+        }
+    }
+}
+
+/// 읽지 못한 폴더·항목 하나. `rel` 은 기준 폴더 기준 상대 경로(빈 문자열 = 기준 폴더 자체).
+///
+/// 구조화해 두어야 선택 범위(`names`)로 잘라낼지 판단할 수 있다 — 기준 폴더 오류는
+/// 모든 선택 항목에 영향을 주므로 절대 버리지 않는다.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkWarning {
+    pub side: WalkSide,
+    /// 기준 폴더 기준 상대 경로. 빈 문자열이면 기준 폴더 자체의 오류.
+    pub rel: String,
+    pub message: String,
+}
+
+impl WalkWarning {
+    /// 화면·요약에 쓰는 한 줄 표시.
+    pub fn display_line(&self) -> String {
+        let shown = if self.rel.is_empty() { "." } else { &self.rel };
+        format!("{}: {}: {}", self.side.label(), shown, self.message)
+    }
+
+    /// 선택한 최상위 이름 범위 안의 경고인지. 기준 폴더 오류(`rel == ""`)는 항상 포함한다.
+    pub fn in_scope(&self, names: &[String]) -> bool {
+        if self.rel.is_empty() {
+            return true;
+        }
+        let top = self.rel.split('/').next().unwrap_or("");
+        names.iter().any(|n| n == top)
+    }
+}
+
+impl std::fmt::Display for WalkWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display_line())
+    }
+}
+
 /// 비교 전체 결과.
 #[derive(Clone, Debug, Default)]
 pub struct CompareResult {
@@ -80,7 +131,7 @@ pub struct CompareResult {
     pub same: usize,
     pub remote_only: usize,
     /// 읽지 못해 비교에서 빠진 폴더(경로와 이유). 비어 있지 않으면 이 비교는 불완전하다.
-    pub warnings: Vec<String>,
+    pub warnings: Vec<WalkWarning>,
 }
 
 /// 복사 범위 — 변경된 것만, 또는 모든 로컬 파일.
@@ -161,9 +212,9 @@ fn parent_dirs(rel: &str) -> Vec<String> {
 ///
 /// 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다. 권한 등으로 읽을 수 없는 항목은
 /// 조용히 빼지 않고 경고로 돌려준다(비교가 불완전함을 사용자에게 알리기 위해).
-pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<String>) {
+pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<WalkWarning>) {
     let mut out = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<WalkWarning> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -174,15 +225,15 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<Stri
         } else {
             root.join(&rel)
         };
-        let rel_display = if rel.as_os_str().is_empty() {
-            ".".to_string()
-        } else {
-            rel.to_string_lossy().replace('\\', "/")
-        };
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
         let rd = match std::fs::read_dir(&abs) {
             Ok(rd) => rd,
             Err(e) => {
-                warnings.push(format!("local: {rel_display}: {e}"));
+                warnings.push(WalkWarning {
+                    side: WalkSide::Local,
+                    rel: rel_posix,
+                    message: e.to_string(),
+                });
                 continue;
             }
         };
@@ -190,7 +241,11 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<Stri
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
-                    warnings.push(format!("local: {rel_display}: {e}"));
+                    warnings.push(WalkWarning {
+                        side: WalkSide::Local,
+                        rel: rel_posix.clone(),
+                        message: e.to_string(),
+                    });
                     continue;
                 }
             };
@@ -200,11 +255,15 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<Stri
             } else {
                 rel.join(&name)
             };
-            let rel_posix = child_rel.to_string_lossy().replace('\\', "/");
+            let child_posix = child_rel.to_string_lossy().replace('\\', "/");
             let link_md = match std::fs::symlink_metadata(entry.path()) {
                 Ok(md) => md,
                 Err(e) => {
-                    warnings.push(format!("local: {rel_posix}: {e}"));
+                    warnings.push(WalkWarning {
+                        side: WalkSide::Local,
+                        rel: child_posix,
+                        message: e.to_string(),
+                    });
                     continue;
                 }
             };
@@ -219,7 +278,7 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<Stri
                     continue;
                 }
                 out.push(TreeEntry {
-                    rel: rel_posix,
+                    rel: child_posix,
                     size: 0,
                     mtime: mtime_secs(&md),
                     is_dir: true,
@@ -227,7 +286,7 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<Stri
                 stack.push(child_rel);
             } else {
                 out.push(TreeEntry {
-                    rel: rel_posix,
+                    rel: child_posix,
                     size: md.len(),
                     mtime: mtime_secs(&md),
                     is_dir: false,
@@ -255,9 +314,9 @@ pub async fn walk_remote(
     sftp: &SftpSession,
     root: &str,
     cancel: &AtomicBool,
-) -> Result<(Vec<TreeEntry>, Vec<String>), SshError> {
+) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>), SshError> {
     let mut out = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<WalkWarning> = Vec::new();
     let mut stack: Vec<String> = vec![String::new()];
     let mut root_checked = false;
     while let Some(rel) = stack.pop() {
@@ -286,8 +345,11 @@ pub async fn walk_remote(
                 if rel.is_empty() && !root_checked {
                     return Err(e);
                 }
-                let shown = if rel.is_empty() { "." } else { &rel };
-                warnings.push(format!("remote: {shown}: {e}"));
+                warnings.push(WalkWarning {
+                    side: WalkSide::Remote,
+                    rel: rel.clone(),
+                    message: e.to_string(),
+                });
                 continue;
             }
         };
@@ -523,11 +585,43 @@ mod tests {
             return;
         }
         assert!(
-            warnings.iter().any(|w| w.contains("secret")),
-            "읽지 못한 폴더가 경고에 남는다: {warnings:?}"
+            warnings
+                .iter()
+                .any(|w| w.side == WalkSide::Local && w.rel == "secret"),
+            "읽지 못한 폴더가 구조화된 경로로 남는다: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|w| w.display_line().contains("local: secret")),
+            "표시 문장도 경로를 담는다: {warnings:?}"
         );
         let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
         assert!(rels.contains(&"vis.txt"), "읽을 수 있는 항목은 그대로: {rels:?}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scope_filter_keeps_base_folder_warnings() {
+        let base = WalkWarning {
+            side: WalkSide::Local,
+            rel: String::new(),
+            message: "Permission denied".to_string(),
+        };
+        let inside = WalkWarning {
+            side: WalkSide::Local,
+            rel: "chosen/sub".to_string(),
+            message: "Permission denied".to_string(),
+        };
+        let outside = WalkWarning {
+            side: WalkSide::Local,
+            rel: "other/file".to_string(),
+            message: "Permission denied".to_string(),
+        };
+        let names = vec!["chosen".to_string()];
+        assert!(base.in_scope(&names), "기준 폴더 오류는 항상 남는다");
+        assert!(inside.in_scope(&names));
+        assert!(!outside.in_scope(&names));
+        assert!(base.in_scope(&[]), "빈 선택은 필터하지 않는다");
+        assert_eq!(base.display_line(), "local: .: Permission denied");
+        assert_eq!(inside.display_line(), "local: chosen/sub: Permission denied");
     }
 }

@@ -468,6 +468,21 @@ fn draw_hotkey_box(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::In
         .set_string(inner.x, inner.y + inner.height - 1, &later, dim);
 }
 
+/// 줄바꿈을 고려한 표시 줄 수(좁은 터미널에서 메시지가 팝업 밖으로 넘치지 않게).
+pub fn wrapped_line_count(text: &str, width: usize) -> usize {
+    let width = width.max(1);
+    let mut total = 0usize;
+    for line in text.lines() {
+        let w = line.width();
+        total += if w == 0 {
+            1
+        } else {
+            (w + width - 1) / width
+        };
+    }
+    total.max(1)
+}
+
 fn draw_confirm(
     app: &App,
     frame: &mut Frame,
@@ -475,7 +490,8 @@ fn draw_confirm(
     st: &crate::app::ConfirmState,
 ) {
     let w = 62.min(area.width);
-    let lines = st.message.lines().count() as u16;
+    let inner_w = w.saturating_sub(4).max(1) as usize;
+    let lines = wrapped_line_count(&st.message, inner_w) as u16;
     let h = (lines + 5).min(area.height);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
@@ -2238,6 +2254,47 @@ mod tests {
             }
         }
     }
+
+    /// 좁은 터미널에서도 처음 보는 호스트키 지문이 잘리지 않고 전체가 보여야 한다.
+    #[test]
+    fn unknown_host_key_shows_the_full_fingerprint_in_a_narrow_terminal() {
+        let fingerprint = "SHA256:ldyiXa1JQakitNU5tErauu8DvWQ1dZ7aXu+rm7KQuog";
+        for (w, h) in [(60u16, 20u16), (44, 16), (100, 30)] {
+            let rows = render_modal(w, h, |app| {
+                let mut def = crate::servers::ServerDef::blank();
+                def.name = "nas".to_string();
+                def.host = "192.168.0.10".to_string();
+                def.user = "kyle".to_string();
+                let mut st = crate::remote_ui::ServerEditState::new(def, String::new(), false);
+                st.pending_trust = Some(fingerprint.to_string());
+                app.modal = Modal::ServerEdit(st);
+            });
+            // 지문이 줄바꿈되어 여러 줄에 걸쳐 있어도, 공백을 뺀 이어붙인 글자에 전체가 있어야 한다.
+            let lines: Vec<String> = rows.iter().map(|r| r.concat()).collect();
+            let start = lines
+                .iter()
+                .position(|r| r.contains("Unknown"))
+                .unwrap_or_else(|| panic!("trust 안내가 없다 {w}x{h}: {lines:?}"));
+            let joined: String = lines[start..].join("");
+            let compact: String = joined
+                .chars()
+                .filter(|c| !c.is_whitespace() && !"│┌┐└┘─".contains(*c))
+                .collect();
+            assert!(
+                compact.contains(fingerprint),
+                "지문 전체가 보여야 한다 {w}x{h}: {compact}"
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_popup_counts_wrapped_lines() {
+        let fp = "SHA256:ldyiXa1JQakitNU5tErauu8DvWQ1dZ7aXu+rm7KQuog";
+        let message = format!("Unknown host key\n{fp}\nTrust it and connect?");
+        // 넓은 폭에서는 3줄, 아주 좁으면 지문이 여러 줄로 접힌다.
+        assert_eq!(super::wrapped_line_count(&message, 58), 3);
+        assert!(super::wrapped_line_count(&message, 20) >= 5);
+    }
 }
 
 /// Ctrl-F 찾기 입력창. 화면 가운데에 무늬·체크박스·문자열 칸을 세로로 놓는다.
@@ -2488,7 +2545,15 @@ fn draw_server_edit(
     st: &crate::remote_ui::ServerEditState,
 ) {
     let w = area.width.saturating_sub(6).clamp(44, 74).min(area.width);
-    let want = crate::remote_ui::ServerField::ALL.len() as u16 + 4;
+    // 처음 보는 호스트키를 확인할 때는 지문을 줄바꿈해 전체를 보여 줄 수 있게 높이를 늘린다.
+    let inner_w_est = w.saturating_sub(2).max(1) as usize;
+    let trust_footer_rows = st
+        .pending_trust
+        .as_deref()
+        .map(|fp| wrapped_line_count(&format!("Unknown host key\n{fp}"), inner_w_est) as u16 + 1)
+        .unwrap_or(0);
+    let footer_rows = trust_footer_rows.max(2);
+    let want = crate::remote_ui::ServerField::ALL.len() as u16 + 2 + footer_rows;
     let h = want.min(area.height.saturating_sub(2)).max(8);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
@@ -2542,26 +2607,35 @@ fn draw_server_edit(
         Paragraph::new(lines).style(popup_style(app)),
         Rect::new(inner.x, inner.y, inner.width, body_h.min(body_rows)),
     );
-    // 상태 줄 — 테스트 중이거나 결과 메시지.
-    let status = if st.testing {
-        " Testing connection...".to_string()
-    } else if st.status.is_empty() {
-        if st.is_new {
-            " Fill Host and User, then press s to save".to_string()
+    // 아래 영역 — 처음 보는 호스트키면 지문을 줄바꿈해 **전체**를 보여 준다(좁은 터미널에서도
+    // 일부만 보고 y 로 신뢰하지 않게). 그 밖에는 상태 한 줄.
+    let footer_y = inner.y + body_rows.min(inner.height);
+    let footer_h = inner.height.saturating_sub(body_rows);
+    if footer_h > 0 {
+        let (text, style) = if let Some(fp) = st.pending_trust.as_deref() {
+            (
+                format!(" Unknown host key\n {fp}"),
+                Style::default().fg(Color::LightYellow),
+            )
         } else {
-            String::new()
-        }
-    } else {
-        format!(" {}", st.status)
-    };
-    if inner.height > body_h {
+            let status = if st.testing {
+                " Testing connection...".to_string()
+            } else if st.status.is_empty() {
+                if st.is_new {
+                    " Fill Host and User, then press s to save".to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                format!(" {}", st.status)
+            };
+            (status, Style::default().fg(Color::Gray))
+        };
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                trunc(&status, width),
-                Style::default().fg(Color::Gray),
-            ))
-            .style(popup_style(app)),
-            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+            Paragraph::new(Span::styled(text, style))
+                .style(popup_style(app))
+                .wrap(Wrap { trim: false }),
+            Rect::new(inner.x, footer_y, inner.width, footer_h),
         );
     }
     // 입력 중이면 커서를 글자 끝에 둔다.
@@ -2944,7 +3018,7 @@ fn draw_compare(
         let warn_text = format!(
             " ! {} folder(s) could not be read — this compare is incomplete: {} ",
             st.result.warnings.len(),
-            st.result.warnings[0]
+            st.result.warnings[0].display_line()
         );
         frame.render_widget(
             Paragraph::new(Span::styled(

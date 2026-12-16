@@ -400,7 +400,13 @@ impl App {
         let (files, dirs, warnings) = match &self.modal {
             Modal::Compare(st) => {
                 let (f, d) = st.result.upload_plan(scope);
-                (f, d, st.result.warnings.clone())
+                let warn: Vec<String> = st
+                    .result
+                    .warnings
+                    .iter()
+                    .map(|w| w.display_line())
+                    .collect();
+                (f, d, warn)
             }
             _ => return,
         };

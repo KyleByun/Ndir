@@ -178,7 +178,7 @@ fn remote_picker_creates_and_deletes_a_folder_with_keys() {
     ));
     wait_for(
         &mut app,
-        |a| sshd.dir.join("newdir").is_dir(),
+        |_| sshd.dir.join("newdir").is_dir(),
         "mkdir result",
     );
     wait_for(
@@ -215,7 +215,7 @@ fn remote_picker_creates_and_deletes_a_folder_with_keys() {
     ));
     wait_for(
         &mut app,
-        |a| !sshd.dir.join("newdir").exists(),
+        |_| !sshd.dir.join("newdir").exists(),
         "delete result",
     );
     std::fs::remove_dir_all(&local).ok();
