@@ -6,39 +6,54 @@ use super::{connect, sftp};
 use crate::remote_ui::ProbeOutcome;
 use crate::servers::{AuthKind, ServerDef};
 
-fn probe(def: &ServerDef, accept_new: bool) -> ProbeOutcome {
+fn probe(def: &ServerDef) -> ProbeOutcome {
     super::probe::probe_server(
         def,
         &connect::Credentials::default(),
-        accept_new,
         connect::DEFAULT_TIMEOUT_MS,
     )
 }
 
 #[test]
-fn probe_connects_with_key_auth_and_reports_fingerprint() {
+fn probe_reports_an_unknown_host_key_before_authenticating() {
     let Some(sshd) = TestSshd::start() else {
         return;
     };
     let def = sshd.server_def();
-    let out = probe(&def, true);
-    assert!(out.ok, "키 인증으로 붙어야 한다: {}", out.message);
-    let fp = out.fingerprint.expect("지문을 돌려준다");
+    let out = probe(&def);
+    assert!(!out.ok, "처음 보는 호스트키는 바로 붙지 않는다");
+    assert!(out.trust_needed, "사용자 신뢰 확인이 필요하다: {}", out.message);
+    let fp = out.fingerprint.expect("확인할 지문을 돌려준다");
     assert!(fp.starts_with("SHA256:"), "지문 형식: {fp}");
-    assert!(out.message.contains("home"), "결과 문장: {}", out.message);
+    assert!(
+        out.message.contains("unknown host key"),
+        "이유가 미지의 호스트키여야 한다: {}",
+        out.message
+    );
+    // 잘못된 키여도 호스트키 거부가 먼저다 — 인증 시도를 하지 않는다.
+    let mut wrong = def.clone();
+    wrong.key_file = Some(sshd.wrong_key.to_string_lossy().to_string());
+    let out = probe(&wrong);
+    assert!(out.trust_needed, "인증 전에 멈춘다: {}", out.message);
 }
 
 #[test]
-fn probe_uses_the_stored_fingerprint() {
+fn probe_connects_with_key_auth_after_the_host_key_is_trusted() {
     let Some(sshd) = TestSshd::start() else {
         return;
     };
     let mut def = sshd.server_def();
-    let first = probe(&def, true);
-    assert!(first.ok, "{}", first.message);
+    let first = probe(&def);
+    assert!(first.trust_needed, "{}", first.message);
     def.host_key = first.fingerprint.clone();
-    let second = probe(&def, false);
-    assert!(second.ok, "저장한 지문으로 다시 붙는다: {}", second.message);
+    let out = probe(&def);
+    assert!(out.ok, "신뢰한 지문으로 붙어야 한다: {}", out.message);
+    assert!(
+        out.message.contains("home"),
+        "결과 문장: {}",
+        out.message
+    );
+    assert_eq!(out.fingerprint, def.host_key, "지문이 그대로다");
 }
 
 #[test]
@@ -48,7 +63,7 @@ fn probe_rejects_a_changed_host_key() {
     };
     let mut def = sshd.server_def();
     def.host_key = Some("SHA256:this-is-not-the-server-key".to_string());
-    let out = probe(&def, false);
+    let out = probe(&def);
     assert!(!out.ok, "지문이 다르면 거부해야 한다");
     assert!(
         out.message.contains("host key changed"),
@@ -62,9 +77,9 @@ fn probe_fails_with_a_key_the_server_does_not_know() {
     let Some(sshd) = TestSshd::start() else {
         return;
     };
-    let mut def = sshd.server_def();
+    let mut def = sshd.trusted_def();
     def.key_file = Some(sshd.wrong_key.to_string_lossy().to_string());
-    let out = probe(&def, true);
+    let out = probe(&def);
     assert!(!out.ok, "등록되지 않은 키는 거부된다");
     assert!(
         out.message.contains("authentication failed"),
@@ -78,9 +93,9 @@ fn probe_fails_when_password_auth_has_no_password() {
     let Some(sshd) = TestSshd::start() else {
         return;
     };
-    let mut def = sshd.server_def();
+    let mut def = sshd.trusted_def();
     def.auth = AuthKind::Password;
-    let out = probe(&def, true);
+    let out = probe(&def);
     assert!(!out.ok);
     assert!(
         out.message.contains("password required"),
@@ -89,13 +104,12 @@ fn probe_fails_when_password_auth_has_no_password() {
     );
 }
 
-/// sshd 열결을 열고 SFTP 세션을 돌려준다(테스트 공용).
+/// sshd 연결을 열고 SFTP 세션을 돌려준다(테스트 공용).
 fn connect_sftp(sshd: &TestSshd) -> (connect::Connection, russh_sftp::client::SftpSession) {
-    let target = connect::Target::from_def(&sshd.server_def(), sshd.port);
+    let target = connect::Target::from_def(&sshd.trusted_def(), sshd.port);
     let conn = connect::Connection::open(
         &target,
         &connect::Credentials::default(),
-        true,
         connect::DEFAULT_TIMEOUT_MS,
     )
     .expect("연결");

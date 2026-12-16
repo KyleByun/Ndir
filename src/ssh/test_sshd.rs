@@ -115,6 +115,24 @@ impl TestSshd {
         def
     }
 
+    /// 호스트키를 이미 신뢰한 서버 정의 — 처음 연결은 사용자 확인이 필요하므로
+    /// 테스트 준비 단계에서 지문을 받아 채워 둔다(실제 Alt-N 흐름의 신뢰 확인과 같은 값).
+    pub fn trusted_def(&self) -> crate::servers::ServerDef {
+        let mut def = self.server_def();
+        let out = crate::ssh::probe::probe_server(
+            &def,
+            &crate::ssh::connect::Credentials::default(),
+            crate::ssh::connect::DEFAULT_TIMEOUT_MS,
+        );
+        assert!(
+            out.trust_needed,
+            "처음 보는 호스트키여야 한다: {}",
+            out.message
+        );
+        def.host_key = out.fingerprint;
+        def
+    }
+
     /// 원격 폴더를 하나 만든다(테스트 준비).
     pub fn remote_dir(&self, name: &str) -> PathBuf {
         let path = self.dir.join(name);

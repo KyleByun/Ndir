@@ -62,7 +62,6 @@ impl App {
                 },
                 passphrase: None,
             },
-            accept_new_host: def.host_key.is_none(),
             timeout_ms: DEFAULT_TIMEOUT_MS,
         })
     }
@@ -127,6 +126,15 @@ impl App {
         self.remote = Some(RemoteSession::spawn(auth));
     }
 
+    /// 지금 흐름의 서버로 다시 연결한다(호스트키를 신뢰한 뒤 재시도).
+    pub fn retry_remote_connect(&mut self) {
+        let Some(flow) = self.flow.as_ref() else { return };
+        let Some(def) = flow.server.clone() else { return };
+        let password = flow.password.clone();
+        self.remote = None;
+        self.begin_remote_connect(def, password);
+    }
+
     /// 원격 세션의 이벤트를 확인한다(있으면 처리하고 true).
     pub fn poll_remote(&mut self) -> bool {
         let Some(session) = self.remote.as_ref() else {
@@ -161,6 +169,37 @@ impl App {
                 };
                 self.modal = Modal::RemotePick(RemotePickState::new(&name, &info.home, &root));
                 self.remote_list(&root);
+            }
+            RemoteEvent::Connected(Err(crate::ssh::SshError::HostKeyUnknown(fp))) => {
+                // 인증 전에 멈췄다 — 지문을 보여 주고 사용자가 신뢰를 확인해야 다시 연결한다.
+                self.remote = None;
+                let def = self.flow.as_ref().and_then(|f| f.server.clone());
+                let (name, message) = match &def {
+                    Some(d) => (
+                        d.name.clone(),
+                        format!(
+                            "Unknown host key for {} ({}@{}:{})\n{}\nTrust it and connect?",
+                            d.display_name(),
+                            d.user,
+                            d.host,
+                            d.port,
+                            fp
+                        ),
+                    ),
+                    None => (
+                        String::new(),
+                        format!("Unknown host key\n{fp}\nTrust it and connect?"),
+                    ),
+                };
+                self.return_modal = Some(Box::new(Modal::ServerPick(ServerPickState::new())));
+                self.modal = Modal::Confirm(crate::app::ConfirmState {
+                    title: "Host key".to_string(),
+                    message,
+                    action: crate::app::ConfirmAction::TrustHostKey {
+                        name,
+                        fingerprint: fp,
+                    },
+                });
             }
             RemoteEvent::Connected(Err(e)) => {
                 self.remote = None;
@@ -358,8 +397,11 @@ impl App {
 
     /// compare 창에서 범위를 골라 업로드를 시작한다.
     pub fn compare_start_upload(&mut self, scope: UploadScope) {
-        let (files, dirs) = match &self.modal {
-            Modal::Compare(st) => st.result.upload_plan(scope),
+        let (files, dirs, warnings) = match &self.modal {
+            Modal::Compare(st) => {
+                let (f, d) = st.result.upload_plan(scope);
+                (f, d, st.result.warnings.clone())
+            }
             _ => return,
         };
         let Some(flow) = self.flow.clone() else { return };
@@ -376,6 +418,7 @@ impl App {
             remote_root: flow.remote_root,
             files,
             dirs,
+            warnings,
         };
         self.modal = Modal::None;
         self.status = format!("Uploading to {}", plan.remote_root);

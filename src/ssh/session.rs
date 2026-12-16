@@ -90,12 +90,7 @@ impl Drop for RemoteSession {
 
 /// 워커 스레드 본체 — 연결을 열고 명령을 하나씩 처리한다.
 fn worker(auth: UploadAuth, crx: Receiver<RemoteCmd>, etx: Sender<RemoteEvent>) {
-    let conn = match Connection::open(
-        &auth.target,
-        &auth.cred,
-        auth.accept_new_host,
-        auth.timeout_ms,
-    ) {
+    let conn = match Connection::open(&auth.target, &auth.cred, auth.timeout_ms) {
         Ok(c) => c,
         Err(e) => {
             let _ = etx.send(RemoteEvent::Connected(Err(e)));

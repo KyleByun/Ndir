@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::connect::{Connection, Credentials, Target};
 use super::compare::{CompareResult, UploadFile};
@@ -40,21 +40,40 @@ pub struct UploadPlan {
     pub files: Vec<UploadFile>,
     /// 먼저 만들어 둘 폴더(상대 경로, 빈 폴더 포함).
     pub dirs: Vec<String>,
+    /// 비교 때 읽지 못한 폴더 — 결과에 함께 알린다(조용히 빼지 않는다).
+    pub warnings: Vec<String>,
 }
 
 /// 업로드에 쓸 연결 정보(비밀 포함).
 pub struct UploadAuth {
     pub target: Target,
     pub cred: Credentials,
-    pub accept_new_host: bool,
     pub timeout_ms: u64,
 }
 
-/// 이어받기 정보 파일 내용.
+/// 이어받기 정보 파일 내용(빠른 사전 확인용 — 내용 일치는 `part_matches_source` 가 본다).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct PartMeta {
     size: u64,
     mtime: Option<u64>,
+}
+
+/// 파일 하나 처리 중 나온 오류 — 취소와 실패를 구분한다(취소는 실패로 세지 않는다).
+enum UploadErr {
+    Cancelled,
+    Failed(String),
+}
+
+impl From<String> for UploadErr {
+    fn from(msg: String) -> UploadErr {
+        UploadErr::Failed(msg)
+    }
+}
+
+impl From<SshError> for UploadErr {
+    fn from(e: SshError) -> UploadErr {
+        UploadErr::Failed(e.to_string())
+    }
 }
 
 /// 파일 하나의 처리 결과.
@@ -139,12 +158,7 @@ fn run_upload(
         total_bytes,
         current: "Connecting…".to_string(),
     });
-    let conn = match Connection::open(
-        &auth.target,
-        &auth.cred,
-        auth.accept_new_host,
-        auth.timeout_ms,
-    ) {
+    let conn = match Connection::open(&auth.target, &auth.cred, auth.timeout_ms) {
         Ok(c) => c,
         Err(e) => return format!("{title} failed: {e}"),
     };
@@ -159,29 +173,39 @@ fn run_upload(
     let _ = conn.block_on(session.close());
     conn.close();
     match result {
-        Ok((stats, errors, cancelled)) => summarize(title, &stats, &errors, cancelled, &tx),
+        Ok((stats, errors, cancelled)) => {
+            summarize(title, &stats, &errors, &plan.warnings, cancelled, &tx)
+        }
         Err(e) => format!("{title} failed: {e}"),
     }
 }
 
-/// 오류 목록과 통계로 요약 문장을 만들고, 오류가 있으면 앞부분을 `Info` 로 보낸다.
+/// 오류·경고와 통계로 요약 문장을 만들고, 있으면 앞부분을 `Info` 로 보낸다.
 fn summarize(
     title: &str,
     stats: &Stats,
     errors: &[String],
+    warnings: &[String],
     cancelled: bool,
     tx: &std::sync::mpsc::Sender<TaskMsg>,
 ) -> String {
     let verb = if cancelled { "cancelled" } else { "done" };
-    let summary = format!(
+    let mut summary = format!(
         "{title} {verb}: {} uploaded, {} skipped, {} failed",
         stats.uploaded,
         stats.skipped,
         errors.len()
     );
-    if !errors.is_empty() {
-        let head: Vec<String> = errors.iter().take(5).cloned().collect();
-        let _ = tx.send(TaskMsg::Info(head.join("\n")));
+    if !warnings.is_empty() {
+        summary.push_str(&format!(", {} folder(s) could not be compared", warnings.len()));
+    }
+    let mut lines: Vec<String> = errors.iter().take(5).cloned().collect();
+    if !warnings.is_empty() {
+        lines.push(format!("Not compared ({} unreadable):", warnings.len()));
+        lines.extend(warnings.iter().take(5).cloned());
+    }
+    if !lines.is_empty() {
+        let _ = tx.send(TaskMsg::Info(lines.join("\n")));
     }
     summary
 }
@@ -257,7 +281,12 @@ async fn upload_all(
                 cancelled = true;
                 break;
             }
-            Err(e) => errors.push(format!("{}: {}", file.rel, e)),
+            // 쓰기 도중의 취소는 실패가 아니다 — 남은 파일을 멈추고 취소로 보고한다.
+            Err(UploadErr::Cancelled) => {
+                cancelled = true;
+                break;
+            }
+            Err(UploadErr::Failed(e)) => errors.push(format!("{}: {}", file.rel, e)),
         }
         report(
             tx,
@@ -312,7 +341,7 @@ async fn upload_file(
     total: u64,
     total_bytes: u64,
     last_report: &mut Instant,
-) -> Result<FileOutcome, String> {
+) -> Result<FileOutcome, UploadErr> {
     let local_path = local_path_of(&plan.local_root, &file.rel);
     let remote_path = remote_join(&plan.remote_root, &file.rel);
     let dir = remote_parent(&remote_path);
@@ -339,7 +368,8 @@ async fn upload_file(
         }
     }
 
-    // 2) 이어받기 — part 와 meta 가 현재 원본과 맞으면 그 위치부터 쓴다.
+    // 2) 이어받기 — meta(size·mtime)가 맞고, **part 내용이 원본 앞부분과 같을 때만** 이어 쓴다.
+    //    다르면(다른 원본·변조된 part) 버리고 처음부터 보낸다.
     let part = remote_join(&dir, &sftp::part_name(&name));
     let meta_path = remote_join(&dir, &sftp::part_meta_name(&name));
     let part_size = sftp::metadata(sftp, &part)
@@ -348,18 +378,21 @@ async fn upload_file(
         .map(|m| m.size)
         .unwrap_or(0);
     let mut offset: u64 = 0;
-    if part_size > 0 {
+    if part_size > 0 && part_size <= file.size {
         let meta_ok = match sftp.read(&meta_path).await {
             Ok(bytes) => serde_json::from_slice::<PartMeta>(&bytes)
                 .map(|m| m.size == file.size && m.mtime == file.mtime)
                 .unwrap_or(false),
             Err(_) => false,
         };
-        if meta_ok {
-            offset = part_size.min(file.size);
+        if meta_ok && part_matches_source(sftp, &part, &local_path, part_size).await {
+            offset = part_size;
         } else {
             let _ = sftp.remove_file(&part).await;
         }
+    } else if part_size > 0 {
+        // part 가 원본보다 크다 — 남의 파일이거나 깨진 것이라 버린다.
+        let _ = sftp.remove_file(&part).await;
     }
     let meta = PartMeta {
         size: file.size,
@@ -387,6 +420,13 @@ async fn upload_file(
             last_report,
         )
         .await?;
+    } else if sftp::metadata(sftp, &part)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        // 0바이트 원본 — 쓸 내용이 없어도 part 를 실제로 만들어 둬야 교체할 수 있다.
+        create_empty_part(sftp, &part).await?;
     }
 
     // 4) 크기 확인 — 다 쓴 뒤에만 교체한다.
@@ -396,10 +436,10 @@ async fn upload_file(
         .map(|m| m.size)
         .unwrap_or(0);
     if written != file.size {
-        return Err(format!(
+        return Err(UploadErr::Failed(format!(
             "incomplete upload kept as part file ({} of {} bytes)",
             written, file.size
-        ));
+        )));
     }
 
     // 5) 교체 — 원자적 posix-rename, 없으면 백업 3단계.
@@ -413,6 +453,55 @@ async fn upload_file(
     }
     stats.uploaded_bytes += file.size;
     Ok(FileOutcome::Uploaded)
+}
+
+/// part 앞 `len` 바이트가 로컬 원본의 같은 구간과 같은지 스트리밍 비교한다.
+///
+/// 이어받기 전 검증 — part 가 다른 원본의 앞부분이거나 내용이 바뀌었으면 false.
+/// 비교는 원격에서 그 구간을 다시 읽어서 한다(이어받기는 드문 경우라 정확성을 우선한다).
+async fn part_matches_source(
+    sftp: &SftpSession,
+    part: &str,
+    local_path: &Path,
+    len: u64,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Ok(mut local) = std::fs::File::open(local_path) else {
+        return false;
+    };
+    let Ok(mut remote) = sftp.open(part).await else {
+        return false;
+    };
+    let mut local_buf = vec![0u8; COPY_CHUNK];
+    let mut remote_buf = vec![0u8; COPY_CHUNK];
+    let mut remaining = len;
+    let mut same = true;
+    while remaining > 0 {
+        let want = (remaining as usize).min(COPY_CHUNK);
+        if local.read_exact(&mut local_buf[..want]).is_err()
+            || remote.read_exact(&mut remote_buf[..want]).await.is_err()
+            || local_buf[..want] != remote_buf[..want]
+        {
+            same = false;
+            break;
+        }
+        remaining -= want as u64;
+    }
+    let _ = remote.close().await;
+    same
+}
+
+/// 0바이트 원본용 — 빈 part 파일을 실제로 만든다.
+async fn create_empty_part(sftp: &SftpSession, part: &str) -> Result<(), UploadErr> {
+    let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE;
+    let file = sftp
+        .open_with_flags(part, flags)
+        .await
+        .map_err(|e| e.to_string())?;
+    file.close().await.map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// part 파일에 이어 쓴다(offset 부터 끝까지).
@@ -430,7 +519,10 @@ async fn write_part(
     total_bytes: u64,
     stats: &Stats,
     last_report: &mut Instant,
-) -> Result<(), String> {
+) -> Result<(), UploadErr> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UploadErr::Cancelled);
+    }
     let mut local = std::fs::File::open(local_path).map_err(|e| format!("open: {e}"))?;
     if offset > 0 {
         local
@@ -453,7 +545,7 @@ async fn write_part(
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = remote.flush().await;
-            return Err("cancelled".to_string());
+            return Err(UploadErr::Cancelled);
         }
         let n = local.read(&mut buf).map_err(|e| format!("read: {e}"))?;
         if n == 0 {
@@ -491,14 +583,30 @@ async fn replace_remote(
     dir: &str,
     name: &str,
 ) -> Result<(), String> {
-    let posix = sftp
-        .posix_rename(part, remote_path)
-        .await
-        .unwrap_or(false);
-    if posix {
-        return Ok(());
+    // 서버가 posix-rename 을 지원하면 한 번에 원자적 교체. 지원하지 않으면(Ok(false))
+    // 3단계로 내려가고, 지원하는데 실패한 것이면(Err) 그대로 알린다 — 백업을 만들지 않는다.
+    match sftp.posix_rename(part, remote_path).await {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => return Err(format!("replace: {e}")),
     }
-    // 서버가 posix-rename 을 모른다: 기존 → 백업, part → 이름, 백업 삭제.
+    let mut noop = |_path: &str| {};
+    replace_three_step(sftp, part, remote_path, dir, name, &mut noop).await
+}
+
+/// 백업 3단계 교체(서버가 posix-rename 을 모를 때).
+///
+/// 기존 → 백업, part → 이름, 백업 삭제. 두 번째 단계가 실패하면 백업을 되돌리고,
+/// 되돌리기까지 실패하면 **백업 경로를 오류에 남기고 백업을 지우지 않는다**(사용자가 복구할 수 있게).
+/// `after_backup` 은 테스트에서 중간 상태를 주입하는 훅이다(실제 호출은 no-op).
+async fn replace_three_step(
+    sftp: &SftpSession,
+    part: &str,
+    remote_path: &str,
+    dir: &str,
+    name: &str,
+    after_backup: &mut dyn FnMut(&str),
+) -> Result<(), String> {
     let existing = sftp::metadata(sftp, remote_path)
         .await
         .map_err(|e| e.to_string())?
@@ -509,11 +617,20 @@ async fn replace_remote(
         sftp::rename(sftp, remote_path, &bak)
             .await
             .map_err(|e| format!("backup: {e}"))?;
+        after_backup(&bak);
         backup = Some(bak);
     }
     if let Err(e) = sftp::rename(sftp, part, remote_path).await {
         if let Some(bak) = &backup {
-            let _ = sftp::rename(sftp, bak, remote_path).await;
+            return match sftp::rename(sftp, bak, remote_path).await {
+                Ok(()) => Err(format!(
+                    "replace failed ({e}); the old file was restored"
+                )),
+                Err(restore_err) => Err(format!(
+                    "replace failed ({e}) and restoring the old file failed ({restore_err}); \
+                     the old file is kept at {bak}"
+                )),
+            };
         }
         return Err(format!("replace: {e}"));
     }
@@ -588,16 +705,11 @@ fn run_compare(
     cancel: Arc<AtomicBool>,
 ) -> Result<CompareResult, SshError> {
     let local_cancel = Arc::clone(&cancel);
-    let mut local = super::compare::walk_local(&local_root, &local_cancel);
+    let (mut local, mut warnings) = super::compare::walk_local(&local_root, &local_cancel);
     if let Some(names) = &names {
         local = super::compare::filter_top_names(local, names);
     }
-    let conn = Connection::open(
-        &auth.target,
-        &auth.cred,
-        auth.accept_new_host,
-        auth.timeout_ms,
-    )?;
+    let conn = Connection::open(&auth.target, &auth.cred, auth.timeout_ms)?;
     let session = conn.open_sftp()?;
     let remote = conn.block_on(super::compare::walk_remote(
         &session,
@@ -605,11 +717,24 @@ fn run_compare(
         &cancel,
     ));
     conn.close();
-    let mut remote = remote?;
+    let (mut remote, remote_warnings) = remote?;
+    warnings.extend(remote_warnings);
     if let Some(names) = &names {
         remote = super::compare::filter_top_names(remote, names);
+        // 고르지 않은 최상위 항목의 경고는 버린다(비교 범위 밖).
+        warnings.retain(|w| {
+            let rest = w
+                .split_once(": ")
+                .map(|(_, r)| r)
+                .unwrap_or(w.as_str());
+            let path = rest.split(": ").next().unwrap_or("");
+            let top = path.split('/').next().unwrap_or("");
+            names.iter().any(|n| n == top)
+        });
     }
-    Ok(super::compare::compare_trees(&local, &remote))
+    let mut result = super::compare::compare_trees(&local, &remote);
+    result.warnings = warnings;
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -642,5 +767,225 @@ mod tests {
         let text = serde_json::to_string(&meta).unwrap();
         let back: PartMeta = serde_json::from_str(&text).unwrap();
         assert_eq!(meta, back);
+    }
+
+    /// sshd 에 붙어 SFTP 세션을 돌려준다(테스트 공용).
+    fn open_session(
+        sshd: &crate::ssh::test_sshd::TestSshd,
+    ) -> (Connection, SftpSession) {
+        let target = Target::from_def(&sshd.trusted_def(), sshd.port);
+        let conn = Connection::open(&target, &Credentials::default(), 15_000).expect("연결");
+        let session = conn.open_sftp().expect("SFTP");
+        (conn, session)
+    }
+
+    #[test]
+    fn three_step_replace_restores_the_old_file_when_the_swap_fails() {
+        let Some(sshd) = crate::ssh::test_sshd::TestSshd::start() else {
+            return;
+        };
+        let remote = sshd.remote_dir("dest");
+        std::fs::write(remote.join("a.txt"), b"old contents").unwrap();
+        std::fs::write(remote.join(".a.txt.ndir-part"), b"new contents").unwrap();
+        let (conn, session) = open_session(&sshd);
+        let root = remote.to_string_lossy().to_string();
+        let part = format!("{root}/.a.txt.ndir-part");
+        let target = format!("{root}/a.txt");
+        // part 를 중간에 사라지게 해서 두 번째 rename 을 실패시킨다.
+        let part_local = remote.join(".a.txt.ndir-part");
+        let mut hook = |_bak: &str| {
+            let _ = std::fs::remove_file(&part_local);
+        };
+        let result = conn.block_on(replace_three_step(
+            &session, &part, &target, &root, "a.txt", &mut hook,
+        ));
+        let err = result.expect_err("두 번째 rename 이 실패해야 한다");
+        assert!(
+            err.contains("the old file was restored"),
+            "복원 성공을 알린다: {err}"
+        );
+        assert_eq!(
+            std::fs::read(remote.join("a.txt")).unwrap(),
+            b"old contents",
+            "기존 파일이 제자리로 돌아온다"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&remote)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".ndir-bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "복원했으면 백업을 남기지 않는다: {leftovers:?}");
+        conn.close();
+    }
+
+    #[test]
+    fn three_step_replace_reports_the_backup_path_when_restore_also_fails() {
+        let Some(sshd) = crate::ssh::test_sshd::TestSshd::start() else {
+            return;
+        };
+        let remote = sshd.remote_dir("dest");
+        std::fs::write(remote.join("a.txt"), b"old contents").unwrap();
+        std::fs::write(remote.join(".a.txt.ndir-part"), b"new contents").unwrap();
+        let (conn, session) = open_session(&sshd);
+        let root = remote.to_string_lossy().to_string();
+        let part = format!("{root}/.a.txt.ndir-part");
+        let target = format!("{root}/a.txt");
+        // part 를 지우고 그 자리에 폴더를 만들어 두 rename 모두 실패하게 한다(복원도 실패).
+        let part_local = remote.join(".a.txt.ndir-part");
+        let target_local = remote.join("a.txt");
+        let mut hook = |_bak: &str| {
+            let _ = std::fs::remove_file(&part_local);
+            let _ = std::fs::create_dir(&target_local);
+        };
+        let result = conn.block_on(replace_three_step(
+            &session, &part, &target, &root, "a.txt", &mut hook,
+        ));
+        let err = result.expect_err("교체도 복원도 실패해야 한다");
+        assert!(
+            err.contains("restoring the old file failed"),
+            "복원 실패를 숨기지 않는다: {err}"
+        );
+        assert!(
+            err.contains(".ndir-bak-"),
+            "복구할 백업 경로를 알려 준다: {err}"
+        );
+        // 백업은 지우지 않고 남긴다 — 사용자가 찾을 수 있어야 한다.
+        let backups: Vec<std::path::PathBuf> = std::fs::read_dir(&remote)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().contains(".ndir-bak-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "백업 파일이 남는다: {backups:?}");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), b"old contents");
+        assert!(
+            err.contains(&backups[0].to_string_lossy().to_string()),
+            "오류에 그 백업의 정확한 경로가 있다: {err}"
+        );
+        conn.close();
+    }
+
+    #[test]
+    fn a_cancelled_write_is_a_cancel_not_a_failure() {
+        let Some(sshd) = crate::ssh::test_sshd::TestSshd::start() else {
+            return;
+        };
+        let local = std::env::temp_dir().join(format!(
+            "ndir_ssh_cancel_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&local);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("a.txt"), b"payload").unwrap();
+        let remote = sshd.remote_dir("dest");
+        let (conn, session) = open_session(&sshd);
+
+        let plan = UploadPlan {
+            local_root: local.clone(),
+            remote_root: remote.to_string_lossy().to_string(),
+            files: vec![UploadFile {
+                rel: "a.txt".to_string(),
+                size: 7,
+                mtime: None,
+            }],
+            dirs: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let (tx, _rx) = channel();
+        let cancel = AtomicBool::new(true);
+        let mut rules = ConflictRules::default();
+        let mut stats = Stats {
+            uploaded: 0,
+            skipped: 0,
+            uploaded_bytes: 0,
+        };
+        let mut last = Instant::now();
+        let result = conn.block_on(upload_file(
+            &session,
+            &plan,
+            &plan.files[0],
+            &mut rules,
+            &tx,
+            &cancel,
+            &mut stats,
+            0,
+            1,
+            7,
+            &mut last,
+        ));
+        assert!(
+            matches!(result, Err(UploadErr::Cancelled)),
+            "취소는 실패가 아니라 취소로 전달된다"
+        );
+        assert!(!remote.join("a.txt").exists(), "아무것도 확정되지 않는다");
+        conn.close();
+        std::fs::remove_dir_all(&local).ok();
+    }
+
+    #[test]
+    fn part_matches_source_compares_the_written_prefix() {
+        let Some(sshd) = crate::ssh::test_sshd::TestSshd::start() else {
+            return;
+        };
+        let local = std::env::temp_dir().join(format!(
+            "ndir_partcmp_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&local);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("src.bin"), b"0123456789").unwrap();
+        let remote = sshd.remote_dir("dest");
+        std::fs::write(remote.join("good.part"), b"0123").unwrap();
+        std::fs::write(remote.join("bad.part"), b"XXXX").unwrap();
+        std::fs::write(remote.join("short.part"), b"01").unwrap();
+        let (conn, session) = open_session(&sshd);
+        let root = remote.to_string_lossy().to_string();
+        let src = local.join("src.bin");
+
+        assert!(
+            conn.block_on(part_matches_source(
+                &session,
+                &format!("{root}/good.part"),
+                &src,
+                4
+            )),
+            "같은 앞부분이면 이어받아도 된다"
+        );
+        assert!(
+            !conn.block_on(part_matches_source(
+                &session,
+                &format!("{root}/bad.part"),
+                &src,
+                4
+            )),
+            "내용이 다르면 이어받지 않는다"
+        );
+        assert!(
+            !conn.block_on(part_matches_source(
+                &session,
+                &format!("{root}/short.part"),
+                &src,
+                4
+            )),
+            "part 가 요청 길이보다 짧으면 이어받지 않는다"
+        );
+        assert!(
+            !conn.block_on(part_matches_source(
+                &session,
+                &format!("{root}/nope.part"),
+                &src,
+                4
+            )),
+            "part 가 없으면 이어받지 않는다"
+        );
+        conn.close();
+        std::fs::remove_dir_all(&local).ok();
     }
 }

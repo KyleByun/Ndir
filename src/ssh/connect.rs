@@ -109,7 +109,6 @@ struct ClientHandler {
     host: String,
     port: u16,
     expected: Option<String>,
-    accept_new: bool,
     observed: SharedObservation,
 }
 
@@ -118,19 +117,15 @@ impl Handler for ClientHandler {
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let fp = key_fingerprint(key);
+        // 처음 보는 키는 절대 자동으로 받아들이지 않는다 — 호출자가 지문을 사용자에게
+        // 보여 주고 신뢰를 확인한 뒤 `known_host_key` 로 다시 연결한다.
         let verdict = match self.expected.as_deref() {
             Some(stored) if stored == fp => HostKeyVerdict::Trusted,
             Some(_) => HostKeyVerdict::Changed,
             None => match known_hosts_verdict(&self.host, self.port, key) {
                 KnownHosts::Trusted => HostKeyVerdict::Trusted,
                 KnownHosts::Changed => HostKeyVerdict::Changed,
-                KnownHosts::Unknown => {
-                    if self.accept_new {
-                        HostKeyVerdict::Trusted
-                    } else {
-                        HostKeyVerdict::Unknown
-                    }
-                }
+                KnownHosts::Unknown => HostKeyVerdict::Unknown,
             },
         };
         if let Ok(mut obs) = self.observed.lock() {
@@ -207,10 +202,14 @@ pub struct Connection {
 
 impl Connection {
     /// 서버에 연결하고 인증까지 마친다.
+    ///
+    /// 호스트키가 저장된 지문과도 `~/.ssh/known_hosts` 와도 맞지 않으면
+    /// `SshError::HostKeyUnknown(지문)` 로 끝나고 **인증은 하지 않는다**(비밀번호가
+    /// 확인되지 않은 서버로 가지 않게). 호출자가 지문을 사용자에게 보여 주고 신뢰를
+    /// 확인한 뒤 `known_host_key` 를 채워 다시 연결한다.
     pub fn open(
         target: &Target,
         cred: &Credentials,
-        accept_new_host: bool,
         timeout_ms: u64,
     ) -> Result<Connection, SshError> {
         let ms = timeout_ms.max(1000);
@@ -224,7 +223,6 @@ impl Connection {
             host: target.host.clone(),
             port: target.port,
             expected: target.known_host_key.clone(),
-            accept_new: accept_new_host,
             observed: Arc::clone(&observed),
         };
         let user = target.user.clone();

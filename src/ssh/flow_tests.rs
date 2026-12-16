@@ -37,8 +37,9 @@ fn modal_name(m: &Modal) -> &'static str {
 }
 
 /// sshd 를 띄우고 서버를 등록한 App 을 만든다. `local` 폴더에서 시작한다.
+/// 호스트키는 `trusted_def()` 로 미리 신뢰해 둔다(신뢰 확인 흐름은 따로 테스트한다).
 fn setup(sshd: &TestSshd, local: &Path) -> App {
-    let mut def = sshd.server_def();
+    let mut def = sshd.trusted_def();
     def.remote_dir = Some(sshd.dir.to_string_lossy().to_string());
     servers::save(&[def]).unwrap();
     let mut app = App::new(Config::load(), Some(local.to_path_buf()));
@@ -276,4 +277,90 @@ fn alt_n_key_opens_the_server_picker() {
     println!("modal after Alt-N: {}", modal_name(&app.modal));
     assert!(matches!(app.modal, Modal::ServerPick(_)), "Alt-N 이 서버 선택 창을 연다");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn alt_n_asks_to_trust_an_unknown_host_key_before_connecting() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_flow_trust_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.txt"), b"a").unwrap();
+    // 호스트키를 모르는 서버(지문 없음)로 등록한다.
+    let mut def = sshd.server_def();
+    def.remote_dir = Some(sshd.dir.to_string_lossy().to_string());
+    servers::save(&[def]).unwrap();
+    let mut app = App::new(Config::load(), Some(local.clone()));
+    app.refresh();
+    select(&mut app, "a.txt");
+    app.start_remote_upload();
+    app.server_pick_accept();
+
+    // 인증 전에 신뢰 확인 창이 뜬다.
+    wait_for(&mut app, |a| matches!(a.modal, Modal::Confirm(_)), "host key confirm");
+    let message = match &app.modal {
+        Modal::Confirm(st) => st.message.clone(),
+        _ => unreachable!(),
+    };
+    assert!(
+        message.contains("Unknown host key") && message.contains("SHA256:"),
+        "지문을 보여 준다: {message}"
+    );
+    // 확인 전에는 아직 원격 폴더 창이 열리지 않는다.
+    assert!(
+        !matches!(app.modal, Modal::RemotePick(_)),
+        "신뢰 전에는 연결하지 않는다"
+    );
+
+    // Yes → 지문을 저장하고 다시 연결해 원격 폴더 창이 열린다.
+    app.confirm_accept();
+    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker after trust");
+    let saved = servers::load();
+    assert!(
+        saved
+            .iter()
+            .any(|s| s.name == "test-sshd" && s.host_key.as_deref().is_some_and(|k| k.starts_with("SHA256:"))),
+        "신뢰한 지문이 servers.json 에 저장된다: {saved:?}"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+#[test]
+fn alt_n_host_key_rejection_returns_to_the_server_list() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_flow_nottrust_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.txt"), b"a").unwrap();
+    let mut def = sshd.server_def();
+    def.remote_dir = Some(sshd.dir.to_string_lossy().to_string());
+    servers::save(&[def]).unwrap();
+    let mut app = App::new(Config::load(), Some(local.clone()));
+    app.refresh();
+    select(&mut app, "a.txt");
+    app.start_remote_upload();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| matches!(a.modal, Modal::Confirm(_)), "host key confirm");
+    // No(Esc) → 서버 선택으로 돌아가고 지문은 저장되지 않는다.
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(
+        matches!(app.modal, Modal::ServerPick(_)),
+        "거부하면 서버 선택으로 돌아간다: {}",
+        modal_name(&app.modal)
+    );
+    let saved = servers::load();
+    assert!(
+        saved.iter().all(|s| s.host_key.is_none()),
+        "거부한 지문은 저장하지 않는다: {saved:?}"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
 }

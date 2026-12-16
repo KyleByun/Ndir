@@ -60,6 +60,11 @@ pub enum ConfirmAction {
     DeleteServer {
         name: String,
     },
+    /// 처음 보는 호스트키를 사용자가 신뢰했다 — 지문을 저장하고 다시 연결한다.
+    TrustHostKey {
+        name: String,
+        fingerprint: String,
+    },
     /// 바깥 화면에서 Esc — Enter 를 누르면 프로그램을 끝낸다.
     Quit,
 }
@@ -824,9 +829,10 @@ impl App {
     }
 
     /// 서버 연결 테스트를 백그라운드 스레드에서 시작한다.
+    ///
+    /// 처음 보는 호스트키면 인증 전에 멈추고 `trust_needed` 로 돌아온다(사용자 확인 필요).
     pub fn start_probe(&mut self, def: crate::servers::ServerDef, password: String) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let accept_new = def.host_key.is_none();
         let cred = crate::ssh::connect::Credentials {
             password: if password.is_empty() {
                 None
@@ -839,7 +845,6 @@ impl App {
             let outcome = crate::ssh::probe::probe_server(
                 &def,
                 &cred,
-                accept_new,
                 crate::ssh::connect::DEFAULT_TIMEOUT_MS,
             );
             let _ = tx.send(outcome);
@@ -873,6 +878,18 @@ impl App {
             Modal::ServerEdit(mut st) => {
                 st.testing = false;
                 st.status = out.message.clone();
+                // 처음 보는 호스트키 — 인증은 하지 않았으니 사용자에게 지문을 보여 주고
+                // y(신뢰)/n(취소)을 받는다.
+                if out.trust_needed {
+                    st.pending_trust = out.fingerprint.clone();
+                    // y/n 키 안내는 팝업 제목에 있으므로 상태 줄에는 지문만 적는다.
+                    st.status = format!(
+                        "Unknown host key {}",
+                        out.fingerprint.unwrap_or_default()
+                    );
+                    self.modal = Modal::ServerEdit(st);
+                    return;
+                }
                 if out.ok {
                     if let Some(fp) = out.fingerprint.clone() {
                         if st.def.host_key.is_none() {
@@ -890,7 +907,12 @@ impl App {
                 self.modal = Modal::ServerEdit(st);
             }
             Modal::Settings(mut st) => {
-                st.set_status(out.message);
+                let msg = if out.trust_needed {
+                    "Unknown host key — edit the server to trust it".to_string()
+                } else {
+                    out.message
+                };
+                st.set_status(msg);
                 self.modal = Modal::Settings(st);
             }
             other => self.modal = other,

@@ -79,6 +79,8 @@ pub struct CompareResult {
     pub changed: usize,
     pub same: usize,
     pub remote_only: usize,
+    /// 읽지 못해 비교에서 빠진 폴더(경로와 이유). 비어 있지 않으면 이 비교는 불완전하다.
+    pub warnings: Vec<String>,
 }
 
 /// 복사 범위 — 변경된 것만, 또는 모든 로컬 파일.
@@ -155,9 +157,13 @@ fn parent_dirs(rel: &str) -> Vec<String> {
     out
 }
 
-/// 로컬 트리(상대 경로 목록). 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다.
-pub fn walk_local(root: &Path, cancel: &AtomicBool) -> Vec<TreeEntry> {
+/// 로컬 트리(상대 경로 목록)와 읽지 못한 경로 목록.
+///
+/// 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다. 권한 등으로 읽을 수 없는 항목은
+/// 조용히 빼지 않고 경고로 돌려준다(비교가 불완전함을 사용자에게 알리기 위해).
+pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<String>) {
     let mut out = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -168,18 +174,39 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> Vec<TreeEntry> {
         } else {
             root.join(&rel)
         };
-        let Ok(rd) = std::fs::read_dir(&abs) else {
-            continue;
+        let rel_display = if rel.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            rel.to_string_lossy().replace('\\', "/")
         };
-        for entry in rd.flatten() {
+        let rd = match std::fs::read_dir(&abs) {
+            Ok(rd) => rd,
+            Err(e) => {
+                warnings.push(format!("local: {rel_display}: {e}"));
+                continue;
+            }
+        };
+        for entry in rd {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    warnings.push(format!("local: {rel_display}: {e}"));
+                    continue;
+                }
+            };
             let name = entry.file_name().to_string_lossy().to_string();
             let child_rel = if rel.as_os_str().is_empty() {
                 PathBuf::from(&name)
             } else {
                 rel.join(&name)
             };
-            let Ok(link_md) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
+            let rel_posix = child_rel.to_string_lossy().replace('\\', "/");
+            let link_md = match std::fs::symlink_metadata(entry.path()) {
+                Ok(md) => md,
+                Err(e) => {
+                    warnings.push(format!("local: {rel_posix}: {e}"));
+                    continue;
+                }
             };
             let is_link = link_md.file_type().is_symlink();
             let md = if is_link {
@@ -187,7 +214,6 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> Vec<TreeEntry> {
             } else {
                 link_md
             };
-            let rel_posix = child_rel.to_string_lossy().replace('\\', "/");
             if md.is_dir() {
                 if is_link {
                     continue;
@@ -210,7 +236,7 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> Vec<TreeEntry> {
         }
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    out
+    (out, warnings)
 }
 
 /// 파일의 수정 시각(유닉스 초).
@@ -221,13 +247,17 @@ fn mtime_secs(md: &std::fs::Metadata) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-/// 원격 트리(상대 경로 목록). 숨김 파일과 전송 임시 파일(`.ndir-part` 등)은 뺀다.
+/// 원격 트리(상대 경로 목록)와 읽지 못한 폴더 목록. 숨김 파일과 전송 임시 파일은 뺀다.
+///
+/// 기준 폴더(root)를 못 읽는 것은 치명적 오류로 돌려주고, 하위 폴더를 못 읽은 것은
+/// 경고로 모아 돌려준다(비교가 불완전함을 알리기 위해).
 pub async fn walk_remote(
     sftp: &SftpSession,
     root: &str,
     cancel: &AtomicBool,
-) -> Result<Vec<TreeEntry>, SshError> {
+) -> Result<(Vec<TreeEntry>, Vec<String>), SshError> {
     let mut out = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut stack: Vec<String> = vec![String::new()];
     let mut root_checked = false;
     while let Some(rel) = stack.pop() {
@@ -242,7 +272,7 @@ pub async fn walk_remote(
         // 기준 폴더가 아직 없으면 빈 트리로 본다(처음 올리는 경우).
         if rel.is_empty() {
             match sftp::metadata(sftp, root).await {
-                Ok(None) => return Ok(Vec::new()),
+                Ok(None) => return Ok((Vec::new(), warnings)),
                 Ok(Some(_)) => {}
                 Err(e) => return Err(e),
             }
@@ -256,6 +286,8 @@ pub async fn walk_remote(
                 if rel.is_empty() && !root_checked {
                     return Err(e);
                 }
+                let shown = if rel.is_empty() { "." } else { &rel };
+                warnings.push(format!("remote: {shown}: {e}"));
                 continue;
             }
         };
@@ -287,7 +319,7 @@ pub async fn walk_remote(
         }
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(out)
+    Ok((out, warnings))
 }
 
 /// 선택한 최상위 이름들만 남긴다(Alt-N 으로 일부 항목만 고른 경우).
@@ -458,7 +490,8 @@ mod tests {
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         std::fs::write(root.join("a/b/c.txt"), b"xyz").unwrap();
         std::fs::write(root.join("top.txt"), b"12345").unwrap();
-        let entries = walk_local(&root, &AtomicBool::new(false));
+        let (entries, warnings) = walk_local(&root, &AtomicBool::new(false));
+        assert!(warnings.is_empty(), "읽을 수 있는 트리: {warnings:?}");
         let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
         assert_eq!(rels, vec!["a", "a/b", "a/b/c.txt", "top.txt"]);
         let top = entries.iter().find(|e| e.rel == "top.txt").unwrap();
@@ -466,6 +499,35 @@ mod tests {
         assert!(top.mtime.is_some());
         let b = entries.iter().find(|e| e.rel == "a/b").unwrap();
         assert!(b.is_dir);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_local_reports_unreadable_subfolders() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ndir_cmpwarn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("secret")).unwrap();
+        std::fs::write(root.join("secret/hidden.txt"), b"x").unwrap();
+        std::fs::write(root.join("vis.txt"), b"v").unwrap();
+        // root 권한으로 도는 환경(컨테이너)에서는 0o000 도 읽히므로 그때는 건너뛴다.
+        std::fs::set_permissions(root.join("secret"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let readable = std::fs::read_dir(root.join("secret")).is_ok();
+        let (entries, warnings) = walk_local(&root, &AtomicBool::new(false));
+        std::fs::set_permissions(root.join("secret"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        if readable {
+            std::fs::remove_dir_all(&root).ok();
+            return;
+        }
+        assert!(
+            warnings.iter().any(|w| w.contains("secret")),
+            "읽지 못한 폴더가 경고에 남는다: {warnings:?}"
+        );
+        let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+        assert!(rels.contains(&"vis.txt"), "읽을 수 있는 항목은 그대로: {rels:?}");
         std::fs::remove_dir_all(&root).ok();
     }
 }

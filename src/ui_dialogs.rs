@@ -2493,20 +2493,20 @@ fn draw_server_edit(
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
     let title_name = if st.is_new { "Add Server" } else { "Server" };
+    // 처음 보는 호스트키를 확인하는 중에는 그 두 키만 보여 준다.
+    let keys: &[(&str, &str)] = if st.pending_trust.is_some() {
+        &[("y", "trust"), ("n", "cancel")]
+    } else {
+        &[
+            ("Up/Down", "field"),
+            ("Enter", "edit"),
+            ("s", "save"),
+            ("t", "test"),
+            ("Esc", "close"),
+        ]
+    };
     frame.render_widget(
-        frame_block(
-            app,
-            &popup_title(
-                title_name,
-                &[
-                    ("Up/Down", "field"),
-                    ("Enter", "edit"),
-                    ("s", "save"),
-                    ("t", "test"),
-                    ("Esc", "close"),
-                ],
-            ),
-        ),
+        frame_block(app, &popup_title(title_name, keys)),
         rect,
     );
     let inner = inner_of(rect);
@@ -2875,7 +2875,10 @@ fn draw_compare(
         return;
     }
     let width = inner.width as usize;
-    let body_h = inner.height.saturating_sub(2).max(1) as usize;
+    // 경고가 있으면 마지막 줄 위에 한 줄을 따로 써서 비교가 불완전함을 알린다.
+    let warn_line = !st.result.warnings.is_empty();
+    let rows_sub = if warn_line { 3 } else { 2 };
+    let body_h = inner.height.saturating_sub(rows_sub).max(1) as usize;
     let off = st.sel.saturating_sub(body_h.saturating_sub(1));
     let mut lines: Vec<Line> = Vec::new();
     for (i, row) in st.result.rows.iter().enumerate().skip(off).take(body_h) {
@@ -2937,6 +2940,21 @@ fn draw_compare(
         if st.result.rows.is_empty() { 0 } else { st.sel + 1 },
         st.result.rows.len()
     );
+    if warn_line {
+        let warn_text = format!(
+            " ! {} folder(s) could not be read — this compare is incomplete: {} ",
+            st.result.warnings.len(),
+            st.result.warnings[0]
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                trunc(&warn_text, width),
+                Style::default().fg(Color::LightYellow),
+            ))
+            .style(popup_style(app)),
+            Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+        );
+    }
     frame.render_widget(
         Paragraph::new(Span::styled(
             trunc(&foot, width),

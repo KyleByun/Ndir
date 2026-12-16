@@ -1644,6 +1644,25 @@ impl App {
         if st.testing {
             return Some(Modal::ServerEdit(st));
         }
+        // 처음 보는 호스트키 — 지문을 확인했으면 y, 아니면 n/Esc.
+        if let Some(fp) = st.pending_trust.clone() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    st.pending_trust = None;
+                    st.def.host_key = Some(fp);
+                    st.testing = true;
+                    st.status = "Testing connection...".to_string();
+                    self.start_probe(st.def.clone(), st.password.clone());
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    st.pending_trust = None;
+                    st.pending_save = false;
+                    st.status = "Host key not trusted".to_string();
+                }
+                _ => {}
+            }
+            return Some(Modal::ServerEdit(st));
+        }
         if st.editing {
             match key.code {
                 KeyCode::Esc => {

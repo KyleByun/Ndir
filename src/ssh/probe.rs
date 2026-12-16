@@ -9,21 +9,25 @@ use crate::servers::ServerDef;
 
 /// 서버 정의로 연결·인증·SFTP 목록을 확인하고 한 줄 결과를 돌려준다.
 ///
-/// `accept_new_host` 가 true 면 처음 보는 호스트키도 받아들이고 지문을 결과에 담는다
-/// (등록·저장 시점에만 true — 이후 연결은 저장된 지문을 강제한다).
-pub fn probe_server(
-    def: &ServerDef,
-    cred: &Credentials,
-    accept_new_host: bool,
-    timeout_ms: u64,
-) -> ProbeOutcome {
+/// 처음 보는 호스트키면 인증 전에 멈추고 `trust_needed=true` 와 지문을 돌려준다 —
+/// 호출자가 사용자에게 지문을 보여 주고 신뢰를 확인한 뒤 `def.host_key` 를 채워 다시 부른다.
+pub fn probe_server(def: &ServerDef, cred: &Credentials, timeout_ms: u64) -> ProbeOutcome {
     let target = Target::from_def(def, if def.port == 0 { 22 } else { def.port });
     let started = Instant::now();
-    let conn = match Connection::open(&target, cred, accept_new_host, timeout_ms) {
+    let conn = match Connection::open(&target, cred, timeout_ms) {
         Ok(c) => c,
+        Err(SshError::HostKeyUnknown(fp)) => {
+            return ProbeOutcome {
+                ok: false,
+                trust_needed: true,
+                message: format!("unknown host key {fp}"),
+                fingerprint: Some(fp),
+            }
+        }
         Err(e) => {
             return ProbeOutcome {
                 ok: false,
+                trust_needed: false,
                 message: e.to_string(),
                 fingerprint: None,
             }
@@ -36,6 +40,7 @@ pub fn probe_server(
     match check {
         Ok(home) => ProbeOutcome {
             ok: true,
+            trust_needed: false,
             message: format!(
                 "OK  {}@{}:{}  home {}  {}ms",
                 target.user, target.host, target.port, home, elapsed
@@ -44,6 +49,7 @@ pub fn probe_server(
         },
         Err(e) => ProbeOutcome {
             ok: false,
+            trust_needed: false,
             message: e.to_string(),
             fingerprint: Some(fingerprint),
         },

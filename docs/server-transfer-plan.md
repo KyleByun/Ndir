@@ -291,3 +291,16 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 4. Deep compare(양쪽 SHA-256).
 5. Windows DPAPI 저장(현재는 Linux 와 같은 AES 볼트).
 6. 원격 세션 유휴 재연결(연결이 끊기면 다음 작업이 실패로 보고된다).
+
+## 15. C4 리뷰 지적 반영 (2026-12-16)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 이어받기가 다른 내용의 part 를 정상 파일로 확정 | 이어받기 전에 `part_matches_source` 가 part 앞 `offset` 바이트를 로컬 원본의 같은 구간과 스트리밍 비교한다. 다르면 part 를 버리고 0부터 다시 보낸다. 회귀 테스트: 같은 원본 이어받기(`0123456789`), 다른 내용 part, 같은 size/mtime 의 다른 원본, `part_matches_source` 단위 |
+| 2 | 확인되지 않은 호스트키로 인증부터 수행 | `accept_new` 를 없앴다. 처음 보는 호스트키는 `HostKeyUnknown(지문)` 으로 **핸드셰이크 단계에서** 끝나고 `authenticate` 는 호출되지 않는다. 편집 팝업은 지문을 보여 주고 `y`(신뢰, 지문 저장 후 재시도)/`n`, Alt-N 흐름은 Yes/No 확인 창(`ConfirmAction::TrustHostKey`) → 지문을 servers.json 에 저장하고 다시 연결. 테스트: 미지의 키는 인증 전에 멈춤(틀린 키도 같은 결과), 신뢰 후 연결, Alt-N 신뢰/거부 두 흐름, 서버 목록 거부 시 미저장 |
+| 3 | 교체 실패 후 복원 실패를 숨김 | `replace_three_step` 이 복원 결과를 확인한다. 복원 성공은 "the old file was restored", 복원 실패는 백업 경로를 담아 "restoring the old file failed … kept at <backup>" 로 알리고 백업을 지우지 않는다. `posix_rename` 이 Err 면(지원하는데 실패) 3단계로 내려가지 않고 오류를 그대로 보고. 테스트: 복원 성공/복원 실패(백업 경로·파일 보존) |
+| 4 | 비교 중 읽지 못한 하위 폴더를 조용히 뺌 | `walk_local`/`walk_remote` 가 `(entries, warnings)` 를 돌려주고 경로·이유를 모은다. `CompareResult.warnings` → compare 창 노란 줄("this compare is incomplete"), 업로드 요약과 결과 창에 건수·경로 표시. 테스트: 로컬/원격 권한 오류 경고, 요약·Info 전달 |
+| 5 | 0바이트 파일 업로드 실패 | 0바이트 원본은 빈 part 를 실제로 만들어(`create_empty_part`) 교체한다. 신규/기존 파일 덮어쓰기 테스트 |
+| 6 | 마지막 파일 취소가 실패로 표시 | `UploadErr::{Cancelled, Failed}` 로 구분, 쓰기 루프의 취소는 `Cancelled` 로 전파되어 `Upload cancelled: … failed` 와 기존 오류·건수를 함께 보고. 테스트: 취소-전-시작, 첫 파일 실패 후 둘째 파일 취소, `upload_file` 직접 취소 |
+
+검증: `cargo test --locked` 206 passed(위 신규 테스트 포함), linux·windows-gnu·linux-musl `cargo check` 경고 0.

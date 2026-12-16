@@ -72,6 +72,8 @@ pub struct ServerEditState {
     pub testing: bool,
     /// 테스트가 성공하면 저장까지 할지(저장 키로 시작했는지).
     pub pending_save: bool,
+    /// 처음 본 호스트키의 지문 — 사용자가 `y` 로 신뢰를 확인하면 `def.host_key` 에 넣는다.
+    pub pending_trust: Option<String>,
     /// 새로 추가하는 서버인지(아니면 기존 서버 편집).
     pub is_new: bool,
     /// 편집 전 이름(기존 서버를 찾아 교체할 때 쓴다).
@@ -91,6 +93,7 @@ impl ServerEditState {
             status: String::new(),
             testing: false,
             pending_save: false,
+            pending_trust: None,
             is_new,
             original_name,
         }
@@ -215,6 +218,8 @@ fn on_off(v: bool) -> String {
 /// 백그라운드 연결 테스트 결과.
 pub struct ProbeOutcome {
     pub ok: bool,
+    /// 처음 보는 호스트키라 인증 전에 멈췄다 — 지문을 사용자에게 확인받아야 한다.
+    pub trust_needed: bool,
     pub message: String,
     pub fingerprint: Option<String>,
 }

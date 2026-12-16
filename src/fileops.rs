@@ -352,6 +352,22 @@ impl App {
                     self.status = format!("Deleted: {name}");
                 }
             }
+            ConfirmAction::TrustHostKey { name, fingerprint } => {
+                // 사용자가 지문을 확인했다 — 서버에 지문을 저장하고 같은 서버로 다시 연결한다.
+                let mut list = crate::servers::load();
+                if let Some(slot) = list.iter_mut().find(|s| s.name == name) {
+                    slot.host_key = Some(fingerprint.clone());
+                    let _ = crate::servers::save(&list);
+                }
+                self.return_modal = None;
+                self.modal = Modal::None;
+                if let Some(flow) = self.flow.as_mut() {
+                    if let Some(def) = flow.server.as_mut() {
+                        def.host_key = Some(fingerprint);
+                    }
+                }
+                self.retry_remote_connect();
+            }
             ConfirmAction::Quit => {
                 self.should_quit = true;
             }
