@@ -176,7 +176,15 @@ impl App {
                     &root,
                     &info.drives,
                 ));
-                self.remote_list(&root);
+                // 처음 목록은 기준 폴더 노드(root)에 연결한다.
+                let (node, path) = match &self.modal {
+                    Modal::RemotePick(st) => {
+                        let node = st.tree.root_node();
+                        (node, st.tree.nodes[node].path.clone())
+                    }
+                    _ => (0, root.clone()),
+                };
+                self.remote_list(node, &path);
             }
             RemoteEvent::Connected(Err(crate::ssh::SshError::HostKeyUnknown(fp))) => {
                 // 인증 전에 멈췄다 — 지문을 보여 주고 사용자가 신뢰를 확인해야 다시 연결한다.
@@ -230,15 +238,15 @@ impl App {
                     }
                 }
             }
-            RemoteEvent::Listed { id, path, result } => {
+            RemoteEvent::Listed { id, result } => {
                 if let Modal::RemotePick(st) = &mut self.modal {
-                    if st.pending_list.as_ref().is_some_and(|(pid, _)| *pid == id) {
-                        st.pending_list = None;
+                    if st.pending_list.as_ref().is_some_and(|(pid, _, _)| *pid == id) {
+                        let (_, node, _) = st.pending_list.take().unwrap();
                         st.busy = false;
                         match result {
-                            Ok(entries) => st.tree.set_children(&path, &entries[..]),
+                            Ok(entries) => st.tree.set_children(node, &entries[..]),
                             Err(e) => {
-                                st.tree.mark_failed(&path);
+                                st.tree.mark_failed(node);
                                 st.status = e.to_string();
                             }
                         }
@@ -246,7 +254,7 @@ impl App {
                 }
             }
             RemoteEvent::Op(result) => {
-                let mut refresh: Option<String> = None;
+                let mut refresh: Option<(usize, String)> = None;
                 if let Modal::RemotePick(st) = &mut self.modal {
                     st.busy = false;
                     match result {
@@ -260,18 +268,21 @@ impl App {
                         }
                     }
                 }
-                if let Some(path) = refresh {
-                    self.remote_list(&path);
+                if let Some((node, path)) = refresh {
+                    self.remote_list(node, &path);
                 }
             }
         }
     }
 
     /// 키 처리 중에 부르는 목록 요청(창 상태는 호출자가 들고 있다).
-    pub fn remote_send_list(&mut self, st: &mut RemotePickState, path: &str) {
+    ///
+    /// 응답을 받을 노드 번호를 함께 보관한다 — 같은 경로라도 드라이브 행과 하위 폴더 행이
+    /// 따로 있으므로 경로로 다시 찾으면 엉뚱한 노드에 쌓인다.
+    pub fn remote_send_list(&mut self, st: &mut RemotePickState, node: usize, path: &str) {
         let id = st.next_id;
         st.next_id += 1;
-        st.pending_list = Some((id, path.to_string()));
+        st.pending_list = Some((id, node, path.to_string()));
         st.busy = true;
         if let Some(session) = self.remote.as_ref() {
             session.list(id, path);
@@ -286,9 +297,11 @@ impl App {
                     st.status = "Invalid folder name".to_string();
                     return;
                 }
-                let base = st.tree.selected_path().unwrap_or_else(|| st.root.clone());
+                // 목록을 다시 읽을 노드는 지금 선택한 노드(없으면 기준 폴더 노드).
+                let node = st.tree.selected_id().unwrap_or_else(|| st.tree.root_node());
+                let base = st.tree.nodes[node].path.clone();
                 let path = prompt_target(&base, &text);
-                st.refresh_path = Some(base);
+                st.refresh_path = Some((node, base));
                 st.status = format!("Creating {path}…");
                 st.busy = true;
                 if let Some(session) = self.remote.as_ref() {
@@ -305,7 +318,13 @@ impl App {
                 if to == from {
                     return;
                 }
-                st.refresh_path = Some(parent);
+                // 이름이 바뀐 폴더의 부모 노드를 다시 읽는다.
+                let node = st
+                    .tree
+                    .selected_id()
+                    .and_then(|id| st.tree.parent_id(id))
+                    .unwrap_or_else(|| st.tree.root_node());
+                st.refresh_path = Some((node, parent));
                 st.status = format!("Renaming to {text}…");
                 st.busy = true;
                 if let Some(session) = self.remote.as_ref() {
@@ -316,12 +335,12 @@ impl App {
     }
 
     /// 원격 폴더 목록을 요청한다(결과는 `poll_remote` 가 채운다).
-    pub fn remote_list(&mut self, path: &str) {
+    pub fn remote_list(&mut self, node: usize, path: &str) {
         let id = match &mut self.modal {
             Modal::RemotePick(st) => {
                 let id = st.next_id;
                 st.next_id += 1;
-                st.pending_list = Some((id, path.to_string()));
+                st.pending_list = Some((id, node, path.to_string()));
                 st.busy = true;
                 id
             }

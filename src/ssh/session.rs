@@ -26,7 +26,6 @@ pub enum RemoteEvent {
     Connected(Result<RemoteInfo, SshError>),
     Listed {
         id: u64,
-        path: String,
         result: Result<Vec<RemoteEntry>, SshError>,
     },
     /// 생성·이름 변경·삭제 결과(성공 시 한 줄 설명).
@@ -124,7 +123,7 @@ fn worker(auth: UploadAuth, crx: Receiver<RemoteCmd>, etx: Sender<RemoteEvent>) 
             RemoteCmd::Close => break,
             RemoteCmd::List { id, path } => {
                 let result = conn.block_on(sftp::list_dir(&sftp, &path, true));
-                let _ = etx.send(RemoteEvent::Listed { id, path, result });
+                let _ = etx.send(RemoteEvent::Listed { id, result });
             }
             RemoteCmd::Mkdir { path } => {
                 let result = conn

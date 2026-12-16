@@ -401,3 +401,11 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 | 2 | 누락이 6개 이상이면 앞 5개만 보이고 전부 누락이면 한 줄 상태로 잘림 | `summarize` 가 실패·경고를 자르지 않고 전부 `TaskMsg::Info`(스크롤 가능한 상세 창)로 보낸다 — `Failed (N):` 머리줄 + 전 항목. 전부 누락이면 한 줄 상태 대신 `Nothing to upload` 상세 창을 고르기 창 위에 띄운다(`open_message_over`, Esc 로 복귀). 테스트: `upload_reports_every_missing_file_not_just_five`(7개), `alt_n_all_missing_files_open_the_detail_window`(6개 전부 누락) |
 
 검증: `cargo test --locked` 245 passed, 3타깃 `cargo check` 경고 0.
+
+## 24. C14 리뷰 지적 반영 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 최상위 드라이브 행(`/mnt/a`)이 같은 경로의 하위 폴더 노드로 덮여 이름·깊이가 망가짐 | 목록 응답을 **요청한 노드 번호**로 연결한다. `RemoteTree::expand()`·`cycle_drive()` 가 `(노드 번호, 경로)` 를 돌려주고, `RemotePickState.pending_list`·`refresh_path` 가 노드 번호를 함께 보관한다. `set_children(node_id, …)`·`mark_failed(node_id)` 는 경로 조회 대신 그 노드만 다루며, 자식 재사용은 **그 노드의 이전 자식 중 같은 경로**로만 한다(전역 경로 조회 제거). `RemoteTree.root_id` 로 기준 폴더/`reset` 노드를 알고, `parent_id()` 로 삭제·이름 변경 뒤 다시 읽을 부모 노드를 찾는다. `RemoteEvent::Listed` 의 `path` 필드는 더 이상 쓰이지 않아 제거. 테스트: `remote_tree_keeps_drive_rows_separate_from_child_rows`(드라이브 3개 + `/mnt` 펼침 → 드라이브 행 이름·깊이 유지, 하위 `a` 는 별도 노드 depth 2, F3 순환 확인) |
+
+검증: `cargo test --locked` 246 passed, 3타깃 `cargo check` 경고 0.

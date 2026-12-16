@@ -1420,7 +1420,14 @@ impl App {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     st.confirm = None;
-                    st.refresh_path = Some(crate::remote_flow::parent_of(&path));
+                    // 삭제한 폴더의 부모 노드를 다시 읽는다(같은 경로의 드라이브 행과 구분).
+                    let parent = crate::remote_flow::parent_of(&path);
+                    let node = st
+                        .tree
+                        .selected_id()
+                        .and_then(|id| st.tree.parent_id(id))
+                        .unwrap_or_else(|| st.tree.root_node());
+                    st.refresh_path = Some((node, parent));
                     st.status = format!("Deleting {}…", crate::remote_flow::name_of(&path));
                     st.busy = true;
                     if let Some(session) = self.remote.as_ref() {
@@ -1512,8 +1519,8 @@ impl App {
             }
             KeyCode::Left => st.tree.collapse(),
             KeyCode::Right => {
-                if let Some(path) = st.tree.expand() {
-                    self.remote_send_list(&mut st, &path);
+                if let Some((node, path)) = st.tree.expand() {
+                    self.remote_send_list(&mut st, node, &path);
                 }
             }
             KeyCode::Enter => {
@@ -1528,12 +1535,14 @@ impl App {
                 // 다시 읽기 — 지금 위치(없으면 기준 폴더)에서 트리를 새로 만든다. 드라이브 목록은 유지.
                 let cur = st.tree.selected_path().unwrap_or_else(|| st.root.clone());
                 st.tree.reset(&cur);
-                self.remote_send_list(&mut st, &cur);
+                let node = st.tree.root_node();
+                let path = st.tree.nodes[node].path.clone();
+                self.remote_send_list(&mut st, node, &path);
             }
             KeyCode::F(3) => {
                 // 다음 드라이브/볼륨으로 — 아직 안 읽은 드라이브면 목록을 요청한다.
-                if let Some(path) = st.tree.cycle_drive() {
-                    self.remote_send_list(&mut st, &path);
+                if let Some((node, path)) = st.tree.cycle_drive() {
+                    self.remote_send_list(&mut st, node, &path);
                 } else if st.tree.drives_len() >= 2 {
                     st.status = format!(
                         "Drive: {}",
