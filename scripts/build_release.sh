@@ -17,6 +17,10 @@ num=$(echo "$version" | cut -d. -f3)
 epoch=$(date +%s)
 export NDIR_BUILD_NUM="$num"
 export NDIR_BUILD_EPOCH="$epoch"
+# russh(ring) 은 C 코드를 cc-rs 로 빌드한다 — musl 타깃에도 C 컴파일러가 필요하므로
+# 호스트 cc 를 지정한다(정적 링크는 링커가 musl 타깃으로 처리).
+export CC_x86_64_unknown_linux_musl="${CC_x86_64_unknown_linux_musl:-cc}"
+export AR_x86_64_unknown_linux_musl="${AR_x86_64_unknown_linux_musl:-ar}"
 printf 'version: %s (all targets)\n' "$version"
 
 # cargo 실패를 삼키지 않는다 — `| tail` 은 종료 코드를 tail 것으로 바꾸므로 쓰지 않는다.

@@ -1,0 +1,471 @@
+//! 로컬 폴더와 원격 폴더의 비교(compare).
+//!
+//! 양쪽 트리를 상대 경로 기준으로 합쳐 상태를 분류한다. 비교는 상태만 계산하고,
+//! 실제 전송은 `transfer` 가 한다.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use russh_sftp::client::SftpSession;
+
+use super::sftp;
+use super::SshError;
+
+/// 두 시각이 이 이상 차이 나야 "더 새롭다" 로 본다(1~2초 오차 허용).
+pub const MTIME_TOLERANCE_SECS: u64 = 2;
+
+/// 비교 결과 상태.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareState {
+    Same,
+    LocalOnly,
+    RemoteOnly,
+    LocalNewer,
+    RemoteNewer,
+    SizeDiffers,
+    TypeDiffers,
+}
+
+impl CompareState {
+    /// 목록에 찍는 한 글자 표시.
+    pub fn mark(self) -> &'static str {
+        match self {
+            CompareState::Same => "=",
+            CompareState::LocalOnly => "+",
+            CompareState::RemoteOnly => "-",
+            CompareState::LocalNewer => "L",
+            CompareState::RemoteNewer => "R",
+            CompareState::SizeDiffers => "≠",
+            CompareState::TypeDiffers => "!",
+        }
+    }
+
+    /// 업로드해야 할 변경인지(로컬이 있거나 내용이 다른 상태).
+    pub fn is_change(self) -> bool {
+        matches!(
+            self,
+            CompareState::LocalOnly
+                | CompareState::LocalNewer
+                | CompareState::SizeDiffers
+                | CompareState::TypeDiffers
+        )
+    }
+}
+
+/// 로컬/원격 트리의 한 항목(상대 경로, `/` 구분).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub rel: String,
+    pub size: u64,
+    pub mtime: Option<u64>,
+    pub is_dir: bool,
+}
+
+/// 비교 결과 한 줄.
+#[derive(Clone, Debug)]
+pub struct CompareRow {
+    pub rel: String,
+    pub state: CompareState,
+    pub local: Option<TreeEntry>,
+    pub remote: Option<TreeEntry>,
+}
+
+/// 비교 전체 결과.
+#[derive(Clone, Debug, Default)]
+pub struct CompareResult {
+    pub rows: Vec<CompareRow>,
+    /// 변경(업로드 대상 후보) 수.
+    pub changed: usize,
+    pub same: usize,
+    pub remote_only: usize,
+}
+
+/// 복사 범위 — 변경된 것만, 또는 모든 로컬 파일.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadScope {
+    Changed,
+    All,
+}
+
+/// 전송할 파일 하나.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadFile {
+    pub rel: String,
+    pub size: u64,
+    pub mtime: Option<u64>,
+}
+
+impl CompareResult {
+    /// 이 비교 결과에서 전송 목록과 만들 폴더 목록을 뽑는다.
+    pub fn upload_plan(&self, scope: UploadScope) -> (Vec<UploadFile>, Vec<String>) {
+        let mut files: Vec<UploadFile> = Vec::new();
+        let mut dirs: Vec<String> = Vec::new();
+        for row in &self.rows {
+            let Some(local) = &row.local else { continue };
+            if local.is_dir {
+                // 바뀐 범위에서 새로 생긴 폴더(LocalOnly)와 모든 폴더(All)를 만든다.
+                if scope == UploadScope::All || row.state == CompareState::LocalOnly {
+                    dirs.push(row.rel.clone());
+                }
+                continue;
+            }
+            let take = match scope {
+                UploadScope::All => true,
+                UploadScope::Changed => {
+                    row.state.is_change() && row.state != CompareState::TypeDiffers
+                }
+            };
+            if take {
+                files.push(UploadFile {
+                    rel: row.rel.clone(),
+                    size: local.size,
+                    mtime: local.mtime,
+                });
+            }
+        }
+        // 바뀐 것만 보낼 때는 파일이 있는 폴더도 만들어야 한다.
+        if scope == UploadScope::Changed {
+            for f in &files {
+                for parent in parent_dirs(&f.rel) {
+                    if !dirs.contains(&parent) {
+                        dirs.push(parent);
+                    }
+                }
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        (files, dirs)
+    }
+}
+
+/// `a/b/c.txt` → `["a", "a/b"]`.
+fn parent_dirs(rel: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        if !cur.is_empty() {
+            cur.push('/');
+        }
+        cur.push_str(part);
+        out.push(cur.clone());
+    }
+    out
+}
+
+/// 로컬 트리(상대 경로 목록). 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다.
+pub fn walk_local(root: &Path, cancel: &AtomicBool) -> Vec<TreeEntry> {
+    let mut out = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let abs = if rel.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&rel)
+        };
+        let Ok(rd) = std::fs::read_dir(&abs) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let child_rel = if rel.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel.join(&name)
+            };
+            let Ok(link_md) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let is_link = link_md.file_type().is_symlink();
+            let md = if is_link {
+                std::fs::metadata(entry.path()).unwrap_or(link_md)
+            } else {
+                link_md
+            };
+            let rel_posix = child_rel.to_string_lossy().replace('\\', "/");
+            if md.is_dir() {
+                if is_link {
+                    continue;
+                }
+                out.push(TreeEntry {
+                    rel: rel_posix,
+                    size: 0,
+                    mtime: mtime_secs(&md),
+                    is_dir: true,
+                });
+                stack.push(child_rel);
+            } else {
+                out.push(TreeEntry {
+                    rel: rel_posix,
+                    size: md.len(),
+                    mtime: mtime_secs(&md),
+                    is_dir: false,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    out
+}
+
+/// 파일의 수정 시각(유닉스 초).
+fn mtime_secs(md: &std::fs::Metadata) -> Option<u64> {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+}
+
+/// 원격 트리(상대 경로 목록). 숨김 파일과 전송 임시 파일(`.ndir-part` 등)은 뺀다.
+pub async fn walk_remote(
+    sftp: &SftpSession,
+    root: &str,
+    cancel: &AtomicBool,
+) -> Result<Vec<TreeEntry>, SshError> {
+    let mut out = Vec::new();
+    let mut stack: Vec<String> = vec![String::new()];
+    let mut root_checked = false;
+    while let Some(rel) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let dir = if rel.is_empty() {
+            root.to_string()
+        } else {
+            super::remote_join(root, &rel)
+        };
+        // 기준 폴더가 아직 없으면 빈 트리로 본다(처음 올리는 경우).
+        if rel.is_empty() {
+            match sftp::metadata(sftp, root).await {
+                Ok(None) => return Ok(Vec::new()),
+                Ok(Some(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let entries = match sftp::list_dir(sftp, &dir, true).await {
+            Ok(e) => {
+                root_checked = true;
+                e
+            }
+            Err(e) => {
+                if rel.is_empty() && !root_checked {
+                    return Err(e);
+                }
+                continue;
+            }
+        };
+        for entry in entries {
+            if sftp::is_temp_name(&entry.name) {
+                continue;
+            }
+            let child_rel = if rel.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{rel}/{}", entry.name)
+            };
+            if entry.is_dir && !entry.is_symlink {
+                out.push(TreeEntry {
+                    rel: child_rel.clone(),
+                    size: 0,
+                    mtime: entry.mtime,
+                    is_dir: true,
+                });
+                stack.push(child_rel);
+            } else if !entry.is_dir {
+                out.push(TreeEntry {
+                    rel: child_rel,
+                    size: entry.size,
+                    mtime: entry.mtime,
+                    is_dir: false,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(out)
+}
+
+/// 선택한 최상위 이름들만 남긴다(Alt-N 으로 일부 항목만 고른 경우).
+pub fn filter_top_names(entries: Vec<TreeEntry>, names: &[String]) -> Vec<TreeEntry> {
+    entries
+        .into_iter()
+        .filter(|e| {
+            let top = e.rel.split('/').next().unwrap_or("");
+            names.iter().any(|n| n == top)
+        })
+        .collect()
+}
+
+/// 두 트리를 합쳐 상태를 분류한다(경로 순 정렬).
+pub fn compare_trees(local: &[TreeEntry], remote: &[TreeEntry]) -> CompareResult {
+    let mut map: BTreeMap<String, (Option<&TreeEntry>, Option<&TreeEntry>)> = BTreeMap::new();
+    for l in local {
+        map.entry(l.rel.clone()).or_default().0 = Some(l);
+    }
+    for r in remote {
+        map.entry(r.rel.clone()).or_default().1 = Some(r);
+    }
+    let mut result = CompareResult::default();
+    for (rel, (l, r)) in map {
+        let state = classify(l, r);
+        match state {
+            CompareState::Same => result.same += 1,
+            CompareState::RemoteOnly => result.remote_only += 1,
+            s if s.is_change() => result.changed += 1,
+            _ => {}
+        }
+        result.rows.push(CompareRow {
+            rel,
+            state,
+            local: l.cloned(),
+            remote: r.cloned(),
+        });
+    }
+    result
+}
+
+/// 한 항목의 상태 판정.
+fn classify(local: Option<&TreeEntry>, remote: Option<&TreeEntry>) -> CompareState {
+    match (local, remote) {
+        (Some(_), None) => CompareState::LocalOnly,
+        (None, Some(_)) => CompareState::RemoteOnly,
+        (Some(l), Some(r)) => {
+            if l.is_dir != r.is_dir {
+                return CompareState::TypeDiffers;
+            }
+            if l.is_dir {
+                return CompareState::Same;
+            }
+            if l.size != r.size {
+                return CompareState::SizeDiffers;
+            }
+            match (l.mtime, r.mtime) {
+                (Some(lt), Some(rt)) if lt > rt.saturating_add(MTIME_TOLERANCE_SECS) => {
+                    CompareState::LocalNewer
+                }
+                (Some(lt), Some(rt)) if rt > lt.saturating_add(MTIME_TOLERANCE_SECS) => {
+                    CompareState::RemoteNewer
+                }
+                _ => CompareState::Same,
+            }
+        }
+        (None, None) => CompareState::Same,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(rel: &str, size: u64, mtime: u64) -> TreeEntry {
+        TreeEntry {
+            rel: rel.to_string(),
+            size,
+            mtime: Some(mtime),
+            is_dir: false,
+        }
+    }
+
+    fn dir(rel: &str) -> TreeEntry {
+        TreeEntry {
+            rel: rel.to_string(),
+            size: 0,
+            mtime: None,
+            is_dir: true,
+        }
+    }
+
+    #[test]
+    fn classifies_each_state() {
+        let local = vec![
+            file("same.txt", 10, 100),
+            file("newer.txt", 10, 200),
+            file("older.txt", 10, 100),
+            file("size.txt", 11, 100),
+            file("only_local.txt", 1, 100),
+            dir("adir"),
+        ];
+        let remote = vec![
+            file("same.txt", 10, 101), // 1초 차이는 같은 것으로 본다
+            file("newer.txt", 10, 100),
+            file("older.txt", 10, 200),
+            file("size.txt", 10, 100),
+            file("only_remote.txt", 2, 100),
+            dir("adir"),
+        ];
+        let res = compare_trees(&local, &remote);
+        let get = |rel: &str| {
+            res.rows
+                .iter()
+                .find(|r| r.rel == rel)
+                .map(|r| r.state)
+                .unwrap()
+        };
+        assert_eq!(get("same.txt"), CompareState::Same);
+        assert_eq!(get("newer.txt"), CompareState::LocalNewer);
+        assert_eq!(get("older.txt"), CompareState::RemoteNewer);
+        assert_eq!(get("size.txt"), CompareState::SizeDiffers);
+        assert_eq!(get("only_local.txt"), CompareState::LocalOnly);
+        assert_eq!(get("only_remote.txt"), CompareState::RemoteOnly);
+        assert_eq!(get("adir"), CompareState::Same);
+        assert_eq!(res.changed, 3, "newer/size/only_local");
+        assert_eq!(res.remote_only, 1);
+        assert_eq!(res.same, 2, "same.txt 와 adir");
+    }
+
+    #[test]
+    fn type_mismatch_is_reported() {
+        let local = vec![file("x", 5, 100)];
+        let remote = vec![dir("x")];
+        let res = compare_trees(&local, &remote);
+        assert_eq!(res.rows[0].state, CompareState::TypeDiffers);
+    }
+
+    #[test]
+    fn upload_plan_changed_only_picks_changes_and_parent_dirs() {
+        let local = vec![
+            dir("sub"),
+            file("sub/changed.txt", 5, 300),
+            file("sub/same.txt", 5, 100),
+            file("top.txt", 5, 100),
+        ];
+        let remote = vec![
+            dir("sub"),
+            file("sub/changed.txt", 5, 100),
+            file("sub/same.txt", 5, 100),
+            file("top.txt", 5, 100),
+        ];
+        let res = compare_trees(&local, &remote);
+        let (files, dirs) = res.upload_plan(UploadScope::Changed);
+        let names: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(names, vec!["sub/changed.txt"]);
+        assert!(dirs.contains(&"sub".to_string()), "부모 폴더를 만든다");
+        let (all_files, all_dirs) = res.upload_plan(UploadScope::All);
+        assert_eq!(all_files.len(), 3, "모두 보낼 때는 모든 로컬 파일");
+        assert!(all_dirs.contains(&"sub".to_string()));
+        assert!(!all_dirs.contains(&"top.txt".to_string()));
+    }
+
+    #[test]
+    fn walk_local_lists_relative_paths() {
+        let root = std::env::temp_dir().join(format!("ndir_cmpwalk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/c.txt"), b"xyz").unwrap();
+        std::fs::write(root.join("top.txt"), b"12345").unwrap();
+        let entries = walk_local(&root, &AtomicBool::new(false));
+        let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+        assert_eq!(rels, vec!["a", "a/b", "a/b/c.txt", "top.txt"]);
+        let top = entries.iter().find(|e| e.rel == "top.txt").unwrap();
+        assert_eq!(top.size, 5);
+        assert!(top.mtime.is_some());
+        let b = entries.iter().find(|e| e.rel == "a/b").unwrap();
+        assert!(b.is_dir);
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

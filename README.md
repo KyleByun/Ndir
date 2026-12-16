@@ -249,6 +249,7 @@ ndir --help          # short key reference
 | `Ctrl+V` | view |
 | `F2` | view (fixed — cannot be reassigned) |
 | `Ctrl+F` | find files below this folder |
+| `Alt+N` | copy to a server (SFTP): pick server and folder, compare, upload |
 | `Alt+F` | find history — last 10 finds, `Enter` runs one again |
 | `Ctrl+Backspace` | previous directory |
 | `Ctrl+X` | quit |
@@ -398,6 +399,42 @@ well.
   works in every terminal; `Shift+F3` also works in terminals with the kitty keyboard
   protocol (Ghostty, kitty, WezTerm).
 
+### Servers (SFTP) — Alt-N
+
+Register a server once, then copy files or folders to it over SFTP.
+
+- `F12` > **Tools** > **Network servers** opens **Settings > Network**. The pane starts
+  with a `[ + Add server ]` button and below it the registered servers. `Enter` (or a
+  click) opens the server dialog: Name, Host, Port, User, Auth (`agent` / `key` /
+  `password`), Key file, Password, Save password, Remote dir. `s` saves — it connects
+  once first, records the host-key fingerprint and only saves when that test passed —
+  and `t` tests without saving. In the pane: `n` add, `e` edit, `d` delete, `t` test,
+  `i` imports the Host aliases of `~/.ssh/config`.
+- **`Alt-N`** starts a copy to a server from the file list: pick the server, type
+  user/password when the server uses password auth (skipped while the password is in the
+  vault), then pick the target folder in an NCD-style tree. Inside the tree `F6` rename,
+  `F7` mkdir, `F8` delete (with a `y/n` question), `F2` rescan, `.` hidden files, and
+  `Tab` moves to the `Target:` line where a path can be typed. `Enter` accepts the folder.
+  The current folder and the home folder cannot be renamed or deleted there.
+- Choosing the folder runs a **compare** first. Each row shows `=` same, `+` local only,
+  `L` local newer, `≠` size differs, `-` remote only, `R` remote newer, `!` type differs.
+  `c` uploads the changed files only, `a` uploads every local file, `Esc` goes back.
+  A single selected folder is compared and copied as `Target/<folder>`; several selected
+  items are compared by their names inside the current folder.
+- Every upload writes `.{name}.ndir-part` (plus `.ndir-part.meta` with the original size
+  and mtime) and only swaps it to the real name once the size checks out — the previous
+  file is never deleted first, so a failed or cancelled transfer leaves it untouched.
+  An interrupted upload keeps the part file and the next run resumes at that offset.
+  Overwrite conflicts ask first: Overwrite / Overwrite all / Skip / Skip all / Cancel.
+- Auth: ssh-agent, a private key (`~/.ssh/id_ed25519` by default), or a password.
+  Host keys are checked against `~/.ssh/known_hosts` and against the fingerprint saved
+  with the server; a changed fingerprint refuses to connect.
+- `servers.json` holds host/port/user/key file and the host-key fingerprint only.
+  Passwords are not stored unless **Save password** is on; then they are encrypted with
+  AES-256-GCM into `secrets.vault`, keyed by a random 32-byte `vault.key` (both 0600,
+  next to `config.json`). That protects the files, not the account — the key lives beside
+  the vault. Without it the password is kept in memory for the session only.
+
 ### Settings
 
 `Shift+F1` opens the settings dialog: display options, the color theme (24 slots,
@@ -432,6 +469,11 @@ Windows and macOS use the platform config directory.
   Find dialog's Name field works in Ghostty. Browsing is left untouched, and the mapping
   assumes a US layout. In the file list, `Shift+/` is handled directly as the Filter key
   (the plain `/` opens the command line).
+- SFTP transfers run one file at a time with pipelined writes (up to 16 requests in
+  flight, 32 KiB packets). Several files in parallel is not implemented yet; a single
+  large file already fills the link.
+- SFTP has no download direction yet (server to local) — upload, remote management and
+  compare are in; download is planned on the same engine.
 - Tested on Linux (Wayland, Ghostty). Windows and macOS are cross-checked by
   `cargo check` only — the code paths exist but are unverified in a real session.
 - A terminal font whose Hangul glyphs are exactly twice as wide as the Latin ones
@@ -726,6 +768,7 @@ ndir --help          # 간단한 키 안내
 | `Ctrl+V` | 보기 |
 | `F2` | 보기 (고정 — 다른 키로 바꿀 수 없음) |
 | `Ctrl+F` | 이 폴더 아래에서 파일 찾기 |
+| `Alt+N` | 서버(SFTP)로 복사: 서버·폴더 선택 → 비교 → 업로드 |
 | `Alt+F` | 찾기 기록 — 최근 10건, `Enter` 로 다시 실행 |
 | `Ctrl+Backspace` | 이전 디렉토리 |
 | `Ctrl+X` | 종료 |
@@ -832,6 +875,39 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   터미널에서 동작하고, `Shift+F3` 은 kitty 키보드 프로토콜을 쓰는 터미널(Ghostty,
   kitty, WezTerm)에서 동작합니다.
 
+### 서버(SFTP) — Alt-N
+
+서버를 한 번 등록해 두고 파일·폴더를 SFTP 로 복사합니다.
+
+- `F12` > **Tools** > **Network servers** 가 **Settings > Network** 탭을 엽니다. 맨 위에
+  `[ + Add server ]` 버튼이 있고 그 아래에 등록된 서버 목록이 있습니다. 항목을 `Enter`
+  (또는 클릭)하면 서버 편집 창이 열립니다: Name, Host, Port, User, Auth(`agent` / `key` /
+  `password`), Key file, Password, Save password, Remote dir. `s` 는 실제로 한 번 접속해
+  호스트키 지문을 기록하고 **연결이 성공했을 때만** 저장하며, `t` 는 저장 없이 테스트만
+  합니다. 목록에서 `n` 추가, `e` 편집, `d` 삭제, `t` 테스트, `i` 는 `~/.ssh/config` 의
+  Host 별칭을 가져옵니다.
+- 파일 목록에서 **`Alt-N`** 을 누르면 서버로 복사가 시작됩니다: 서버 선택 → 비밀번호
+  인증이면 id/pwd 입력(볼트에 비밀번호가 있으면 생략) → NCD 모양 트리에서 대상 폴더 선택.
+  트리 안에서 `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제(`y/n` 확인), `F2` 다시 읽기,
+  `.` 숨김, `Tab` 으로 `Target:` 입력줄에 경로를 직접 입력할 수 있고 `Enter` 로 폴더를
+  고릅니다. 현재 기준 폴더와 홈 폴더는 이름 변경·삭제할 수 없습니다.
+- 폴더를 고르면 **먼저 비교**합니다. 행마다 `=` 같음, `+` 로컬만, `L` 로컬이 새로움,
+  `≠` 크기 다름, `-` 원격만, `R` 원격이 새로움, `!` 종류 다름. `c` 는 변경된 파일만,
+  `a` 는 모든 로컬 파일을 올리고 `Esc` 는 돌아갑니다. 폴더 하나만 골랐으면 그 폴더를
+  `Target/<폴더>` 로 비교·복사하고, 여러 항목을 골랐으면 현재 폴더 안에서 고른 이름들만
+  비교합니다.
+- 전송은 `.{name}.ndir-part`(+ 원본 크기·시각을 적은 `.ndir-part.meta`)에 쓰고, 크기까지
+  확인된 뒤에만 실제 이름으로 바꿉니다. 기존 파일을 먼저 지우지 않으므로 실패·취소해도
+  원본은 그대로이고, 취소·끊김이 나면 part 파일이 남아 다음에 그 위치부터 이어받습니다.
+  덮어쓰기 충돌은 먼저 묻습니다: 덮어쓰기 / 모두 덮어쓰기 / 건너뛰기 / 모두 건너뛰기 / 취소.
+- 인증은 ssh-agent, 개인키(기본 `~/.ssh/id_ed25519`), 비밀번호를 지원합니다. 호스트키는
+  `~/.ssh/known_hosts` 와 서버에 저장된 지문으로 확인하며, 지문이 바뀌면 연결을 거부합니다.
+- `servers.json` 에는 호스트·포트·사용자·키 경로와 호스트키 지문만 저장합니다. 비밀번호는
+  **Save password** 를 켠 경우에만 AES-256-GCM 으로 암호화해 `secrets.vault` 에 넣고, 키는
+  32바이트 랜덤 `vault.key`(둘 다 0600, `config.json` 옆)입니다. 파일 유출은 막지만 같은
+  계정은 막지 못합니다 — 키가 볼트 옆에 있습니다. 켜지 않으면 비밀번호는 그 세션의 메모리에만
+  있습니다.
+
 ### 설정
 
 `Shift+F1` 설정 창에서 표시 옵션, 색상 테마(24개 항목 × 16색), 기능키, 글꼴 안내,
@@ -863,6 +939,10 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   Ghostty 에서도 찾기 창의 Name 칸에 `*.log` 를 입력할 수 있습니다. 목록 탐색 중에는
   아무것도 바꾸지 않으며, 변환은 US 배열을 가정합니다. 목록에서는 `Shift+/` 를 필터 키로
   직접 처리합니다(그냥 `/` 는 명령 입력창).
+- SFTP 전송은 파일 하나씩, 쓰기 요청을 파이프라인(최대 16개, 32 KiB 패킷)으로 보냅니다.
+  여러 파일을 동시에 보내는 병렬 전송은 아직 없지만 큰 파일 하나는 링크를 채웁니다.
+- SFTP 다운로드(서버 → 로컬)는 아직 없습니다. 업로드·원격 관리·compare 만 있고 다운로드는
+  같은 엔진으로 후속 예정입니다.
 - 실행 검증은 리눅스(Wayland, Ghostty)에서 했습니다. 윈도우와 macOS 는 `cargo check`
   로만 확인했으므로 실제 세션에서의 동작은 아직 검증되지 않았습니다.
 - 한글 글리프 폭이 라틴 글자 폭의 정확히 2배인 고정폭 글꼴(D2Coding 등)을 쓰면 칸이

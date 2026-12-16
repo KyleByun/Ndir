@@ -5,15 +5,17 @@ pub enum SettingsTab {
     Display,
     Colors,
     Hotkeys,
+    Network,
     Font,
     About,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::Display,
         SettingsTab::Colors,
         SettingsTab::Hotkeys,
+        SettingsTab::Network,
         SettingsTab::Font,
         SettingsTab::About,
     ];
@@ -23,9 +25,18 @@ impl SettingsTab {
             SettingsTab::Display => "Display",
             SettingsTab::Colors => "Colors",
             SettingsTab::Hotkeys => "Shortcut",
+            SettingsTab::Network => "Network",
             SettingsTab::Font => "Font",
             SettingsTab::About => "About",
         }
+    }
+
+    /// 탭 번호(대소문자/이름으로 찾을 때).
+    pub fn index(self) -> usize {
+        SettingsTab::ALL
+            .iter()
+            .position(|t| *t == self)
+            .unwrap_or(0)
     }
 }
 
@@ -310,6 +321,7 @@ pub enum SettingsPane {
     Content,
 }
 
+#[derive(Clone)]
 pub struct SettingsState {
     pub tab: usize,
     pub row: usize,
@@ -318,6 +330,8 @@ pub struct SettingsState {
     pub status: String,
     /// 상태 메시지를 언제까지 보여 줄지(지나면 안내문으로 돌아간다).
     pub status_until: Option<std::time::Instant>,
+    /// Network 탭에 보여 줄 서버 목록(servers.json 에서 읽어 둔 것).
+    pub servers: Vec<crate::servers::ServerDef>,
 }
 
 /// 설정 창 상태 메시지를 보여 주는 시간(초).
@@ -355,6 +369,16 @@ impl SettingsState {
             color_pick: None,
             status: String::new(),
             status_until: None,
+            servers: crate::servers::load(),
+        }
+    }
+
+    /// 디스크에서 서버 목록을 다시 읽는다.
+    pub fn reload_servers(&mut self) {
+        self.servers = crate::servers::load();
+        let len = self.servers.len() + 1;
+        if self.row >= len {
+            self.row = len - 1;
         }
     }
 
@@ -393,6 +417,8 @@ impl SettingsState {
             SettingsTab::Display => DisplayItem::ALL.len(),
             SettingsTab::Colors => ColorTarget::ALL.len(),
             SettingsTab::Hotkeys => HOTKEY_SLOTS,
+            // 0번 줄은 "Add server" 버튼, 그 아래가 서버 목록이다.
+            SettingsTab::Network => 1 + self.servers.len(),
             SettingsTab::Font => 0,
             SettingsTab::About => 0,
         }

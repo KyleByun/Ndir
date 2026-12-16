@@ -253,6 +253,11 @@ impl App {
             Modal::Find(st) => self.key_find(st, key),
             Modal::FindResults(st) => self.key_find_results(st, key),
             Modal::FindHistory(st) => self.key_find_history(st, key),
+            Modal::ServerEdit(st) => self.key_server_edit(st, key),
+            Modal::ServerPick(st) => self.key_server_pick(st, key),
+            Modal::ServerAuth(st) => self.key_server_auth(st, key),
+            Modal::RemotePick(st) => self.key_remote_pick(st, key),
+            Modal::Compare(st) => self.key_compare(st, key),
             Modal::Mcd(st) => self.key_mcd(st, key),
             Modal::Qcd(st) => self.key_qcd(st, key),
             Modal::Drives(st) => self.key_drives(st, key),
@@ -281,6 +286,9 @@ impl App {
                         self.open_find_history();
                     } else if c.eq_ignore_ascii_case(&'r') {
                         self.reload_view();
+                    } else if c.eq_ignore_ascii_case(&'n') {
+                        // Alt-N: 서버로 복사(네트워크 서버 선택).
+                        self.start_remote_upload();
                     }
                 }
             }
@@ -1255,9 +1263,28 @@ impl App {
                             return None;
                         }
                     }
+                    SettingsTab::Network => {
+                        // 0번 줄은 "Add server" 버튼, 그 아래가 서버 목록이다.
+                        if st.row == 0 {
+                            self.open_server_edit(crate::servers::ServerDef::blank(), true);
+                            return None;
+                        }
+                        if let Some(def) =
+                            st.row.checked_sub(1).and_then(|i| st.servers.get(i)).cloned()
+                        {
+                            self.open_server_edit(def, false);
+                            return None;
+                        }
+                    }
                     _ => {}
                 }
                 Some(Modal::Settings(st))
+            }
+            KeyCode::Char(_)
+                if st.pane == SettingsPane::Content
+                    && st.current_tab() == SettingsTab::Network =>
+            {
+                return self.network_tab_key(st, key);
             }
             KeyCode::Delete => {
                 if st.pane == SettingsPane::Content && st.current_tab() == SettingsTab::Hotkeys {
@@ -1273,6 +1300,405 @@ impl App {
             }
             _ => Some(Modal::Settings(st)),
         }
+    }
+
+    /// Alt-N 서버 선택 창 — Up/Down 이동, Enter 연결, n 새 서버, Esc 취소.
+    fn key_server_pick(
+        &mut self,
+        mut st: crate::remote_ui::ServerPickState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        if st.busy {
+            return Some(Modal::ServerPick(st));
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.flow = None;
+                return None;
+            }
+            KeyCode::Up => st.sel = st.sel.saturating_sub(1),
+            KeyCode::Down => {
+                if st.sel + 1 < st.servers.len() {
+                    st.sel += 1;
+                }
+            }
+            KeyCode::Home => st.sel = 0,
+            KeyCode::End => st.sel = st.servers.len().saturating_sub(1),
+            KeyCode::Enter => {
+                self.modal = Modal::ServerPick(st);
+                self.server_pick_accept();
+                return None;
+            }
+            KeyCode::Char('n') => {
+                // 편집을 닫으면 이 창으로 돌아오도록 창을 먼저 되돌려 둔다.
+                self.modal = Modal::ServerPick(st);
+                self.open_server_edit(crate::servers::ServerDef::blank(), true);
+                return None;
+            }
+            _ => {}
+        }
+        Some(Modal::ServerPick(st))
+    }
+
+    /// 비밀번호 인증 입력 — User/Password 칸, Enter 연결, Esc 서버 선택으로.
+    fn key_server_auth(
+        &mut self,
+        mut st: crate::remote_ui::ServerAuthState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        if st.busy {
+            return Some(Modal::ServerAuth(st));
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = Modal::ServerPick(crate::remote_ui::ServerPickState::new());
+                return None;
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                st.field = if st.field == 0 { 1 } else { 0 };
+            }
+            KeyCode::Enter => {
+                self.server_auth_accept(st);
+                return None;
+            }
+            KeyCode::Backspace => {
+                if st.field == 0 {
+                    st.user.pop();
+                } else {
+                    st.password.pop();
+                }
+            }
+            KeyCode::Char('u') if ctrl => st.password.clear(),
+            KeyCode::Char(c) if !ctrl => {
+                if st.field == 0 {
+                    st.user.push(c);
+                } else {
+                    st.password.push(c);
+                }
+            }
+            _ => {}
+        }
+        Some(Modal::ServerAuth(st))
+    }
+
+    /// 원격 폴더 고르기 — NCD 모양 트리 + Target 입력줄 + F6/F7/F8 관리.
+    fn key_remote_pick(
+        &mut self,
+        mut st: crate::remote_ui::RemotePickState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        use crate::remote_ui::RemotePrompt;
+        if st.busy {
+            return Some(Modal::RemotePick(st));
+        }
+        // 삭제 확인(y/n)
+        if let Some(path) = st.confirm.clone() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    st.confirm = None;
+                    st.refresh_path = Some(crate::remote_flow::parent_of(&path));
+                    st.status = format!("Deleting {}…", crate::remote_flow::name_of(&path));
+                    st.busy = true;
+                    if let Some(session) = self.remote.as_ref() {
+                        session.delete(&path);
+                    }
+                }
+                _ => st.confirm = None,
+            }
+            return Some(Modal::RemotePick(st));
+        }
+        // 이름 입력 중(F7 새 폴더 / F6 이름 변경)
+        if let Some(prompt) = st.prompt.clone() {
+            let mut text = match &prompt {
+                RemotePrompt::Mkdir { text } => text.clone(),
+                RemotePrompt::Rename { text, .. } => text.clone(),
+            };
+            match key.code {
+                KeyCode::Esc => st.prompt = None,
+                KeyCode::Backspace => {
+                    text.pop();
+                    st.prompt = Some(prompt_with_text(&prompt, text));
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    text.push(c);
+                    st.prompt = Some(prompt_with_text(&prompt, text));
+                }
+                KeyCode::Enter => {
+                    st.prompt = None;
+                    self.execute_remote_prompt(&mut st, prompt, text.trim().to_string());
+                }
+                _ => {}
+            }
+            return Some(Modal::RemotePick(st));
+        }
+        // 공통: Tab 전환, Esc 닫기/포커스 해제
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                st.focus_target = !st.focus_target;
+                if st.focus_target {
+                    if let Some(path) = st.tree.selected_path() {
+                        st.target_text = path;
+                    }
+                }
+                return Some(Modal::RemotePick(st));
+            }
+            KeyCode::Esc => {
+                if st.focus_target {
+                    st.focus_target = false;
+                    return Some(Modal::RemotePick(st));
+                }
+                self.remote = None;
+                self.flow = None;
+                return None;
+            }
+            _ => {}
+        }
+        // Target 입력줄에 포커스
+        if st.focus_target {
+            match key.code {
+                KeyCode::Backspace => {
+                    st.target_text.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    st.target_text.push(c);
+                }
+                KeyCode::Enter => {
+                    let target = st.target_text.trim().to_string();
+                    if !target.is_empty() {
+                        self.modal = Modal::RemotePick(st);
+                        self.begin_compare(&target);
+                        return None;
+                    }
+                }
+                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {}
+                _ => {}
+            }
+            return Some(Modal::RemotePick(st));
+        }
+        // 트리 조작
+        match key.code {
+            KeyCode::Up => st.tree.move_sel(-1),
+            KeyCode::Down => st.tree.move_sel(1),
+            KeyCode::PageUp => st.tree.move_sel(-10),
+            KeyCode::PageDown => st.tree.move_sel(10),
+            KeyCode::Home => st.tree.sel = 0,
+            KeyCode::End => {
+                let n = st.tree.visible_rows().len();
+                st.tree.sel = n.saturating_sub(1);
+            }
+            KeyCode::Left => st.tree.collapse(),
+            KeyCode::Right => {
+                if let Some(path) = st.tree.expand() {
+                    self.remote_send_list(&mut st, &path);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(target) = st.tree.selected_path() {
+                    self.modal = Modal::RemotePick(st);
+                    self.begin_compare(&target);
+                    return None;
+                }
+            }
+            KeyCode::Char('.') => st.tree.show_hidden = !st.tree.show_hidden,
+            KeyCode::F(2) => {
+                let root = st.root.clone();
+                st.tree.reset(&root);
+                st.tree.nodes[0].expanded = true;
+                self.remote_send_list(&mut st, &root);
+            }
+            KeyCode::F(6) => {
+                if let Some(path) = st.tree.selected_path() {
+                    if path == st.root || path == st.home || path == "/" {
+                        st.status = "Cannot rename this folder".to_string();
+                    } else {
+                        st.prompt = Some(RemotePrompt::Rename {
+                            text: crate::remote_flow::name_of(&path),
+                            from: path,
+                        });
+                    }
+                }
+            }
+            KeyCode::F(7) => {
+                st.prompt = Some(RemotePrompt::Mkdir {
+                    text: String::new(),
+                });
+            }
+            KeyCode::F(8) => {
+                if let Some(path) = st.tree.selected_path() {
+                    if path == st.root || path == st.home || path == "/" {
+                        st.status = "Cannot delete this folder".to_string();
+                    } else {
+                        st.confirm = Some(path);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Some(Modal::RemotePick(st))
+    }
+
+    /// compare 결과 창 — 스크롤, c(변경분)/a(전체) 업로드, Esc 취소.
+    fn key_compare(
+        &mut self,
+        mut st: crate::remote_ui::CompareState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        let len = st.result.rows.len();
+        match key.code {
+            KeyCode::Esc => {
+                if st.choose_scope {
+                    if let Some(mut back) = st.back.take() {
+                        back.busy = false;
+                        back.status.clear();
+                        return Some(Modal::RemotePick(*back));
+                    }
+                }
+                self.flow = None;
+                return None;
+            }
+            KeyCode::Up => st.sel = st.sel.saturating_sub(1),
+            KeyCode::Down => {
+                if st.sel + 1 < len {
+                    st.sel += 1;
+                }
+            }
+            KeyCode::PageUp => st.sel = st.sel.saturating_sub(10),
+            KeyCode::PageDown => st.sel = (st.sel + 10).min(len.saturating_sub(1)),
+            KeyCode::Home => st.sel = 0,
+            KeyCode::End => st.sel = len.saturating_sub(1),
+            KeyCode::Char('c') | KeyCode::Char('C') if st.choose_scope => {
+                self.modal = Modal::Compare(st);
+                self.compare_start_upload(crate::ssh::compare::UploadScope::Changed);
+                return None;
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') if st.choose_scope => {
+                self.modal = Modal::Compare(st);
+                self.compare_start_upload(crate::ssh::compare::UploadScope::All);
+                return None;
+            }
+            _ => {}
+        }
+        Some(Modal::Compare(st))
+    }
+
+    /// Network 탭의 글자 키 — n 추가, e 편집, d 삭제, t 연결 테스트, i .ssh/config 가져오기.
+    fn network_tab_key(
+        &mut self,
+        mut st: crate::settings::SettingsState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        let selected = st
+            .row
+            .checked_sub(1)
+            .and_then(|i| st.servers.get(i))
+            .cloned();
+        match key.code {
+            KeyCode::Char('n') => {
+                self.open_server_edit(crate::servers::ServerDef::blank(), true);
+                return None;
+            }
+            KeyCode::Char('e') => {
+                if let Some(def) = selected {
+                    self.open_server_edit(def, false);
+                    return None;
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(def) = selected {
+                    self.return_modal = Some(Box::new(Modal::Settings(st)));
+                    self.modal = Modal::Confirm(crate::app::ConfirmState {
+                        title: "Delete server".to_string(),
+                        message: format!("Delete server '{}'?", def.display_name()),
+                        action: crate::app::ConfirmAction::DeleteServer { name: def.name },
+                    });
+                    return None;
+                }
+            }
+            KeyCode::Char('t') => {
+                if let Some(def) = selected {
+                    st.set_status(format!("Testing {}...", def.display_name()));
+                    self.start_probe(def, String::new());
+                }
+            }
+            KeyCode::Char('i') => {
+                let added = self.import_ssh_config(&mut st);
+                st.set_status(if added > 0 {
+                    format!("Imported {added} host(s) from ~/.ssh/config")
+                } else {
+                    "Nothing new in ~/.ssh/config".to_string()
+                });
+            }
+            _ => {}
+        }
+        Some(Modal::Settings(st))
+    }
+
+    /// 서버 편집 팝업 — 필드 이동/입력, s 저장(테스트 후), t 테스트, Esc 닫기.
+    fn key_server_edit(
+        &mut self,
+        mut st: crate::remote_ui::ServerEditState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        // 테스트가 도는 동안에는 결과를 기다린다(창이 결과를 받아 갱신한다).
+        if st.testing {
+            return Some(Modal::ServerEdit(st));
+        }
+        if st.editing {
+            match key.code {
+                KeyCode::Esc => {
+                    st.editing = false;
+                    st.edit_text.clear();
+                }
+                KeyCode::Enter => {
+                    let text = std::mem::take(&mut st.edit_text);
+                    st.apply_text(text);
+                    st.editing = false;
+                }
+                KeyCode::Backspace => {
+                    st.edit_text.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    st.edit_text.push(c);
+                }
+                _ => {}
+            }
+            return Some(Modal::ServerEdit(st));
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.restore_return_modal();
+                return None;
+            }
+            KeyCode::Up => st.move_field(-1),
+            KeyCode::Down => st.move_field(1),
+            KeyCode::Enter => {
+                if st.field().is_text() {
+                    st.edit_text = st.value_text();
+                    st.editing = true;
+                } else {
+                    st.toggle();
+                }
+            }
+            KeyCode::Char(c) if c.eq_ignore_ascii_case(&'s') => {
+                if let Err(msg) = st.validate() {
+                    st.status = msg;
+                    return Some(Modal::ServerEdit(st));
+                }
+                st.testing = true;
+                st.pending_save = true;
+                st.status = "Testing connection...".to_string();
+                self.start_probe(st.def.clone(), st.password.clone());
+            }
+            KeyCode::Char(c) if c.eq_ignore_ascii_case(&'t') => {
+                st.testing = true;
+                st.pending_save = false;
+                st.status = "Testing connection...".to_string();
+                self.start_probe(st.def.clone(), st.password.clone());
+            }
+            _ => {}
+        }
+        Some(Modal::ServerEdit(st))
     }
 
     /// Ctrl-F 입력창 — 무늬(이름)와 문자열, 문자열 찾기 체크박스를 다룬다.
@@ -1759,5 +2185,16 @@ mod tests {
         assert_eq!(normalized.code, KeyCode::Down);
         assert_eq!(normalized.kind, KeyEventKind::Repeat);
         assert!(accepts_repeat(normalized.code));
+    }
+}
+
+/// 이름 입력 프롬프트의 글자만 바꾼다.
+fn prompt_with_text(prompt: &crate::remote_ui::RemotePrompt, text: String) -> crate::remote_ui::RemotePrompt {
+    match prompt {
+        crate::remote_ui::RemotePrompt::Mkdir { .. } => crate::remote_ui::RemotePrompt::Mkdir { text },
+        crate::remote_ui::RemotePrompt::Rename { from, .. } => crate::remote_ui::RemotePrompt::Rename {
+            from: from.clone(),
+            text,
+        },
     }
 }

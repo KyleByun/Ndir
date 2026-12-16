@@ -1,6 +1,6 @@
 [package]
 name = "ndir"
-version = "0.14.0"
+version = "0.15.1"
 edition = "2021"
 rust-version = "1.87"
 description = "Mdir-style terminal file manager (Rust + ratatui)"
@@ -16,6 +16,14 @@ unicode-width = "0.2"
 chrono = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 trash = "5"
+# SFTP 서버 전송: russh(순수 Rust SSH) + russh-sftp + tokio 런타임.
+# aws-lc-rs 는 cmake 가 필요해 ring 백엔드를 쓴다(패키지된 pregenerated 오브젝트 → Windows 크로스 빌드에도 NASM 불필요).
+russh = { version = "0.66", default-features = false, features = ["ring"] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
+# 비밀번호 볼트(AES-256-GCM) — 저장을 켠 경우에만 쓴다.
+aes-gcm = "0.10"
+zeroize = "1"
 
 [profile.release]
 opt-level = 3

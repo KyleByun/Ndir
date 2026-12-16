@@ -1,0 +1,546 @@
+//! SSH 연결: TCP + 호스트키 검증 → 인증(agent / 키 / 비밀번호) → SFTP 채널.
+//!
+//! 호스트키는 `~/.ssh/known_hosts` 와 저장된 지문(`target.known_host_key`)을 모두 검사한다.
+//! 저장된 지문과 다르면 연결을 거부한다(중간자 공격 방지).
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use russh::client::{Config as ClientConfig, Handle, Handler};
+use russh::keys::agent::client::AgentClient;
+use russh::keys::ssh_key::HashAlg;
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use zeroize::Zeroize;
+
+use super::SshError;
+use crate::servers::AuthKind;
+
+/// 연결/인증 한 단계에 기다리는 기본 제한 시간(ms).
+pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+/// SFTP 채널 열기·요청 한 번에 기다리는 제한 시간(ms).
+pub const SFTP_TIMEOUT_MS: u64 = 30_000;
+
+/// 비밀 값(비밀번호/passphrase). 화면·로그에 찍히지 않고 drop 시 지운다.
+#[derive(Clone)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Secret {
+        Secret(value.into())
+    }
+
+    /// 실제 값을 꺼낸다(인증 호출에만 쓴다).
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secret(***)")
+    }
+}
+
+/// 연결 인증 정보(비밀번호/passphrase).
+#[derive(Clone, Debug, Default)]
+pub struct Credentials {
+    pub password: Option<Secret>,
+    pub passphrase: Option<Secret>,
+}
+
+/// 연결 대상(비밀 값 없이).
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: AuthKind,
+    /// `key` 인증일 때 개인키 경로(비우면 흔한 기본 키를 찾는다).
+    pub key_file: Option<String>,
+    /// 저장한 호스트키 지문(`SHA256:...`). None 이면 known_hosts 만 본다.
+    pub known_host_key: Option<String>,
+}
+
+impl Target {
+    /// `servers::ServerDef` 에서 만든다.
+    pub fn from_def(def: &crate::servers::ServerDef, port: u16) -> Target {
+        Target {
+            host: def.host.trim().to_string(),
+            port,
+            user: def.user.trim().to_string(),
+            auth: def.auth,
+            key_file: def.key_file.clone(),
+            known_host_key: def.host_key.clone(),
+        }
+    }
+}
+
+/// 호스트키 판정 결과.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKeyVerdict {
+    /// 저장된 지문 또는 known_hosts 와 일치.
+    Trusted,
+    /// 처음 보는 키 — 사용자가 신뢰해야 한다.
+    Unknown,
+    /// 저장된 지문과 다르다 — 거부.
+    Changed,
+}
+
+/// `check_server_key` 가 남기는 관찰 결과(핸들러 밖으로 꺼내 오류를 분류한다).
+#[derive(Clone, Debug, Default)]
+struct Observation {
+    fingerprint: Option<String>,
+    verdict: Option<HostKeyVerdict>,
+}
+
+type SharedObservation = Arc<Mutex<Observation>>;
+
+#[derive(Clone)]
+struct ClientHandler {
+    host: String,
+    port: u16,
+    expected: Option<String>,
+    accept_new: bool,
+    observed: SharedObservation,
+}
+
+impl Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        let fp = key_fingerprint(key);
+        let verdict = match self.expected.as_deref() {
+            Some(stored) if stored == fp => HostKeyVerdict::Trusted,
+            Some(_) => HostKeyVerdict::Changed,
+            None => match known_hosts_verdict(&self.host, self.port, key) {
+                KnownHosts::Trusted => HostKeyVerdict::Trusted,
+                KnownHosts::Changed => HostKeyVerdict::Changed,
+                KnownHosts::Unknown => {
+                    if self.accept_new {
+                        HostKeyVerdict::Trusted
+                    } else {
+                        HostKeyVerdict::Unknown
+                    }
+                }
+            },
+        };
+        if let Ok(mut obs) = self.observed.lock() {
+            obs.fingerprint = Some(fp);
+            obs.verdict = Some(verdict);
+        }
+        Ok(matches!(verdict, HostKeyVerdict::Trusted))
+    }
+}
+
+/// 호스트키의 `SHA256:...` 지문.
+pub fn key_fingerprint(key: &PublicKeyOrCertificate) -> String {
+    match key {
+        PublicKeyOrCertificate::PublicKey { key, .. } => {
+            format!("{}", key.fingerprint(HashAlg::Sha256))
+        }
+        PublicKeyOrCertificate::Certificate(cert) => {
+            let pk = russh::keys::PublicKey::new(cert.public_key().clone(), "");
+            format!("{}", pk.fingerprint(HashAlg::Sha256))
+        }
+    }
+}
+
+enum KnownHosts {
+    Trusted,
+    Unknown,
+    Changed,
+}
+
+/// `~/.ssh/known_hosts` 에서 이 호스트키를 찾아본다.
+fn known_hosts_verdict(host: &str, port: u16, key: &PublicKeyOrCertificate) -> KnownHosts {
+    let path = match dirs::home_dir() {
+        Some(home) => home.join(".ssh").join("known_hosts"),
+        None => return KnownHosts::Unknown,
+    };
+    let owned;
+    let pubkey: &russh::keys::PublicKey = match key {
+        PublicKeyOrCertificate::PublicKey { key, .. } => key,
+        PublicKeyOrCertificate::Certificate(cert) => {
+            owned = russh::keys::PublicKey::new(cert.public_key().clone(), "");
+            &owned
+        }
+    };
+    match russh::keys::check_known_hosts_path(host, port, pubkey, &path) {
+        Ok(true) => KnownHosts::Trusted,
+        Ok(false) => KnownHosts::Unknown,
+        Err(_) => KnownHosts::Changed,
+    }
+}
+
+/// tokio 현재 스레드 런타임 — 워커 스레드 하나가 하나를 소유한다.
+pub struct Runtime(tokio::runtime::Runtime);
+
+impl Runtime {
+    pub fn new() -> Result<Runtime, SshError> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(Runtime)
+            .map_err(|e| SshError::Io(e.to_string()))
+    }
+
+    pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
+        self.0.block_on(fut)
+    }
+}
+
+/// 열린 SSH 연결. `open_sftp()` 로 SFTP 채널을 얻고 `block_on` 안에서 조작한다.
+pub struct Connection {
+    rt: Runtime,
+    handle: Handle<ClientHandler>,
+    host_key: String,
+}
+
+impl Connection {
+    /// 서버에 연결하고 인증까지 마친다.
+    pub fn open(
+        target: &Target,
+        cred: &Credentials,
+        accept_new_host: bool,
+        timeout_ms: u64,
+    ) -> Result<Connection, SshError> {
+        let ms = timeout_ms.max(1000);
+        let rt = Runtime::new()?;
+        let cfg = Arc::new(ClientConfig {
+            inactivity_timeout: None,
+            ..ClientConfig::default()
+        });
+        let observed: SharedObservation = Arc::new(Mutex::new(Observation::default()));
+        let handler = ClientHandler {
+            host: target.host.clone(),
+            port: target.port,
+            expected: target.known_host_key.clone(),
+            accept_new: accept_new_host,
+            observed: Arc::clone(&observed),
+        };
+        let user = target.user.clone();
+        let auth = target.auth;
+        let host = target.host.clone();
+        let port = target.port;
+        let key_file = target.key_file.clone().map(|k| super::ssh_config::expand_home(&k));
+        let password = cred.password.clone();
+        let passphrase = cred.passphrase.clone();
+
+        let opened = rt.block_on(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+            // 1) 이름 풀기 — 실패를 인증 오류와 구분해 알려 준다.
+            let addrs: Vec<std::net::SocketAddr> =
+                match tokio::time::timeout_at(deadline, tokio::net::lookup_host((host.as_str(), port)))
+                    .await
+                {
+                    Err(_) => return Err(SshError::Timeout(ms)),
+                    Ok(Err(e)) => return Err(SshError::Dns(format!("{host}: {e}"))),
+                    Ok(Ok(it)) => it.collect(),
+                };
+            if addrs.is_empty() {
+                return Err(SshError::Dns(host.clone()));
+            }
+            // 2) TCP + SSH 핸드셰이크 — 주소를 차례로 시도한다.
+            let mut last: Option<SshError> = None;
+            let mut handle = None;
+            for addr in addrs {
+                let fut = russh::client::connect(Arc::clone(&cfg), addr, handler.clone());
+                match tokio::time::timeout_at(deadline, fut).await {
+                    Err(_) => {
+                        last = Some(SshError::Timeout(ms));
+                        continue;
+                    }
+                    Ok(Ok(h)) => {
+                        handle = Some(h);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last = Some(classify_handshake_error(e, &observed, &host, port));
+                        // 호스트키 거부는 다른 주소에서도 같다 — 바로 멈춘다.
+                        let verdict = observed.lock().ok().and_then(|o| o.verdict);
+                        if matches!(
+                            verdict,
+                            Some(HostKeyVerdict::Unknown) | Some(HostKeyVerdict::Changed)
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut handle = match handle {
+                Some(h) => h,
+                None => return Err(last.unwrap_or(SshError::Io("no address".into()))),
+            };
+            let obs = observed.lock().map(|o| o.clone()).unwrap_or_default();
+            let fp = obs.fingerprint.clone().unwrap_or_default();
+            match obs.verdict {
+                Some(HostKeyVerdict::Changed) => return Err(SshError::HostKeyChanged(fp)),
+                Some(HostKeyVerdict::Unknown) => return Err(SshError::HostKeyUnknown(fp)),
+                _ => {}
+            }
+            // 3) 인증
+            let auth_fut = authenticate(&mut handle, &user, auth, key_file.as_deref(), password.as_ref(), passphrase.as_ref());
+            match tokio::time::timeout_at(deadline, auth_fut).await {
+                Err(_) => return Err(SshError::Timeout(ms)),
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+            }
+            Ok::<(Handle<ClientHandler>, String), SshError>((handle, fp))
+        })?;
+        Ok(Connection {
+            rt,
+            handle: opened.0,
+            host_key: opened.1,
+        })
+    }
+
+    /// 서버 호스트키 지문(`SHA256:...`).
+    pub fn host_key(&self) -> &str {
+        &self.host_key
+    }
+
+    /// 이 연결의 런타임 위에서 future 를 돌린다(SFTP 조작은 여기에 넣는다).
+    pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
+        self.rt.block_on(fut)
+    }
+
+    /// SFTP 서브시스템 채널을 열어 세션을 만든다.
+    pub fn open_sftp(&self) -> Result<russh_sftp::client::SftpSession, SshError> {
+        let handle = &self.handle;
+        self.rt.block_on(async move {
+            let chan = tokio::time::timeout(
+                Duration::from_millis(SFTP_TIMEOUT_MS),
+                handle.channel_open_session(),
+            )
+            .await
+            .map_err(|_| SshError::Timeout(SFTP_TIMEOUT_MS))??;
+            tokio::time::timeout(
+                Duration::from_millis(SFTP_TIMEOUT_MS),
+                chan.request_subsystem(true, "sftp"),
+            )
+            .await
+            .map_err(|_| SshError::Timeout(SFTP_TIMEOUT_MS))??;
+            let sftp = russh_sftp::client::SftpSession::new(chan.into_stream()).await?;
+            Ok(sftp)
+        })
+    }
+
+    /// 연결을 닫는다(실패해도 무시).
+    pub fn close(mut self) {
+        let handle = &mut self.handle;
+        let _ = self.rt.block_on(async move {
+            let _ = tokio::time::timeout(Duration::from_millis(1000), handle.disconnect(russh::Disconnect::ByApplication, "", "en")).await;
+        });
+    }
+}
+
+/// 핸드셰이크 오류를 우리 오류 타입으로. 호스트키 거부가 우선한다.
+fn classify_handshake_error(
+    e: russh::Error,
+    observed: &SharedObservation,
+    host: &str,
+    port: u16,
+) -> SshError {
+    let obs = observed.lock().map(|o| o.clone()).unwrap_or_default();
+    let fp = obs.fingerprint.clone().unwrap_or_default();
+    match obs.verdict {
+        Some(HostKeyVerdict::Changed) => return SshError::HostKeyChanged(fp),
+        Some(HostKeyVerdict::Unknown) => return SshError::HostKeyUnknown(fp),
+        _ => {}
+    }
+    match &e {
+        russh::Error::IO(io) => match io.kind() {
+            std::io::ErrorKind::ConnectionRefused => {
+                SshError::Io(format!("connection refused ({host}:{port})"))
+            }
+            std::io::ErrorKind::TimedOut => SshError::Timeout(DEFAULT_TIMEOUT_MS),
+            std::io::ErrorKind::WouldBlock => SshError::Timeout(DEFAULT_TIMEOUT_MS),
+            _ => SshError::Io(e.to_string()),
+        },
+        _ => SshError::Io(e.to_string()),
+    }
+}
+
+/// 인증 방식에 따라 시도한다.
+async fn authenticate(
+    handle: &mut Handle<ClientHandler>,
+    user: &str,
+    auth: AuthKind,
+    key_file: Option<&str>,
+    password: Option<&Secret>,
+    passphrase: Option<&Secret>,
+) -> Result<(), SshError> {
+    match auth {
+        AuthKind::Password => {
+            let pw = password.ok_or(SshError::PasswordRequired)?;
+            let res = handle
+                .authenticate_password(user, pw.expose())
+                .await
+                .map_err(|e| SshError::Io(e.to_string()))?;
+            if res.success() {
+                Ok(())
+            } else {
+                Err(SshError::AuthFailed("wrong user name or password".into()))
+            }
+        }
+        AuthKind::Agent => {
+            if try_agent(handle, user).await? {
+                return Ok(());
+            }
+            // agent 에 키가 없으면 지정된 키 파일이 있으면 시도한다.
+            if let Some(path) = key_file {
+                if try_key(handle, user, Path::new(path), passphrase).await? {
+                    return Ok(());
+                }
+            }
+            Err(SshError::AuthFailed(
+                "the ssh-agent has no accepted key".into(),
+            ))
+        }
+        AuthKind::Key => {
+            let candidates: Vec<PathBuf> = match key_file {
+                Some(p) => vec![PathBuf::from(p)],
+                None => default_key_candidates(),
+            };
+            if candidates.is_empty() {
+                return Err(SshError::KeyError(
+                    "no private key found in ~/.ssh".into(),
+                ));
+            }
+            let mut last_err: Option<SshError> = None;
+            for path in candidates {
+                if !path.exists() {
+                    continue;
+                }
+                match try_key(handle, user, &path, passphrase).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        last_err = Some(SshError::AuthFailed(format!(
+                            "server rejected the key {}",
+                            path.display()
+                        )))
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                SshError::KeyError("no usable private key found".into())
+            }))
+        }
+    }
+}
+
+/// 지정한 경로가 없을 때 찾아볼 흔한 개인키 이름.
+fn default_key_candidates() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let ssh = home.join(".ssh");
+    ["id_ed25519", "id_ecdsa", "id_rsa"]
+        .iter()
+        .map(|n| ssh.join(n))
+        .filter(|p| p.exists())
+        .collect()
+}
+
+/// ssh-agent 로 공개키 인증을 시도한다. agent 에 연결할 수 없으면 `Ok(false)`.
+async fn try_agent(handle: &mut Handle<ClientHandler>, user: &str) -> Result<bool, SshError> {
+    let mut agent = match connect_agent().await {
+        Some(a) => a,
+        None => return Ok(false),
+    };
+    let identities = match agent.request_identities().await {
+        Ok(ids) => ids,
+        Err(_) => return Ok(false),
+    };
+    let hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    for id in identities {
+        let key = id.public_key().into_owned();
+        match handle
+            .authenticate_publickey_with(user, key, hash, &mut agent)
+            .await
+        {
+            Ok(res) if res.success() => return Ok(true),
+            Ok(_) => continue,
+            Err(e) => return Err(SshError::AuthFailed(format!("agent: {e}"))),
+        }
+    }
+    Ok(false)
+}
+
+/// 플랫폼별 ssh-agent 에 연결한다.
+#[cfg(unix)]
+async fn connect_agent() -> Option<AgentClient<tokio::net::UnixStream>> {
+    AgentClient::connect_env().await.ok()
+}
+
+#[cfg(windows)]
+async fn connect_agent(
+) -> Option<AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin + 'static>>> {
+    if let Ok(a) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+        return Some(a.dynamic());
+    }
+    AgentClient::connect_pageant().await.ok().map(|a| a.dynamic())
+}
+
+/// 개인키 파일로 공개키 인증을 시도한다.
+async fn try_key(
+    handle: &mut Handle<ClientHandler>,
+    user: &str,
+    path: &Path,
+    passphrase: Option<&Secret>,
+) -> Result<bool, SshError> {
+    let key = russh::keys::load_secret_key(path, passphrase.map(|s| s.expose()))
+        .map_err(|e| SshError::KeyError(format!("{}: {e}", path.display())))?;
+    let hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    let with_hash = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+    let res = handle
+        .authenticate_publickey(user, with_hash)
+        .await
+        .map_err(|e| SshError::Io(e.to_string()))?;
+    Ok(res.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_hides_its_value_in_debug() {
+        let s = Secret::new("hunter2");
+        assert_eq!(format!("{s:?}"), "Secret(***)");
+        assert_eq!(s.expose(), "hunter2");
+    }
+
+    #[test]
+    fn default_target_from_server_def_trims() {
+        let mut def = crate::servers::ServerDef::blank();
+        def.host = "  example.com ".into();
+        def.user = " kyle ".into();
+        def.auth = AuthKind::Password;
+        let t = Target::from_def(&def, 2222);
+        assert_eq!(t.host, "example.com");
+        assert_eq!(t.user, "kyle");
+        assert_eq!(t.port, 2222);
+        assert_eq!(t.auth, AuthKind::Password);
+    }
+}

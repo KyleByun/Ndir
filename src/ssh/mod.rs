@@ -1,0 +1,159 @@
+//! SFTP 서버 전송: SSH 연결(`connect`), SFTP 조작(`sftp`), `~/.ssh/config` 파서(`ssh_config`).
+//!
+//! 모든 네트워크 호출은 워커 스레드에서 현재 스레드 tokio 런타임으로 돈다
+//! (UI 는 기존처럼 `mpsc` 를 폴링만 하고 블로킹되지 않는다).
+
+pub mod compare;
+pub mod connect;
+pub mod probe;
+pub mod session;
+pub mod sftp;
+pub mod transfer;
+pub mod ssh_config;
+#[cfg(test)]
+mod flow_tests;
+#[cfg(test)]
+mod ssh_tests;
+#[cfg(test)]
+mod upload_tests;
+#[cfg(test)]
+mod test_sshd;
+
+use std::fmt;
+
+/// SSH/SFTP 작업이 실패한 이유. UI 에는 `Display` 문장을 그대로 보여 준다.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SshError {
+    /// 호스트 이름을 풀지 못했다.
+    Dns(String),
+    /// 연결/응답이 제한 시간 안에 오지 않았다.
+    Timeout(u64),
+    /// 서버 호스트 키를 처음 본다 — 지문을 보여 주고 사용자가 신뢰해야 한다.
+    HostKeyUnknown(String),
+    /// 저장된 지문과 서버의 키가 다르다(중간자 공격 가능).
+    HostKeyChanged(String),
+    /// 인증 실패(또는 시도할 자격증명이 없다).
+    AuthFailed(String),
+    /// 비밀번호 인증인데 비밀번호가 없다(입력 단계가 필요하다).
+    PasswordRequired,
+    /// 키 파일을 읽지 못했거나 passphrase 가 필요하다.
+    KeyError(String),
+    /// SFTP 서브시스템/프로토콜 오류.
+    Sftp(String),
+    /// 그 밖의 입출력/네트워크 오류.
+    Io(String),
+}
+
+impl fmt::Display for SshError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SshError::Dns(h) => write!(f, "cannot resolve {h}"),
+            SshError::Timeout(ms) => write!(f, "connection timed out after {}s", ms / 1000),
+            SshError::HostKeyUnknown(fp) => write!(f, "unknown host key {fp}"),
+            SshError::HostKeyChanged(fp) => write!(f, "host key changed ({fp}) — refusing to connect"),
+            SshError::AuthFailed(why) => write!(f, "authentication failed: {why}"),
+            SshError::PasswordRequired => write!(f, "password required"),
+            SshError::KeyError(why) => write!(f, "key error: {why}"),
+            SshError::Sftp(why) => write!(f, "SFTP error: {why}"),
+            SshError::Io(why) => write!(f, "network error: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for SshError {}
+
+impl From<russh::Error> for SshError {
+    fn from(e: russh::Error) -> Self {
+        SshError::Io(e.to_string())
+    }
+}
+
+impl From<russh_sftp::client::error::Error> for SshError {
+    fn from(e: russh_sftp::client::error::Error) -> Self {
+        SshError::Sftp(e.to_string())
+    }
+}
+
+impl From<std::io::Error> for SshError {
+    fn from(e: std::io::Error) -> Self {
+        SshError::Io(e.to_string())
+    }
+}
+
+/// 원격 경로를 정규화한다 — 중복 `/` 를 합치고 뒤의 `/` 를 뺀다(루트는 `/` 로 남긴다).
+pub fn normalize_remote(path: &str) -> String {
+    let mut out = String::new();
+    let mut prev_slash = false;
+    for c in path.trim().chars() {
+        if c == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(c);
+            prev_slash = false;
+        }
+    }
+    if out.is_empty() {
+        return "/".to_string();
+    }
+    if out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+/// 원격 부모 폴더(`/a/b/c` → `/a/b`, `/a` → `/`).
+pub fn remote_parent(path: &str) -> String {
+    let p = normalize_remote(path);
+    match p.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => p[..i].to_string(),
+        None => "/".to_string(),
+    }
+}
+
+/// 원격 경로의 마지막 이름(`/a/b/c` → `c`).
+pub fn remote_name(path: &str) -> String {
+    let p = normalize_remote(path);
+    match p.rfind('/') {
+        Some(i) => p[i + 1..].to_string(),
+        None => p,
+    }
+}
+
+/// 원격 경로 두 개를 잇는다.
+pub fn remote_join(dir: &str, name: &str) -> String {
+    let d = normalize_remote(dir);
+    if name.is_empty() {
+        return d;
+    }
+    if d == "/" {
+        format!("/{name}")
+    } else {
+        format!("{d}/{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_collapses_slashes() {
+        assert_eq!(normalize_remote("//a//b/"), "/a/b");
+        assert_eq!(normalize_remote("/"), "/");
+        assert_eq!(normalize_remote(""), "/");
+        assert_eq!(normalize_remote("/a"), "/a");
+    }
+
+    #[test]
+    fn parent_and_name_split_the_last_part() {
+        assert_eq!(remote_parent("/a/b/c"), "/a/b");
+        assert_eq!(remote_parent("/a"), "/");
+        assert_eq!(remote_name("/a/b/c"), "c");
+        assert_eq!(remote_join("/", "x"), "/x");
+        assert_eq!(remote_join("/a/", "x"), "/a/x");
+    }
+}

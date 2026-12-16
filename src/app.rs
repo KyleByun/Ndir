@@ -56,6 +56,10 @@ pub enum ConfirmAction {
         mcd: bool,
         permanent: bool,
     },
+    /// Settings > Network 에서 서버 하나를 지운다.
+    DeleteServer {
+        name: String,
+    },
     /// 바깥 화면에서 Esc — Enter 를 누르면 프로그램을 끝낸다.
     Quit,
 }
@@ -140,6 +144,7 @@ pub enum MenuAction {
     Refresh,
     Command,
     Settings,
+    NetworkServers,
     Help,
     About,
     Quit,
@@ -199,6 +204,7 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
     (
         "Tools",
         &[
+            (MenuAction::NetworkServers, "Network servers"),
             (MenuAction::Settings, "Settings (Shift-F1)"),
             (MenuAction::Help, "Help (F1)"),
             (MenuAction::About, "About"),
@@ -296,6 +302,16 @@ pub enum Modal {
     FindResults(FindResultsState),
     /// Alt-F: 최근 찾기 기록.
     FindHistory(FindHistoryState),
+    /// Settings > Network 에서 연 서버 편집 팝업.
+    ServerEdit(crate::remote_ui::ServerEditState),
+    /// Alt-N: 서버 선택.
+    ServerPick(crate::remote_ui::ServerPickState),
+    /// 비밀번호 인증 입력.
+    ServerAuth(crate::remote_ui::ServerAuthState),
+    /// 원격 폴더 선택(NCD 모양 트리).
+    RemotePick(crate::remote_ui::RemotePickState),
+    /// 로컬/원격 compare 결과(Alt-N 흐름이면 c/a 선택).
+    Compare(crate::remote_ui::CompareState),
 }
 
 /// 찾기 기록 목록 상태.
@@ -368,6 +384,14 @@ pub struct App {
     pub should_quit: bool,
     pub run_request: Option<RunRequest>,
     pub info_rx: Option<Receiver<String>>,
+    /// 서버 연결 테스트(백그라운드). 진행 중이면 Some.
+    pub probe: Option<crate::remote_ui::ProbeJob>,
+    /// 원격 세션(Alt-N 흐름). 열려 있으면 Some.
+    pub remote: Option<crate::ssh::session::RemoteSession>,
+    /// 비교 작업(백그라운드). 진행 중이면 Some.
+    pub compare_job: Option<crate::ssh::transfer::CompareJob>,
+    /// Alt-N 흐름 정보(로컬 선택·서버·원격 목표).
+    pub flow: Option<crate::remote_ui::TransferFlow>,
     /// NCD 폴더 크기 측정 작업(백그라운드). 진행 중이면 Some.
     pub measure: Option<MeasureJob>,
     pub bar_mod: BarMod,
@@ -430,6 +454,10 @@ impl App {
             should_quit: false,
             run_request: None,
             info_rx: None,
+            probe: None,
+            remote: None,
+            compare_job: None,
+            flow: None,
             measure: None,
             bar_mod: BarMod::Plain,
             saw_modifier_event: false,
@@ -771,6 +799,191 @@ impl App {
     pub fn close_settings(&mut self) {
         self.modal = Modal::None;
         self.refresh();
+    }
+
+    /// 설정 창을 열고 지정한 탭의 내용에 포커스를 준다(Menu > Tools > Network servers).
+    pub fn open_settings_tab(&mut self, tab: crate::settings::SettingsTab) {
+        self.open_settings();
+        if let Modal::Settings(st) = &mut self.modal {
+            st.tab = tab.index();
+            st.pane = crate::settings::SettingsPane::Content;
+            st.row = 0;
+        }
+    }
+
+    /// 서버 편집 팝업을 연다(뒤의 창은 `return_modal` 에 보관한다).
+    pub fn open_server_edit(&mut self, def: crate::servers::ServerDef, is_new: bool) {
+        if !matches!(self.modal, Modal::ServerEdit(_)) {
+            let back = std::mem::replace(&mut self.modal, Modal::None);
+            self.return_modal = Some(Box::new(back));
+        }
+        // 저장된 비밀번호가 있으면 미리 채운다(볼트에서만 읽는다).
+        let password = crate::secret::load_password(&def.name).unwrap_or_default();
+        let st = crate::remote_ui::ServerEditState::new(def, password, is_new);
+        self.modal = Modal::ServerEdit(st);
+    }
+
+    /// 서버 연결 테스트를 백그라운드 스레드에서 시작한다.
+    pub fn start_probe(&mut self, def: crate::servers::ServerDef, password: String) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let accept_new = def.host_key.is_none();
+        let cred = crate::ssh::connect::Credentials {
+            password: if password.is_empty() {
+                None
+            } else {
+                Some(crate::ssh::connect::Secret::new(password))
+            },
+            passphrase: None,
+        };
+        std::thread::spawn(move || {
+            let outcome = crate::ssh::probe::probe_server(
+                &def,
+                &cred,
+                accept_new,
+                crate::ssh::connect::DEFAULT_TIMEOUT_MS,
+            );
+            let _ = tx.send(outcome);
+        });
+        self.probe = Some(crate::remote_ui::ProbeJob { rx });
+    }
+
+    /// 연결 테스트 결과를 확인한다(있으면 반영하고 true).
+    pub fn poll_probe(&mut self) -> bool {
+        let Some(job) = self.probe.as_ref() else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(out) => {
+                self.probe = None;
+                self.finish_probe(out);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(_) => {
+                self.probe = None;
+                true
+            }
+        }
+    }
+
+    /// 테스트 결과를 지금 열린 창(편집 팝업 또는 설정)에 반영한다.
+    fn finish_probe(&mut self, out: crate::remote_ui::ProbeOutcome) {
+        let modal = std::mem::replace(&mut self.modal, Modal::None);
+        match modal {
+            Modal::ServerEdit(mut st) => {
+                st.testing = false;
+                st.status = out.message.clone();
+                if out.ok {
+                    if let Some(fp) = out.fingerprint.clone() {
+                        if st.def.host_key.is_none() {
+                            st.def.host_key = Some(fp);
+                        }
+                    }
+                    if st.pending_save {
+                        st.pending_save = false;
+                        self.save_server_from_edit(st);
+                        return;
+                    }
+                } else {
+                    st.pending_save = false;
+                }
+                self.modal = Modal::ServerEdit(st);
+            }
+            Modal::Settings(mut st) => {
+                st.set_status(out.message);
+                self.modal = Modal::Settings(st);
+            }
+            other => self.modal = other,
+        }
+    }
+
+    /// 편집 팝업의 내용을 servers.json 에 저장하고 뒤의 창으로 돌아간다.
+    fn save_server_from_edit(&mut self, mut st: crate::remote_ui::ServerEditState) {
+        let mut list = crate::servers::load();
+        if st.is_new {
+            if !st.def.name.trim().is_empty() && list.iter().any(|s| s.name == st.def.name) {
+                st.status = format!("A server named '{}' already exists", st.def.name);
+                self.modal = Modal::ServerEdit(st);
+                return;
+            }
+            if st.def.name.trim().is_empty() {
+                st.def.name = st.def.address();
+            }
+            list.push(st.def.clone());
+        } else {
+            match list.iter_mut().find(|s| s.name == st.original_name) {
+                Some(slot) => *slot = st.def.clone(),
+                None => list.push(st.def.clone()),
+            }
+        }
+        if let Err(e) = crate::servers::save(&list) {
+            st.status = format!("Save failed: {e}");
+            self.modal = Modal::ServerEdit(st);
+            return;
+        }
+        // 비밀번호: 사용자가 저장을 켰으면 볼트에 넣고, 아니면 지운다.
+        let store = st.def.auth == crate::servers::AuthKind::Password
+            && st.def.save_password
+            && !st.password.is_empty();
+        let _ = if store {
+            crate::secret::save_password(&st.def.name, &st.password)
+        } else {
+            crate::secret::remove_password(&st.def.name)
+        };
+        if !st.is_new && st.original_name != st.def.name {
+            let _ = crate::secret::remove_password(&st.original_name);
+        }
+        let saved = st.def.display_name();
+        if let Some(back) = self.return_modal.take() {
+            let mut back = *back;
+            if let Modal::Settings(settings) = &mut back {
+                settings.reload_servers();
+                settings.set_status(format!("Saved: {saved}"));
+            }
+            if let Modal::ServerPick(pick) = &mut back {
+                pick.reload();
+                pick.status = format!("Saved: {saved}");
+            }
+            self.modal = back;
+        } else {
+            self.modal = Modal::None;
+            self.status = format!("Saved: {saved}");
+        }
+    }
+
+    /// `~/.ssh/config` 의 Host 별칭 중 아직 없는 것을 서버 목록에 추가한다. 추가한 수를 돌려준다.
+    pub fn import_ssh_config(&mut self, st: &mut crate::settings::SettingsState) -> usize {
+        let entries = crate::ssh::ssh_config::load_entries();
+        let mut list = crate::servers::load();
+        let mut added = 0;
+        for entry in entries {
+            if list
+                .iter()
+                .any(|s| s.name == entry.pattern || s.host == entry.host())
+            {
+                continue;
+            }
+            let mut def = crate::servers::ServerDef::blank();
+            def.name = entry.pattern.clone();
+            def.host = entry.host().to_string();
+            def.user = entry.user.clone().unwrap_or_default();
+            if let Some(port) = entry.port {
+                def.port = port;
+            }
+            def.key_file = entry.key_file();
+            def.auth = if def.key_file.is_some() {
+                crate::servers::AuthKind::Key
+            } else {
+                crate::servers::AuthKind::Agent
+            };
+            list.push(def);
+            added += 1;
+        }
+        if added > 0 {
+            let _ = crate::servers::save(&list);
+            st.reload_servers();
+        }
+        added
     }
 
     /// 폴더 트리를 만든다 — NCD·폴더 고르기·QCD 칸이 모두 이걸 써서 설정이 어긋나지 않는다.
@@ -1202,10 +1415,15 @@ impl App {
     /// 그 플래그가 켜져 있으면 Shift+8 이 `Char('8')+SHIFT` 로 와 `*` 를 입력할 수 없고
     /// IME 조합도 깨진다.
     pub fn is_text_entry(&self) -> bool {
-        matches!(
-            self.modal,
-            Modal::Input(_) | Modal::ChooseDir(_) | Modal::Find(_)
-        )
+        match &self.modal {
+            Modal::Input(_) | Modal::ChooseDir(_) | Modal::Find(_) => true,
+            // 서버 편집 팝업은 글자 칸을 편집할 때만 글자를 받는다.
+            Modal::ServerEdit(st) => st.editing,
+            // 로그인 입력과 원격 창의 Target/이름 입력도 글자를 받는다.
+            Modal::ServerAuth(_) => true,
+            Modal::RemotePick(st) => st.focus_target || st.prompt.is_some(),
+            _ => false,
+        }
     }
 
     pub fn modal_has_cursor(&self) -> bool {
@@ -1215,6 +1433,10 @@ impl App {
             Modal::ChooseDir(st) => st.focus == DirFocus::Input,
             // 찾기 상자는 체크박스가 아니라 무늬/문자열 칸에 있을 때만.
             Modal::Find(st) => st.focus != crate::find::FindField::Toggle,
+            // 서버 편집 팝업은 글자를 입력하는 동안에만 커서를 보인다.
+            Modal::ServerEdit(st) => st.editing,
+            Modal::ServerAuth(_) => true,
+            Modal::RemotePick(st) => st.focus_target || st.prompt.is_some(),
             _ => false,
         }
     }

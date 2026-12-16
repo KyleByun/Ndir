@@ -253,6 +253,26 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_find_history(app, frame, area, &st);
             app.modal = Modal::FindHistory(st);
         }
+        Modal::ServerEdit(st) => {
+            draw_server_edit(app, frame, area, &st);
+            app.modal = Modal::ServerEdit(st);
+        }
+        Modal::ServerPick(st) => {
+            draw_server_pick(app, frame, area, &st);
+            app.modal = Modal::ServerPick(st);
+        }
+        Modal::ServerAuth(st) => {
+            draw_server_auth(app, frame, area, &st);
+            app.modal = Modal::ServerAuth(st);
+        }
+        Modal::RemotePick(st) => {
+            draw_remote_pick(app, frame, area, &st);
+            app.modal = Modal::RemotePick(st);
+        }
+        Modal::Compare(st) => {
+            draw_compare(app, frame, area, &st);
+            app.modal = Modal::Compare(st);
+        }
         Modal::Mcd(mut st) => {
             draw_mcd(app, frame, area, &mut st);
             app.modal = Modal::Mcd(st);
@@ -1438,6 +1458,8 @@ fn draw_settings(
         format!(" {} ", msg)
     } else if st.current_tab() == SettingsTab::Hotkeys {
         " %F = selected file (quoted), %D = current dir (quoted), %f/%d = raw ".to_string()
+    } else if st.current_tab() == SettingsTab::Network {
+        " Enter: edit  n: add  d: delete  t: test  i: import ~/.ssh/config ".to_string()
     } else {
         " Shift-F1 opens this dialog and cannot be reassigned ".to_string()
     };
@@ -1542,6 +1564,30 @@ fn settings_rows(
                 );
                 lines.push(Line::from(Span::styled(
                     pad_name(&text, width as usize),
+                    style,
+                )));
+            }
+        }
+        SettingsTab::Network => {
+            let off = st.row.saturating_sub(rows_h.saturating_sub(1));
+            let total = st.rows_len();
+            for i in off..total.min(off + rows_h) {
+                let style = if i == st.row { sel } else { popup_style(app) };
+                let text = if i == 0 {
+                    "  [ + Add server ]".to_string()
+                } else {
+                    match st.servers.get(i - 1) {
+                        Some(sv) => format!(
+                            "  {}  {}  [{}]",
+                            pad_name(&sv.display_name(), 16),
+                            pad_name(&sv.address(), 28),
+                            sv.auth.label()
+                        ),
+                        None => String::new(),
+                    }
+                };
+                lines.push(Line::from(Span::styled(
+                    pad_name(&trunc(&text, width as usize), width as usize),
                     style,
                 )));
             }
@@ -1668,6 +1714,7 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-Z  Compress marked (or current) into a .zip (name is editable)".to_string(),
         "  Ctrl-E  Extract the selected .zip (pick the target folder)".to_string(),
         "  Ctrl-F  Find files below this folder (name and text)".to_string(),
+        "  Alt-N  Copy to a server (SFTP): pick server, folder, compare, then upload".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
         "  Alt-F  Find history: last 10 finds - Enter runs one again".to_string(),
         "  Ctrl-N new folder   Ctrl-T new file   Ctrl-V view   Ctrl-X quit".to_string(),
@@ -1707,6 +1754,13 @@ fn help_lines() -> Vec<String> {
         "  F9: folder size (subtree, background) — bottom bar shows progress, Esc cancels".to_string(),
         "  With 2+ drives the top rows are drives: Home jumps up, Right expands one".to_string(),
         "  Opened by Shift-F or Tab it picks a folder: Enter moves there, Esc cancels".to_string(),
+        String::new(),
+        "[Server (SFTP)]".to_string(),
+        "  F12 > Tools > Network servers: register servers (Settings > Network tab)".to_string(),
+        "  Alt-N: server -> login (password auth) -> remote folder -> compare -> upload".to_string(),
+        "  Remote folder: Enter choose  Tab Target  F6 rename  F7 mkdir  F8 delete  F2 rescan".to_string(),
+        "  Compare: c uploads changed files only, a uploads every file, Esc goes back".to_string(),
+        "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
         String::new(),
         "[Folder picker (copy / move / extract)]".to_string(),
         "  Same keys as the NCD tree: F2 rescan F3 drive F6 rename F7 mkdir F8 delete F9 size".to_string(),
@@ -2423,6 +2477,478 @@ fn draw_find_history(
         ))
         .style(popup_style(app)),
         Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+/// 서버 편집 팝업 — 필드 9개와 상태 줄.
+fn draw_server_edit(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::remote_ui::ServerEditState,
+) {
+    let w = area.width.saturating_sub(6).clamp(44, 74).min(area.width);
+    let want = crate::remote_ui::ServerField::ALL.len() as u16 + 4;
+    let h = want.min(area.height.saturating_sub(2)).max(8);
+    let rect = popup_rect(area, w, h);
+    clear_padded(frame, app, rect);
+    let title_name = if st.is_new { "Add Server" } else { "Server" };
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                title_name,
+                &[
+                    ("Up/Down", "field"),
+                    ("Enter", "edit"),
+                    ("s", "save"),
+                    ("t", "test"),
+                    ("Esc", "close"),
+                ],
+            ),
+        ),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, field) in crate::remote_ui::ServerField::ALL.iter().enumerate() {
+        let focused = i == st.field;
+        let editing = focused && st.editing;
+        let value = if editing {
+            st.edit_text.clone()
+        } else {
+            st.display_value(*field)
+        };
+        let raw = format!(" {} : {}", pad_name(field.label(), 13), value);
+        let style = if editing {
+            input_field_style(app)
+        } else if focused {
+            sel_style(app)
+        } else {
+            popup_style(app)
+        };
+        lines.push(Line::from(Span::styled(
+            pad_name(&trunc(&raw, width), width),
+            style,
+        )));
+    }
+    let body_rows = crate::remote_ui::ServerField::ALL.len() as u16;
+    let body_h = inner.height.saturating_sub(1);
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, body_h.min(body_rows)),
+    );
+    // 상태 줄 — 테스트 중이거나 결과 메시지.
+    let status = if st.testing {
+        " Testing connection...".to_string()
+    } else if st.status.is_empty() {
+        if st.is_new {
+            " Fill Host and User, then press s to save".to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        format!(" {}", st.status)
+    };
+    if inner.height > body_h {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                trunc(&status, width),
+                Style::default().fg(Color::Gray),
+            ))
+            .style(popup_style(app)),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
+    // 입력 중이면 커서를 글자 끝에 둔다.
+    if st.editing {
+        let field = crate::remote_ui::ServerField::ALL[st.field.min(
+            crate::remote_ui::ServerField::ALL.len() - 1,
+        )];
+        let used = format!(" {} : {}", pad_name(field.label(), 13), st.edit_text).width();
+        let cx = inner.x + used.min(width.saturating_sub(1)) as u16;
+        if st.field < body_h as usize {
+            paint_cursor(app, frame, cx, inner.y + st.field as u16);
+        }
+    }
+}
+
+/// Alt-N 서버 선택 창.
+fn draw_server_pick(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::remote_ui::ServerPickState,
+) {
+    let w = area.width.saturating_sub(6).clamp(46, 88).min(area.width);
+    let want = (st.servers.len() as u16).saturating_add(6).clamp(8, 20);
+    let h = want.min(area.height.saturating_sub(2)).max(6);
+    let rect = popup_rect(area, w, h);
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                "Servers",
+                &[("Enter", "connect"), ("n", "add"), ("Esc", "cancel")],
+            ),
+        ),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let rows_h = inner.height.saturating_sub(2).max(1) as usize;
+    let off = st.sel.saturating_sub(rows_h.saturating_sub(1));
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, sv) in st.servers.iter().enumerate().skip(off).take(rows_h) {
+        let style = if i == st.sel {
+            sel_style(app)
+        } else {
+            popup_style(app)
+        };
+        let text = format!(
+            " {}  {}  [{}]",
+            pad_name(&sv.display_name(), 16),
+            pad_name(&sv.address(), 30),
+            sv.auth.label()
+        );
+        lines.push(Line::from(Span::styled(
+            pad_name(&trunc(&text, width), width),
+            style,
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, rows_h as u16),
+    );
+    let foot = if !st.status.is_empty() {
+        format!(" {}", st.status)
+    } else if st.servers.is_empty() {
+        " No servers — press n to add one ".to_string()
+    } else {
+        format!(" {}/{}  Up/Down: server ", st.sel + 1, st.servers.len())
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(&foot, width),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+/// 비밀번호 인증 입력 창.
+fn draw_server_auth(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::remote_ui::ServerAuthState,
+) {
+    let w = area.width.saturating_sub(6).clamp(44, 66).min(area.width);
+    let h = 9.min(area.height.saturating_sub(2)).max(6);
+    let rect = popup_rect(area, w, h);
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                &format!("Login {}", trunc(&st.def.display_name(), 24)),
+                &[("Up/Down", "field"), ("Enter", "connect"), ("Esc", "back")],
+            ),
+        ),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let masked = "•".repeat(st.password.chars().count().min(32));
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, (label, value)) in [("User", st.user.clone()), ("Password", masked)].iter().enumerate() {
+        let focused = i == st.field;
+        let raw = format!(" {} : {}", pad_name(label, 10), value);
+        let style = if focused {
+            input_field_style(app)
+        } else {
+            popup_style(app)
+        };
+        lines.push(Line::from(Span::styled(
+            pad_name(&trunc(&raw, width), width),
+            style,
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, 2),
+    );
+    let foot = if st.status.is_empty() {
+        format!(" {}@{}:{} ", st.def.user, st.def.host, st.def.port)
+    } else {
+        format!(" {}", st.status)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(&foot, width),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+    // 커서는 포커스된 칸 끝에.
+    let value_len = if st.field == 0 {
+        st.user.chars().count()
+    } else {
+        st.password.chars().count()
+    };
+    let label = if st.field == 0 { "User" } else { "Password" };
+    let used = format!(" {} : ", pad_name(label, 10)).width()
+        + if st.field == 0 { value_len } else { 0 };
+    let cx = inner.x + used.min(width.saturating_sub(1)) as u16;
+    paint_cursor(app, frame, cx, inner.y + st.field as u16);
+}
+
+/// 원격 폴더 고르기 창(NCD 모양).
+fn draw_remote_pick(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::remote_ui::RemotePickState,
+) {
+    let w = (area.width * 85 / 100).max(44).min(area.width);
+    let h = area.height.saturating_sub(2).max(10);
+    let rect = popup_rect(area, w, h);
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                &format!("Remote {}", trunc(&st.server_name, 24)),
+                &[("Enter", "choose"), ("Tab", "target"), ("Esc", "cancel")],
+            ),
+        ),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let tree_h = inner.height.saturating_sub(3).max(1) as usize;
+    let rows = st.tree.visible_rows();
+    let off = st.tree.sel.saturating_sub(tree_h.saturating_sub(1));
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, row) in rows.iter().enumerate().skip(off).take(tree_h) {
+        let selected = i == st.tree.sel;
+        let node = &st.tree.nodes[row.id];
+        let marker = if row.has_children {
+            if row.expanded {
+                "▾ "
+            } else {
+                "▸ "
+            }
+        } else {
+            "  "
+        };
+        let text_w = width;
+        let prefix_w = row.prefix.width() + 2;
+        let name = trunc(&node.name, text_w.saturating_sub(prefix_w));
+        let name_style = if selected {
+            sel_style(app)
+        } else {
+            Style::default().fg(color(app.cfg.theme.dir))
+        };
+        let line_style = if selected {
+            sel_style(app)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let marker_style = if selected {
+            sel_style(app)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let used = row.prefix.width() + 2 + name.width();
+        let rest = width.saturating_sub(used);
+        lines.push(Line::from(vec![
+            Span::styled(row.prefix.clone(), line_style),
+            Span::styled(marker, marker_style),
+            Span::styled(name, name_style),
+            Span::styled(" ".repeat(rest), name_style),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, tree_h as u16),
+    );
+    // Target 입력줄
+    let target_y = inner.y + tree_h as u16;
+    let target_raw = format!(" Target: {}", st.target_text);
+    let target_style = if st.focus_target {
+        input_field_style(app)
+    } else {
+        popup_style(app)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            pad_name(&trunc(&target_raw, width), width),
+            target_style,
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, target_y, inner.width, 1),
+    );
+    // 입력 프롬프트 / 삭제 확인 / 상태
+    let status_y = target_y + 1;
+    let (status_text, status_style, cursor_x) = match (&st.prompt, &st.confirm) {
+        (Some(prompt), _) => {
+            let text = match prompt {
+                crate::remote_ui::RemotePrompt::Mkdir { text } => text.clone(),
+                crate::remote_ui::RemotePrompt::Rename { text, .. } => text.clone(),
+            };
+            let label = crate::remote_flow::prompt_title(prompt);
+            let raw = format!(" {} : {}", label, text);
+            let cx = inner.x + raw.width().min(width.saturating_sub(1)) as u16;
+            (raw, input_field_style(app), Some((cx, status_y)))
+        }
+        (None, Some(path)) => (
+            format!(" Delete {} … (y/n)", path),
+            Style::default().fg(Color::LightRed),
+            None,
+        ),
+        (None, None) => (
+            format!(
+                " {}",
+                if st.status.is_empty() {
+                    "Up/Down: move  Left/Right: fold  .: hidden  F6: rename  F7: mkdir  F8: delete"
+                        .to_string()
+                } else {
+                    st.status.clone()
+                }
+            ),
+            Style::default().fg(Color::Gray),
+            None,
+        ),
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            pad_name(&trunc(&status_text, width), width),
+            status_style,
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, status_y, inner.width, 1),
+    );
+    if let Some((cx, cy)) = cursor_x {
+        paint_cursor(app, frame, cx, cy);
+    } else if st.focus_target {
+        let cx = inner.x + target_raw.width().min(width.saturating_sub(1)) as u16;
+        paint_cursor(app, frame, cx, target_y);
+    }
+}
+
+/// compare 결과 창.
+fn draw_compare(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::remote_ui::CompareState,
+) {
+    let w = (area.width * 90 / 100).max(50).min(area.width);
+    let h = area.height.saturating_sub(2).max(10);
+    let rect = popup_rect(area, w, h);
+    clear_padded(frame, app, rect);
+    let keys: &[(&str, &str)] = if st.choose_scope {
+        &[("c", "changed only"), ("a", "all"), ("Esc", "back")]
+    } else {
+        &[("Esc", "close")]
+    };
+    frame.render_widget(frame_block(app, &popup_title(&st.title, keys)), rect);
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let body_h = inner.height.saturating_sub(2).max(1) as usize;
+    let off = st.sel.saturating_sub(body_h.saturating_sub(1));
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, row) in st.result.rows.iter().enumerate().skip(off).take(body_h) {
+        let selected = i == st.sel;
+        let mark = row.state.mark();
+        let mark_color = match row.state {
+            crate::ssh::compare::CompareState::Same => Color::DarkGray,
+            crate::ssh::compare::CompareState::LocalOnly
+            | crate::ssh::compare::CompareState::LocalNewer => Color::LightGreen,
+            crate::ssh::compare::CompareState::RemoteOnly
+            | crate::ssh::compare::CompareState::RemoteNewer => Color::LightCyan,
+            crate::ssh::compare::CompareState::SizeDiffers
+            | crate::ssh::compare::CompareState::TypeDiffers => Color::LightYellow,
+        };
+        let local_size = row
+            .local
+            .as_ref()
+            .map(|l| if l.is_dir { "<DIR>".to_string() } else { crate::fsutil::size_with_unit(l.size) })
+            .unwrap_or_else(|| "-".to_string());
+        let remote_size = row
+            .remote
+            .as_ref()
+            .map(|r| if r.is_dir { "<DIR>".to_string() } else { crate::fsutil::size_with_unit(r.size) })
+            .unwrap_or_else(|| "-".to_string());
+        let tail = format!("{} / {}", local_size, remote_size);
+        let tail_w = tail.width();
+        let name_w = width.saturating_sub(tail_w + 6);
+        let name = trunc(&row.rel, name_w);
+        let style = if selected {
+            sel_style(app)
+        } else {
+            popup_style(app)
+        };
+        let mark_style = if selected {
+            sel_style(app)
+        } else {
+            Style::default().fg(mark_color)
+        };
+        let used = 1 + 1 + 1 + name.width();
+        let rest = width.saturating_sub(used + tail_w + 1);
+        lines.push(Line::from(vec![
+            Span::styled(" ", style),
+            Span::styled(mark, mark_style),
+            Span::styled(" ", style),
+            Span::styled(name, style),
+            Span::styled(" ".repeat(rest), style),
+            Span::styled(format!("{tail} "), style),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+    );
+    let foot = format!(
+        " {} changed, {} same, {} remote only   (row {}/{}) ",
+        st.result.changed,
+        st.result.same,
+        st.result.remote_only,
+        if st.result.rows.is_empty() { 0 } else { st.sel + 1 },
+        st.result.rows.len()
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(&foot, width),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(
+            inner.x,
+            inner.y + inner.height - 1,
+            inner.width,
+            1,
+        ),
     );
 }
 

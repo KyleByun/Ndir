@@ -334,6 +334,24 @@ impl App {
                     self.do_delete(paths, permanent);
                 }
             }
+            ConfirmAction::DeleteServer { name } => {
+                let mut list = crate::servers::load();
+                list.retain(|s| s.name != name);
+                if let Err(e) = crate::servers::save(&list) {
+                    self.status = format!("Delete failed: {e}");
+                }
+                if let Some(back) = self.return_modal.take() {
+                    let mut back = *back;
+                    if let Modal::Settings(settings) = &mut back {
+                        settings.reload_servers();
+                        settings.set_status(format!("Deleted: {name}"));
+                    }
+                    self.modal = back;
+                } else {
+                    self.modal = Modal::None;
+                    self.status = format!("Deleted: {name}");
+                }
+            }
             ConfirmAction::Quit => {
                 self.should_quit = true;
             }
@@ -690,6 +708,9 @@ impl App {
             MenuAction::Refresh => self.refresh(),
             MenuAction::Command => self.open_input(InputKind::Command, "Command", ""),
             MenuAction::Settings => self.open_settings(),
+            MenuAction::NetworkServers => {
+                self.open_settings_tab(crate::settings::SettingsTab::Network)
+            }
             MenuAction::Help => self.open_help(),
             MenuAction::About => self.open_about(),
             MenuAction::Quit => {

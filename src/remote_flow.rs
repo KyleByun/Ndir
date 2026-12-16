@@ -1,0 +1,417 @@
+//! Alt-N(서버로 복사) 흐름 — 서버 선택 → 인증 → 원격 폴더 선택 → compare → 업로드.
+//!
+//! 상태 기계는 `App` 의 필드(`flow`, `remote`, `compare_job`)에 있고, 여기에는
+//! 그 전이를 다루는 메서드만 둔다(App 의 다른 모듈과 같은 방식).
+
+use crate::app::{App, Modal};
+use crate::remote_ui::{
+    CompareState, RemotePickState, RemotePrompt, ServerAuthState, ServerPickState, TransferFlow,
+};
+use crate::servers::{AuthKind, ServerDef};
+use crate::ssh::compare::UploadScope;
+use crate::ssh::connect::{Credentials, Secret, Target, DEFAULT_TIMEOUT_MS};
+use crate::ssh::session::{RemoteEvent, RemoteSession};
+use crate::ssh::transfer::{spawn_compare, spawn_upload, UploadAuth, UploadPlan};
+use crate::ssh::{normalize_remote, remote_join, remote_name, remote_parent};
+
+impl App {
+    /// Alt-N — 커서 항목(또는 마크한 항목들)을 서버로 복사하는 흐름을 시작한다.
+    pub fn start_remote_upload(&mut self) {
+        let sources = self.sources();
+        if sources.is_empty() {
+            return;
+        }
+        // 폴더 하나만 골랐으면 그 폴더를, 여러 개/파일이면 현재 폴더에서 고른 이름만 다룬다.
+        let (local_root, names, folder_name) = if sources.len() == 1 && sources[0].is_dir() {
+            let p = sources[0].clone();
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            (p, None, if name.is_empty() { None } else { Some(name) })
+        } else {
+            let names: Vec<String> = sources
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .collect();
+            (self.cwd.clone(), Some(names), None)
+        };
+        self.flow = Some(TransferFlow {
+            local_root,
+            names,
+            folder_name,
+            server: None,
+            password: String::new(),
+            remote_target: String::new(),
+            remote_root: String::new(),
+        });
+        self.modal = Modal::ServerPick(ServerPickState::new());
+    }
+
+    /// 지금 흐름의 연결 정보(서버 + 비밀번호).
+    fn remote_auth(&self) -> Option<UploadAuth> {
+        let flow = self.flow.as_ref()?;
+        let def = flow.server.as_ref()?;
+        Some(UploadAuth {
+            target: Target::from_def(def, if def.port == 0 { 22 } else { def.port }),
+            cred: Credentials {
+                password: if flow.password.is_empty() {
+                    None
+                } else {
+                    Some(Secret::new(flow.password.clone()))
+                },
+                passphrase: None,
+            },
+            accept_new_host: def.host_key.is_none(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        })
+    }
+
+    /// 서버 선택 창에서 Enter — 비밀번호 인증이면 입력 창을, 아니면 바로 연결한다.
+    pub fn server_pick_accept(&mut self) {
+        let def = match &mut self.modal {
+            Modal::ServerPick(st) => match st.selected() {
+                Some(d) => d,
+                None => {
+                    st.status = "No servers — press n to add one".to_string();
+                    return;
+                }
+            },
+            _ => return,
+        };
+        if let Some(flow) = self.flow.as_mut() {
+            flow.server = Some(def.clone());
+            flow.password.clear();
+        }
+        if def.auth == AuthKind::Password {
+            // 볼트에 저장된 비밀번호가 있으면 묻지 않고 바로 연결한다.
+            if let Some(password) = crate::secret::load_password(&def.name) {
+                self.begin_remote_connect(def, password);
+                return;
+            }
+            self.modal = Modal::ServerAuth(ServerAuthState::new(def));
+            return;
+        }
+        self.begin_remote_connect(def, String::new());
+    }
+
+    /// 비밀번호 입력 창에서 Enter.
+    pub fn server_auth_accept(&mut self, mut st: ServerAuthState) {
+        let user = st.user.trim().to_string();
+        if user.is_empty() {
+            st.status = "User is required".to_string();
+            self.modal = Modal::ServerAuth(st);
+            return;
+        }
+        if st.password.is_empty() {
+            st.status = "Password is required".to_string();
+            self.modal = Modal::ServerAuth(st);
+            return;
+        }
+        let mut def = st.def.clone();
+        def.user = user;
+        if let Some(flow) = self.flow.as_mut() {
+            flow.server = Some(def.clone());
+            flow.password = st.password.clone();
+        }
+        self.begin_remote_connect(def, st.password);
+    }
+
+    /// 원격 세션을 백그라운드에서 연다.
+    fn begin_remote_connect(&mut self, def: ServerDef, password: String) {
+        if let Some(flow) = self.flow.as_mut() {
+            flow.server = Some(def);
+            flow.password = password;
+        }
+        let Some(auth) = self.remote_auth() else { return };
+        self.remote = Some(RemoteSession::spawn(auth));
+    }
+
+    /// 원격 세션의 이벤트를 확인한다(있으면 처리하고 true).
+    pub fn poll_remote(&mut self) -> bool {
+        let Some(session) = self.remote.as_ref() else {
+            return false;
+        };
+        let mut events = Vec::new();
+        while let Ok(ev) = session.rx.try_recv() {
+            events.push(ev);
+        }
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            self.handle_remote_event(ev);
+        }
+        true
+    }
+
+    fn handle_remote_event(&mut self, ev: RemoteEvent) {
+        match ev {
+            RemoteEvent::Connected(Ok(info)) => {
+                let (name, root) = match self.flow.as_ref().and_then(|f| f.server.clone()) {
+                    Some(def) => {
+                        let root = def
+                            .remote_dir
+                            .as_deref()
+                            .map(normalize_remote)
+                            .unwrap_or_else(|| info.home.clone());
+                        (def.display_name(), root)
+                    }
+                    None => (String::new(), info.home.clone()),
+                };
+                self.modal = Modal::RemotePick(RemotePickState::new(&name, &info.home, &root));
+                self.remote_list(&root);
+            }
+            RemoteEvent::Connected(Err(e)) => {
+                self.remote = None;
+                let msg = e.to_string();
+                let def = self.flow.as_ref().and_then(|f| f.server.clone());
+                match def {
+                    Some(def) if def.auth == AuthKind::Password => {
+                        let mut st = ServerAuthState::new(def);
+                        st.status = msg;
+                        self.modal = Modal::ServerAuth(st);
+                    }
+                    Some(_) => {
+                        let mut st = ServerPickState::new();
+                        st.status = msg;
+                        self.modal = Modal::ServerPick(st);
+                    }
+                    None => {
+                        self.modal = Modal::None;
+                        self.status = msg;
+                    }
+                }
+            }
+            RemoteEvent::Listed { id, path, result } => {
+                if let Modal::RemotePick(st) = &mut self.modal {
+                    if st.pending_list.as_ref().is_some_and(|(pid, _)| *pid == id) {
+                        st.pending_list = None;
+                        st.busy = false;
+                        match result {
+                            Ok(entries) => st.tree.set_children(&path, &entries[..]),
+                            Err(e) => {
+                                st.tree.mark_failed(&path);
+                                st.status = e.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            RemoteEvent::Op(result) => {
+                let mut refresh: Option<String> = None;
+                if let Modal::RemotePick(st) = &mut self.modal {
+                    st.busy = false;
+                    match result {
+                        Ok(msg) => {
+                            st.status = msg;
+                            refresh = st.refresh_path.take();
+                        }
+                        Err(e) => {
+                            st.refresh_path = None;
+                            st.status = e.to_string();
+                        }
+                    }
+                }
+                if let Some(path) = refresh {
+                    self.remote_list(&path);
+                }
+            }
+        }
+    }
+
+    /// 키 처리 중에 부르는 목록 요청(창 상태는 호출자가 들고 있다).
+    pub fn remote_send_list(&mut self, st: &mut RemotePickState, path: &str) {
+        let id = st.next_id;
+        st.next_id += 1;
+        st.pending_list = Some((id, path.to_string()));
+        st.busy = true;
+        if let Some(session) = self.remote.as_ref() {
+            session.list(id, path);
+        }
+    }
+
+    /// 폴더 생성/이름 변경 입력을 실행한다.
+    pub fn execute_remote_prompt(&mut self, st: &mut RemotePickState, prompt: RemotePrompt, text: String) {
+        match prompt {
+            RemotePrompt::Mkdir { .. } => {
+                if invalid_remote_name(&text) {
+                    st.status = "Invalid folder name".to_string();
+                    return;
+                }
+                let base = st.tree.selected_path().unwrap_or_else(|| st.root.clone());
+                let path = prompt_target(&base, &text);
+                st.refresh_path = Some(base);
+                st.status = format!("Creating {path}…");
+                st.busy = true;
+                if let Some(session) = self.remote.as_ref() {
+                    session.mkdir(&path);
+                }
+            }
+            RemotePrompt::Rename { from, .. } => {
+                if invalid_remote_name(&text) {
+                    st.status = "Invalid folder name".to_string();
+                    return;
+                }
+                let parent = parent_of(&from);
+                let to = prompt_target(&parent, &text);
+                if to == from {
+                    return;
+                }
+                st.refresh_path = Some(parent);
+                st.status = format!("Renaming to {text}…");
+                st.busy = true;
+                if let Some(session) = self.remote.as_ref() {
+                    session.rename(&from, &to);
+                }
+            }
+        }
+    }
+
+    /// 원격 폴더 목록을 요청한다(결과는 `poll_remote` 가 채운다).
+    pub fn remote_list(&mut self, path: &str) {
+        let id = match &mut self.modal {
+            Modal::RemotePick(st) => {
+                let id = st.next_id;
+                st.next_id += 1;
+                st.pending_list = Some((id, path.to_string()));
+                st.busy = true;
+                id
+            }
+            _ => return,
+        };
+        if let Some(session) = self.remote.as_ref() {
+            session.list(id, path);
+        }
+    }
+
+    /// 원격 폴더를 목표로 compare 를 시작한다(Alt-N 흐름).
+    pub fn begin_compare(&mut self, remote_path: &str) {
+        let Some(flow) = self.flow.clone() else { return };
+        let Some(auth) = self.remote_auth() else { return };
+        let target = normalize_remote(remote_path);
+        let remote_root = match &flow.folder_name {
+            Some(name) => remote_join(&target, name),
+            None => target.clone(),
+        };
+        if let Some(f) = self.flow.as_mut() {
+            f.remote_target = target;
+            f.remote_root = remote_root.clone();
+        }
+        if let Modal::RemotePick(st) = &mut self.modal {
+            st.busy = true;
+            st.status = format!("Comparing with {remote_root}…");
+        }
+        self.compare_job = Some(spawn_compare(
+            auth,
+            flow.local_root,
+            remote_root,
+            flow.names,
+        ));
+    }
+
+    /// compare 결과를 확인한다(있으면 처리하고 true).
+    pub fn poll_compare(&mut self) -> bool {
+        let Some(job) = self.compare_job.as_ref() else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(Ok(result)) => {
+                self.compare_job = None;
+                let previous = std::mem::replace(&mut self.modal, Modal::None);
+                let back = match previous {
+                    Modal::RemotePick(mut st) => {
+                        st.busy = false;
+                        Some(Box::new(st))
+                    }
+                    other => {
+                        self.modal = other;
+                        None
+                    }
+                };
+                self.modal = Modal::Compare(CompareState {
+                    result,
+                    sel: 0,
+                    choose_scope: true,
+                    title: "Compare".to_string(),
+                    back,
+                });
+                true
+            }
+            Ok(Err(e)) => {
+                self.compare_job = None;
+                if let Modal::RemotePick(st) = &mut self.modal {
+                    st.busy = false;
+                    st.status = e.to_string();
+                } else {
+                    self.status = e.to_string();
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(_) => {
+                self.compare_job = None;
+                true
+            }
+        }
+    }
+
+    /// compare 창에서 범위를 골라 업로드를 시작한다.
+    pub fn compare_start_upload(&mut self, scope: UploadScope) {
+        let (files, dirs) = match &self.modal {
+            Modal::Compare(st) => st.result.upload_plan(scope),
+            _ => return,
+        };
+        let Some(flow) = self.flow.clone() else { return };
+        let Some(auth) = self.remote_auth() else { return };
+        if files.is_empty() && dirs.is_empty() {
+            if let Modal::Compare(st) = &mut self.modal {
+                st.choose_scope = false;
+                st.title = "Compare — nothing to upload".to_string();
+            }
+            return;
+        }
+        let plan = UploadPlan {
+            local_root: flow.local_root,
+            remote_root: flow.remote_root,
+            files,
+            dirs,
+        };
+        self.modal = Modal::None;
+        self.status = format!("Uploading to {}", plan.remote_root);
+        self.task = Some(spawn_upload(auth, plan));
+    }
+}
+
+/// 원격 이름 변경·생성의 대상 경로를 만든다(`/a/b` + `c` → `/a/b/c`).
+pub fn prompt_target(base: &str, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return base.to_string();
+    }
+    remote_join(base, name)
+}
+
+/// 입력한 이름이 경로 구분자를 포함하는지(폴더 이름에는 쓸 수 없다).
+pub fn invalid_remote_name(name: &str) -> bool {
+    let n = name.trim();
+    n.is_empty() || n == "." || n == ".." || n.contains('/') || n.contains('\0')
+}
+
+/// RemotePrompt 가 지금 무엇을 하려는지 한 줄 설명.
+pub fn prompt_title(prompt: &RemotePrompt) -> &'static str {
+    match prompt {
+        RemotePrompt::Mkdir { .. } => "New folder name",
+        RemotePrompt::Rename { .. } => "Rename to",
+    }
+}
+
+/// 원격 부모 폴더 계산(창 밖에서도 쓰도록).
+pub fn parent_of(path: &str) -> String {
+    remote_parent(path)
+}
+
+/// 원격 마지막 이름(창 밖에서도 쓰도록).
+pub fn name_of(path: &str) -> String {
+    remote_name(path)
+}

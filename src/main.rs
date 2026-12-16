@@ -5,8 +5,13 @@ mod find;
 mod fsutil;
 mod input;
 mod mcd;
+mod remote_flow;
+mod remote_ui;
+mod secret;
+mod servers;
 mod settings;
 mod size_index;
+mod ssh;
 mod snap;
 mod task;
 mod ui;
@@ -538,6 +543,15 @@ fn main() -> io::Result<()> {
     while !quit {
         app.poll_task();
         app.poll_info();
+        if app.poll_probe() {
+            dirty = true;
+        }
+        if app.poll_remote() {
+            dirty = true;
+        }
+        if app.poll_compare() {
+            dirty = true;
+        }
         if app.poll_measure() {
             dirty = true;
         }

@@ -1,0 +1,293 @@
+# Ndir 서버 전송(SFTP) 기능 수행계획
+
+작성: 2026-12-16 · 상태: 검토 대기
+
+## 0. 요구사항
+
+| # | 요구 |
+| - | --- |
+| R1 | 서버를 등록해 두고, 등록 시점에 바로 연결·인증·SFTP 사용 가능 여부를 검증 |
+| R2 | id/pwd 를 안전하게 저장·사용. `~/.ssh` 의 호스트 정보·키·agent 를 활용할 수 있는지 |
+| R3 | 지정한 파일(마크/현재 항목)들을 서버로 전송, 폴더는 재귀로 전송 |
+| R4 | 로컬 폴더와 서버 폴더의 compare |
+| R5 | 대량 전송이 빠를 것(병렬), 이어받기 가능, 덮어쓸 때 **먼저 지우지 않고** 전송이 끝난 뒤에만 교체(중간 실패로 깨진 파일이 남지 않을 것) |
+| R6 | 원격 폴더 생성 / 폴더 이름 변경 / 파일 삭제 / 파일 이름 변경 |
+
+## 1. 전송 방식 — 조사 결과와 선택
+
+후보 두 가지를 프로브로 확인했다.
+
+| 후보 | 장점 | 단점 |
+| --- | --- | --- |
+| **A. `russh` + `russh-sftp` (순수 Rust SFTP 내장)** | 파일별 오류를 정확히 받음, 병렬 채널, 오프셋 쓰기(이어받기), `posix-rename` 원자적 교체, 메타데이터 비교, 비밀번호 인증 in-process. 외부 프로그램 없음 | 바이너리 크기 증가(예상 +2~4MB), `tokio` 추가, 빌드 시간 증가, musl 타깃에 C 컴파일러 필요 |
+| B. 시스템 `ssh`/`sftp` 실행 | 의존성 0 | 배치 스크립트 출력 파싱 취약(공백/줄바꿈 파일명), 병렬은 프로세스 여러 개, 비밀번호는 `SSH_ASKPASS`+`setsid` 우회가 필요, Windows 에는 `rsync` 없음 |
+
+**A 를 추천한다.** 프로브(`/tmp/rprobe`, 임시) 결과:
+
+- `russh 0.66` + `ring` 백엔드(기본 `aws-lc-rs` 는 cmake 필요 → `default-features = false, features = ["ring"]`):
+  - `x86_64-pc-windows-gnu` 빌드 성공(15초). 패키지된 ring 은 pregenerated 오브젝트를 쓰므로 Windows MSVC 에서도 NASM/Perl 불필요.
+  - `x86_64-unknown-linux-gnu` 빌드 성공.
+  - `x86_64-unknown-linux-musl` 은 이 머신에 `x86_64-linux-musl-gcc` 가 없어 실패 →
+    `CC_x86_64_unknown_linux_musl=cc AR_x86_64_unknown_linux_musl=ar` 로 빌드하면 **정적 링크 성공**(`statically linked` 확인).
+    → `scripts/build_release.sh` 의 musl 빌드에 이 두 환경변수를 넣는다(또는 `musl-tools` 설치).
+- `russh-sftp 4.0` 에 `posix_rename`(서버가 `posix-rename@openssh.com` 지원 시 원자적 교체, 미지원 판별 가능), `read_dir`, `set_metadata`, 파일 핸들 read/write 가 모두 있다.
+- `russh` 에 `load_secret_key`, `check_known_hosts_path`, `AgentClient`(Unix 소켓 `SSH_AUTH_SOCK` · Windows named pipe `\\.\pipe\openssh-ssh-agent` · Pageant)가 있다.
+- 추가 크레이트: `russh`, `russh-sftp`, `tokio`(rt/net/io-util/time), `aes-gcm`(+`zeroize`) — 비밀번호 볼트용.
+
+## 2. 새 모듈 구조
+
+| 파일 | 책임 | 대략 |
+| --- | --- | --- |
+| `src/ssh/mod.rs` | 공개 타입(`RemotePath`, `RemoteMeta`, `SshError`) | 60 |
+| `src/ssh/ssh_config.rs` | `~/.ssh/config` 최소 파서(Host/HostName/User/Port/IdentityFile/Include) → 서버 등록 후보 | 150 |
+| `src/ssh/connect.rs` | 연결·호스트키 검증·인증 순서(agent → 키 → 비밀번호), 오류 분류(auth/hostkey/dns/timeout) | 200 |
+| `src/ssh/sftp.rs` | SFTP 래퍼: `list_dir`, `metadata`, `mkdir_p`, `rename`, `posix_rename`+폴백, `remove_file`, `remove_tree`, `open_partial`, `finish_file` | 300 |
+| `src/ssh/transfer.rs` | 전송 계획(로컬 walk → 상대경로), 병렬 워커 N개, 충돌 정책, 이어받기 메타, 진행/취소, 요약·오류 | 450 |
+| `src/ssh/compare.rs` | 로컬·원격 walk → `CompareRow{rel, local, remote, state}` 분류 | 200 |
+| `src/servers.rs` | `ServerDef` 목록 `servers.json` 로드/저장(0600), 호스트키 지문, 연결 테스트 | 200 |
+| `src/secret.rs` | 비밀번호 볼트(AES-256-GCM), 키 파일, 세션 캐시 | 150 |
+| `src/remote_ui.rs` | Servers / ServerEdit / RemoteBrowse / RemoteCompare 모달 그리기 + 키 처리 | 700 |
+| `src/task.rs` | `spawn_upload`, `spawn_remote_op`, `spawn_compare` — 기존 `TaskHandle`/`TaskMsg` 재사용 | +250 |
+| `src/app.rs` / `input.rs` / `ui_dialogs.rs` | `Modal` 변형 4개, 메뉴·단축키 진입, draw_modal 분기 | +150 |
+
+각 워커 스레드는 `tokio::runtime::Builder::new_current_thread().enable_all()` 을 만들고 `block_on` 으로 russh 를 돌린다(기존 `std::thread` + `mpsc` 패턴 유지 — UI 는 지금처럼 폴링).
+
+## 3. 서버 등록과 연결 검증 (R1)
+
+`ServerDef` 필드: `name`, `host`, `port`(22), `user`, `auth`(`agent`|`key`|`password`), `key_file`(선택), `remote_dir`(기본 원격 경로, 선택), `host_key`(지문, 선택).
+
+- 서버 목록 창: `n` 추가, `e` 편집, `d` 삭제, `Enter` 원격 브라우저, `t` 연결 테스트.
+- **Test**: TCP 연결 → 호스트키 확인 → 인증 → SFTP 서브시스템 → `realpath(".")` + 목록 1개. 결과를 한 줄로: `OK  kyle@192.168.0.10:22  home /home/kyle  key SHA256:xxxx` 또는 실패 원인(`Auth failed`, `Host key changed`, `DNS`, `timeout`).
+- **호스트키**: `~/.ssh/known_hosts` 를 먼저 조회(`check_known_hosts_path`). 없으면 지문을 보여주고 "Trust" 확인 후 `servers.json` 에 지문을 저장. 저장된 지문과 다르면 **거부**(중간자 방지).
+- **.ssh 가져오기**: `~/.ssh/config` 의 Host 별칭 목록을 보여 주고 `Enter` 로 폼에 채운다(HostName/User/Port/IdentityFile).
+
+## 4. 자격증명 — `.ssh` 활용과 안전한 저장 (R2)
+
+**`~/.ssh` 에서 가져올 수 있는 것**
+
+| 항목 | 가능 | 방법 |
+| --- | --- | --- |
+| 호스트·사용자·포트·키 경로 | 예 | `~/.ssh/config` 파서 |
+| 개인키(ed25519/rsa/ecdsa, OpenSSH/PEM) | 예 | `load_secret_key`; 암호화된 키는 passphrase 입력(세션 캐시) |
+| ssh-agent | 예 | `SSH_AUTH_SOCK`(Unix), `\\.\pipe\openssh-ssh-agent`(Windows), Pageant |
+| 호스트키 검증 | 예 | `~/.ssh/known_hosts` |
+| 비밀번호 | **아니오** | OpenSSH 는 비밀번호를 `.ssh` 에 저장하지 않는다 → 별도 처리 |
+
+**비밀번호 저장 정책(제안)**
+
+1. 기본 인증은 **agent/키** — 저장할 비밀이 없다.
+2. 비밀번호는 기본적으로 **저장하지 않는다**(세션 메모리 캐시만; 종료 시 사라짐).
+3. 사용자가 "Save password" 를 켜면:
+   - Windows: DPAPI(`CryptProtectData`, `windows-sys`)로 암호화해 `servers.json` 과 분리된 `secrets.json` 에 저장.
+   - Linux/macOS: `~/.config/ndir/secrets.vault` — AES-256-GCM 암호문 + nonce. 암호화 키는 `~/.config/ndir/vault.key`(0600, 32바이트 랜덤).
+   - 문서에 정직하게 명시: "설정 파일·백업 유출은 막지만, 같은 계정으로 도는 다른 프로그램까지 막지는 못한다."
+4. 비밀번호는 `config.json`·로그·argv·환경변수에 절대 쓰지 않는다. 화면에는 마스킹(`••••`), 버퍼는 drop 시 `zeroize`.
+
+## 5. 전송 엔진 (R3, R5)
+
+**계획 단계** — 원본 = 마크된 항목 전체, 마크가 없으면 현재 항목(파일 1개 또는 폴더 전체).
+
+- 로컬 walk 로 `(src_path, rel_path, size, mtime)` 목록과 폴더 목록을 만든다. 목표 원격 경로 = 선택한 원격 폴더 + rel.
+- 심볼릭 링크: 기본은 링크 대상을 복사(순환 방지), 링크 보존 옵션은 후속.
+- 빈 폴더도 원격에 만든다.
+
+**병렬 전송**
+
+- SSH 연결 1개를 열고 그 위에 SFTP 채널을 N개 연다(기본 **4**, 설정 1–16, `config.remote_streams`).
+- 파일 하나 안에서는 청크 쓰기를 파이프라인(응답을 기다리지 않고 최대 8–16개 in-flight). 서버 `limits@openssh.com` 확장으로 최대 패킷(보통 32KB~256KB) 확인 후 그 크기로.
+- 진행률: 바이트/파일 수, 현재 파일 이름, 속도(MB/s)·남은 시간(선택).
+
+**이어받기**
+
+- 전송 중 파일은 원격에서 `.{name}.ndir-part` 에 쓰고, 옆에 `.{name}.ndir-part.meta`(`{"size":로컬크기,"mtime":소스mtime}`)를 둔다.
+- 같은 이름의 part 가 있고 meta 가 현재 원본과 일치하며 part 크기 < 원본 크기면 → 그 오프셋에서 **이어 쓴다**(append).
+- meta 가 없거나 다르면(원본이 바뀜) part 를 버리고 처음부터.
+- 취소(Esc)해도 part 는 남긴다 → 다시 실행하면 이어받는다.
+
+**안전한 덮어쓰기 (요구사항의 핵심)**
+
+1. 원격 기존 파일은 **절대 먼저 지우지 않는다**. 데이터는 전부 part 로 흐른다.
+2. 완료되면 원격 크기 == 원본 크기를 확인한다(`metadata`). 다르면 실패로 기록하고 기존 파일은 그대로 둔다.
+3. 교체: `posix-rename@openssh.com` 를 서버가 지원하면 `posix_rename(part → 원격이름)` 한 번으로 원자적 교체.
+4. 미지원 서버는 로컬 `replace_with`/`stash` 와 같은 3단계: 기존 → `.{name}.ndir-bak-<pid>`, part → 이름, 성공 시 bak 삭제; 두 번째 단계 실패 시 bak 복원. 복원도 실패하면 bak 위치를 오류에 적는다.
+5. 성공 후 `set_metadata` 로 원본 mtime 을 원격에 맞춘다(compare 가 불필요하게 "다름"을 보이지 않게).
+6. 충돌 처리: 원격에 같은 이름이 있으면 로컬 복사와 같은 `Conflict` 창 — Overwrite / Overwrite all / Skip / Skip all / Cancel.
+7. 오류/취소로 남은 `.ndir-part`·`.ndir-bak-*` 는 임시 이름이라 실제 파일을 가리지 않는다. 원격을 보여 줄 때(브라우저/compare)는 `.ndir-part`/`.ndir-bak-*` 를 기본 숨김 처리.
+
+**오류·취소·보고**
+
+- 파일 하나 실패는 그 파일만 실패로 기록하고 나머지를 계속한다(로컬 삭제 워커의 `partial` 보고와 같은 모델).
+- 요약: `Upload done: 123 item(s), 2 failed` + 실패 경로/원인 목록 창(최대 20개 + "… N more").
+- 연결이 끊기면 재연결 1회(백오프) 후 이어서; 그래도 실패하면 남은 파일을 실패로 기록.
+- 검증 옵션 `verify_upload`(기본 꺼짐): 켜면 원격에서 다시 읽어 SHA-256 비교(느림).
+
+## 6. 원격 브라우저와 관리 연산 (R6)
+
+`Modal::RemoteBrowse` — 서버의 원격 폴더를 보여 주는 창:
+
+- `Up/Down` 이동, `Enter` 내려가기, `Backspace` 상위, `Home` 홈(`realpath(".")`), 글자 점프, `.` 숨김 토글, `F2` 다시 읽기.
+- `F7` 새 폴더(이름 입력), `F6` 이름 변경, `F8` 삭제(확인 창, 폴더는 재귀; 원격 삭제는 되돌릴 수 없다고 경고), `F5` 업로드 — 로컬에서 마크한 항목을 이 원격 폴더로.
+- `Tab` = 로컬/원격 전환은 하지 않는다(로컬 목록은 그대로 뒤에 있고, 업로드 경로 선택 창은 따로).
+- 목록 가져오기·mkdir·rename·delete 는 전부 워커 스레드에서 하고 UI 는 "Working…" 상태만 표시(원격은 지연이 있어 UI 를 막으면 안 된다).
+- 이름 변경/삭제 결과는 같은 패턴(`tree_after_task`/`restore_*`)으로 창을 다시 읽는다.
+
+## 7. Compare (R4)
+
+- 진입: 메뉴/단축키 → 서버 → 원격 폴더(브라우저 또는 직접 입력) 선택. 로컬 쪽은 현재 폴더(또는 마크한 폴더 하나).
+- 워커에서 로컬·원격 트리를 모두 걸어 **상대 경로 기준**으로 합친다.
+- 분류: `Same` / `Local only` / `Remote only` / `Local newer` / `Remote newer` / `Size differs` / `Type differs`(폴더 vs 파일).
+  - size 가 다르면 `Size differs`, 같으면 mtime(±2초 허용) 으로 newer 판정. `Deep`(양쪽 SHA-256) 옵션은 후속.
+- 표시: 상태 마크(`=`, `+`, `-`, `L`, `R`, `≠`), 로컬 크기·시각, 원격 크기·시각, 이름. 스크롤·선택은 찾기 결과 창과 같은 방식.
+- 동작: `r` 다시 비교, `Space` 선택, (후속) `u` 선택 항목 업로드.
+- 대용량: 스캔 중 진행 표시(`Scanning… n files`), `Esc` 취소.
+
+## 8. UI 진입과 키
+
+- `F12` 메뉴에 `Server` 절: `Servers…`, `Upload to server…`, `Compare with server…`.
+- 단축키(제안): `Ctrl+U` 업로드, `Ctrl+B` 원격 브라우저(서버 목록). 현재 `ctrl_char` 에 u·b 는 비어 있다. `Shift+S` 는 이미 size 정렬이므로 쓰지 않는다.
+- 창 제목은 `[ Servers ]`, `[ Server ]`, `[ Remote ]`, `[ Compare ]` — 프로젝트 규칙(`[ Name ]  Key: action`).
+- 업로드 흐름: 서버 선택 → 원격 경로 선택(원격 브라우저 + 아래 `Target:` 입력줄 — ChooseDir 와 같은 모양) → 충돌 창 → 진행 바(`Esc` 취소) → 요약/오류.
+
+## 9. 저장 형식
+
+`~/.config/ndir/servers.json` (0600):
+
+```json
+{"version": 1, "servers": [
+  {"name": "nas", "host": "192.168.0.10", "port": 22, "user": "kyle",
+   "auth": "agent", "key_file": null, "remote_dir": "/volume1/share",
+   "host_key": "SHA256:..."}
+]}
+```
+
+`config.json` 에 추가할 비밀 없는 설정: `remote_streams`(4), `verify_upload`(false), `remote_timeout_ms`(15000), `remote_skip_partial_files`(true).
+
+## 10. 테스트 계획
+
+- **단위**: ssh_config 파서, compare 분류(size/mtime/type/only), part·meta 이름 규칙, 볼트 암복호 왕복, Windows 로컬 경로 → 원격 경로 변환, 호스트키 지문 비교.
+- **통합(로컬 sshd)**: 이 머신에 `/usr/sbin/sshd`·`ssh-keygen`·`sftp-server` 가 있다. 테스트가 임시 폴더에 host key·authorized_keys·sshd_config(임의 포트, `-D -f … -o PidFile=…`)를 만들고 `Stdio::null` + `Drop` 정리로 띄운다. sshd 가 없으면 skip.
+  - 키 인증 연결, 잘못된 인증 실패, 호스트키 변경 거부
+  - 파일 1개 업로드, 폴더 재귀(빈 폴더 포함), 원격 mkdir/rename/delete
+  - 이어받기: 미리 만든 작은 `.ndir-part` + meta 에서 오프셋 재개, meta 불일치면 재시작
+  - 안전한 덮어쓰기: 기존 파일 내용이 남아 있는지 확인, 전송 실패(읽기 불가 로컬 파일/권한 없는 원격 폴더) 시 기존 원격 파일이 그대로인지 확인
+  - compare 분류 결과
+- **UI**: `--snapshot` 으로 Servers / Remote / Compare 창 레이아웃 검증(기존 테스트 방식).
+- **수동**: 대용량(수 GB) 중간에 연결을 끊고 재개, 병렬 1 vs 4 속도 비교, Windows MSVC 빌드 + 실제 서버.
+
+## 11. 마일스톤
+
+| 단계 | 내용 | 검증 |
+| --- | --- | --- |
+| M1 | 의존성·musl 빌드 스크립트 조정, `ssh/connect`(agent/key/password, known_hosts), `sftp` 래퍼, `servers.json`, Servers 모달 + Test + `.ssh/config` 가져오기 | 단위 테스트 + sshd 통합(연결/인증) |
+| M2 | 전송 엔진: 계획, 단일 스트림 업로드, part+meta, 이어받기, 원자적 교체(2단계 폴백), 충돌 창, 진행바, 취소, 요약·오류 | sshd 통합(업로드/재개/덮어쓰기/실패 보존) |
+| M3 | 병렬 N 스트림, 파이프라인 쓰기, limits, 속도 표시, verify 옵션 | 대용량 속도 측정 |
+| M4 | RemoteBrowse: 목록, mkdir/rename/delete, Upload 경로 선택 | snapshot + sshd |
+| M5 | Compare 창 | snapshot + sshd |
+| M6 | 비밀번호 안전 저장(DPAPI/볼트), (선택) compare 에서 업로드 | 단위 + 수동 |
+| M7 | README(en/ko) 갱신, 버전·릴리스 | 빌드 3타깃 |
+
+M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰기). M3 이후가 성능·편의.
+
+## 12. 결정이 필요한 것
+
+1. **전송 방식**: russh 내장 SFTP(A, 추천) vs 시스템 ssh/sftp 호출(B).
+2. **비밀번호 저장**: (a) 기본 저장 안 함 + "Save" 시 DPAPI/Linux 키파일 볼트(추천) / (b) 항상 OS 키체인만(없으면 저장 불가) / (c) 마스터 비밀번호로 잠근 볼트.
+3. **compare 후 동작**: 표시만(추천: 1차는 표시+선택 업로드) vs 자동 동기화(업로드/다운로드 미러).
+4. **다운로드(서버→로컬)** 를 1차 범위에 넣을지 — 추천: 업로드·관리·compare 먼저, 다운로드는 같은 엔진으로 후속.
+5. `musl` 빌드에 필요한 `CC_x86_64_unknown_linux_musl=cc` 를 스크립트에 넣는 것(또는 `musl-tools` 설치) 승인 여부.
+
+## 13. 추가 확정 사항 (2026-12-16 사용자 결정)
+
+### 결정 요약
+
+1. 전송 방식: **russh + russh-sftp 내장(A)**.
+2. 비밀번호: 기본 저장 안 함, 사용자가 Save 를 켜면 Windows DPAPI / Linux·macOS 키파일 볼트.
+3. compare 후 동작: **표시 + 선택 업로드**.
+4. 다운로드(서버→로컬)는 후속. 1차는 업로드·원격 관리·compare.
+5. `scripts/build_release.sh` 에 `CC_x86_64_unknown_linux_musl=cc`, `AR_x86_64_unknown_linux_musl=ar` 를 넣는다.
+
+### 서버 설정 화면 — Settings > Network 탭
+
+- `F12` 메뉴의 **Tools > Network servers** 가 **Settings 창의 Network 탭으로 바로 연다**
+  (`SettingsTab::Network`, 탭 순서는 `Display / Colors / Shortcut / Network / Font / About` —
+  "Shortcut 아래 Network").
+- Network 탭 내용(오른쪽 본문):
+  - **맨 위 상단: `+ Add server` 버튼** — `Enter`(또는 클릭)로 새 서버 편집 팝업.
+  - 그 아래 서버 목록: `이름  user@host:port  [auth]`. 선택 줄이 커서 행(`Enter` 로 편집 팝업).
+  - 목록 아래(항목 끝): `n` 추가, `e`/`Enter` 편집, `d` 삭제, `t` 연결 테스트,
+    `i` `.ssh/config` 가져오기. 화면 맨 아래 힌트 줄에 키 안내.
+- 항목을 클릭하거나 `Enter` 를 누르면 **서버 편집 팝업**(별도 `Modal::ServerEdit`)이 열린다.
+  - 필드: Name, Host, Port, User, Auth(`agent` | `key` | `password`), Key file, Password,
+    Save password(체크), Remote dir.
+  - 필드 이동 `Tab`/`Up`/`Down`, 값 편집은 `Enter`(입력줄), `Ctrl+S`/`Save` = 저장 전에
+    **연결 테스트를 먼저 수행**하고 성공하면 저장 + 호스트키 지문 기록, 실패하면 이유 표시.
+  - `Esc` 닫기(변경 저장 안 함). 삭제(`d`)는 확인 창.
+  - 편집 팝업은 `back` 으로 Settings(Network 탭) 상태를 보관한다.
+
+### Alt-N — 서버로 복사 (선택/현재 항목 업로드)
+
+`Alt-N` 을 누르면 **네트워크 서버 선택 화면**(`Modal::ServerPick`)이 뜬다:
+
+1. 서버 목록(등록된 서버; `n` 으로 새 서버 등록 → 편집 팝업). 선택 후 `Enter`.
+2. 자격증명이 없으면(비밀번호 인증이고 세션 캐시에 없으면) **id/pwd 입력** 단계
+   — user 는 저장값으로 미리 채우고, password 를 묻는다. `Enter` 인증.
+3. 연결 후 **원격 폴더 선택**(`Modal::RemotePick`) — 목록 보기는 **기존 NCD 트리 그대로**
+   (같은 모양·같은 키: `Up/Down`, `Left` 접기/상위, `Right` 펼침, `Enter` 이동, `.` 숨김,
+   `F2` 다시 읽기, `F3` 드라이브(로컬 전용), `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제,
+   `F9` 크기). 이 창에서 **폴더 생성/삭제/이름 변경**이 가능하다.
+   아래 `Target:` 줄(`Tab` 포커스)에 원격 경로를 직접 입력해도 된다.
+4. `Enter` 로 폴더를 고르면(또는 `Target` 확정) **복사 전에 비교**가 자동으로 시작된다.
+   - 로컬 쪽 = 현재 폴더, 또는 **폴더 하나를 마크해 두었으면 그 폴더**(폴더가 아니면 그
+     파일들의 부모 폴더, 비교 범위를 해당 항목으로 좁힌다).
+   - 결과 창(compare)에서 변경분(`Local newer / Local only / Size differs / Type differs`)만
+     복사할지, **모두** 복사할지 고른다(`c` = changed only, `a` = all, `Esc` 취소).
+   - 대상 폴더 자체(폴더를 마크한 경우)는 원격 `Target` 폴더 *아래에* 같은 이름으로
+     만들어지는 것이 아니라, 마크한 폴더의 **내용**이 원격 `Target` 로 들어간다.
+     (로컬 복사와 같은 규칙: 폴더를 복사하면 대상 안에 폴더 이름이 생기지만, 여기서는
+     "이 폴더와 서버 폴더를 동기화" 라는 의미가 분명하도록 폴더 이름을 유지한다 —
+     선택이 폴더 1개면 `Target/<폴더이름>/…` 로 복사한다.)
+5. 충돌 창(Overwrite / All / Skip / Skip all / Cancel) → 진행 바(`Esc` 취소) → 요약/오류.
+
+- `Alt-N` 이 이미 쓰이는지 확인 필요: 현재 `Alt-F`(찾기 기록)만 있고 `Alt-N` 은 비어 있다.
+- `Alt-N` 후 비교 단계는 compare 창(`Modal::Compare`)을 재사용하고, 하단에 `c`/`a` 힌트를
+  표시한다.
+
+### 단계 재조정
+
+| 단계 | 내용 |
+| --- | --- |
+| M1 | 의존성·musl 빌드 env, 연결·인증·known_hosts, SFTP 래퍼, `servers.json`, Settings Network 탭 + 편집 팝업 + 연결 테스트 + `.ssh/config` 가져오기 |
+| M2 | compare 코어(로컬/원격 walk·분류), 업로드 엔진(part+meta·이어받기·원자적 교체·충돌·진행·취소) + 단일 스트림 |
+| M3 | Alt-N 흐름: 서버 선택 → id/pwd → 원격 폴더 선택(NCD) → 자동 compare → changed/all 선택 → 업로드 |
+| M4 | 병렬 N 스트림·파이프라인 쓰기·limits·속도 표시·verify 옵션 |
+| M5 | 원격 관리 연산(F6/F7/F8) — RemotePick 안에서 완성 |
+| M6 | 비밀번호 볼트(DPAPI / 키파일 AES-GCM) |
+| M7 | compare 창 단독 진입(메뉴), README(en/ko), 릴리스 |
+
+
+## 14. 진행 현황 (2026-12-16)
+
+| 단계 | 상태 | 내용 |
+| --- | --- | --- |
+| M1 | 완료 | 의존성(russh 0.66 ring, russh-sftp 4, tokio, aes-gcm, zeroize), `build_release.sh` musl CC env, `ssh/connect`(agent/key/password, known_hosts + 저장 지문), `ssh/sftp`, `ssh/ssh_config`, `servers.json`, Settings > Network 탭 + 서버 편집 팝업 + 연결 테스트 + `.ssh/config` 가져오기 |
+| M2 | 완료 | `ssh/compare`(walk·분류·upload_plan), `ssh/transfer`(part+meta, 이어받기, posix-rename 또는 백업 3단계 교체, 크기 확인, 충돌 규칙, 진행/취소, 요약·오류) |
+| M3 | 완료 | Alt-N 흐름: ServerPick → ServerAuth(비밀번호만) → RemotePick(NCD 모양 트리, Target 줄) → 자동 compare → c(변경분)/a(전체) → 업로드 |
+| M4 | 부분 | 쓰기 파이프라인(16 in-flight, 32 KiB)은 russh-sftp 기본으로 사용. **파일 여러 개 병렬 전송은 미구현**(순차). 속도 표시·verify 옵션 미구현 |
+| M5 | 완료 | RemotePick 안에서 F6 rename / F7 mkdir / F8 delete(하위 재귀, 기준·홈 폴더 보호, y/n 확인) |
+| M6 | 완료 | `secret.rs`: AES-256-GCM 볼트(`secrets.vault` + 0600 `vault.key`). Save password 를 켠 서버만 저장, 저장된 비밀번호가 있으면 Alt-N 에서 로그인 창을 건너뛴다 |
+| M7 | 완료 | README(en/ko) 에 서버 절·Alt-N·안전 규칙·볼트 한계 추가, Help 목록 추가 |
+
+### 검증
+
+- 단위: ssh_config 파서, compare 분류/업로드 계획, walk_local, 서버 저장, 볼트 암복호, part/meta 이름, remote 경로 정규화, 원격 UI 상태.
+- 통합(로컬 sshd 임시 기동, `src/ssh/test_sshd.rs`): 키 인증 성공/실패, 비밀번호 필요 오류, 저장 지문 일치/불일치, SFTP 목록·mkdir·rename·delete, 업로드(폴더+파일, 교체, 실패 시 기존 파일 보존, 이어받기, meta 불일치 재시작, Skip 충돌), compare, Alt-N 전체 흐름(폴더/선택 파일), 원격 폴더 생성·삭제 키 조작, 비밀번호 서버 로그인 단계.
+- `cargo check --target x86_64-pc-windows-gnu`, `cargo check --target x86_64-unknown-linux-musl`(CC env) 경고 0.
+
+### 미구현 / 후속
+
+1. 파일 여러 개 병렬 전송(M4) — 순차 업로드, 파이프라인 쓰기만.
+2. 업로드 후 해시 검증 옵션(`verify_upload`).
+3. SFTP 다운로드(서버 → 로컬), compare 에서 선택 다운로드.
+4. Deep compare(양쪽 SHA-256).
+5. Windows DPAPI 저장(현재는 Linux 와 같은 AES 볼트).
+6. 원격 세션 유휴 재연결(연결이 끊기면 다음 작업이 실패로 보고된다).

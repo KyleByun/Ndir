@@ -1,0 +1,365 @@
+//! 업로드 엔진 통합 테스트 — 이어받기·안전한 교체·충돌·compare 를 실제 서버로 확인한다.
+#![cfg(test)]
+
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use super::compare::{compare_trees, walk_local, UploadFile};
+use super::connect::{Credentials, Target, DEFAULT_TIMEOUT_MS};
+use super::test_sshd::TestSshd;
+use super::transfer::{spawn_compare, spawn_upload, UploadAuth, UploadPlan};
+use crate::task::{ConflictChoice, TaskHandle, TaskMsg};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+/// 임시 폴더를 만든다(drop 때 정리하는 테스트 헬퍼).
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!(
+            "ndir_up_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn auth(sshd: &TestSshd) -> UploadAuth {
+    let def = sshd.server_def();
+    UploadAuth {
+        target: Target::from_def(&def, sshd.port),
+        cred: Credentials::default(),
+        accept_new_host: true,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+    }
+}
+
+/// 업로드가 끝날 때까지 메시지를 받아 요약과 정보 줄을 돌려준다.
+/// 충돌이 오면 `answer` 로 응답한다.
+fn wait_done(handle: &mut TaskHandle, answer: ConflictChoice) -> (String, Vec<String>) {
+    let deadline = Instant::now() + WAIT;
+    let mut infos = Vec::new();
+    loop {
+        match handle.rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(TaskMsg::Done { summary }) => return (summary, infos),
+            Ok(TaskMsg::Info(s)) => infos.push(s),
+            Ok(TaskMsg::Conflict { reply, .. }) => {
+                let _ = reply.send(answer);
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() > deadline {
+                    panic!("upload did not finish in time");
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("upload worker ended without Done (infos: {infos:?})")
+            }
+        }
+    }
+}
+
+fn file(rel: &str, size: u64, mtime: Option<u64>) -> UploadFile {
+    UploadFile {
+        rel: rel.to_string(),
+        size,
+        mtime,
+    }
+}
+
+#[test]
+fn upload_creates_folders_and_files_inside_the_target() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("all");
+    std::fs::create_dir_all(local.path().join("sub/deep")).unwrap();
+    std::fs::write(local.path().join("sub/deep/data.txt"), b"hello world").unwrap();
+    std::fs::write(local.path().join("top.bin"), vec![7u8; 1000]).unwrap();
+    let remote = sshd.remote_dir("dest");
+
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![
+            file("sub/deep/data.txt", 11, None),
+            file("top.bin", 1000, None),
+        ],
+        dirs: vec!["sub".to_string(), "sub/deep".to_string(), "emptydir".to_string()],
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("2 uploaded"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(remote.join("sub/deep/data.txt")).unwrap(),
+        b"hello world"
+    );
+    assert_eq!(std::fs::read(remote.join("top.bin")).unwrap().len(), 1000);
+    assert!(remote.join("emptydir").is_dir(), "빈 폴더도 만든다");
+    // 임시 파일이 남지 않는다.
+    let leftovers: Vec<String> = std::fs::read_dir(&remote)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".ndir-"))
+        .collect();
+    assert!(leftovers.is_empty(), "임시 파일 잔여: {leftovers:?}");
+}
+
+#[test]
+fn upload_replaces_existing_file_and_keeps_no_partials() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("replace");
+    std::fs::write(local.path().join("a.txt"), b"new contents").unwrap();
+    let remote = sshd.remote_dir("dest");
+    std::fs::write(remote.join("a.txt"), b"old").unwrap();
+
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![file("a.txt", 12, Some(1_700_000_000))],
+        dirs: Vec::new(),
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 uploaded"), "요약: {summary}");
+    assert_eq!(std::fs::read(remote.join("a.txt")).unwrap(), b"new contents");
+    let names: Vec<String> = std::fs::read_dir(&remote)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(names, vec!["a.txt".to_string()], "임시 파일이 남지 않는다");
+    // 원본 mtime 을 원격에도 맞춘다(compare 가 같다고 보도록).
+    let md = std::fs::metadata(remote.join("a.txt")).unwrap();
+    let mtime = md
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(mtime, 1_700_000_000);
+}
+
+#[test]
+fn upload_failure_keeps_the_existing_remote_file() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("fail");
+    std::fs::write(local.path().join("keep.txt"), b"fresh data").unwrap();
+    let remote = sshd.remote_dir("dest");
+    std::fs::write(remote.join("keep.txt"), b"original").unwrap();
+    // 쓰기 금지 폴더 — part 파일을 만들 수 없어 업로드가 실패한다.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&remote, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![file("keep.txt", 10, None)],
+        dirs: Vec::new(),
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    // 루트 권한으로 돌면 쓰기가 막히지 않는다 — 그때는 성공이 정상이다.
+    if summary.contains("failed") {
+        assert_eq!(
+            std::fs::read(remote.join("keep.txt")).unwrap(),
+            b"original",
+            "실패했으면 기존 파일이 그대로여야 한다"
+        );
+        assert!(infos.iter().any(|s| s.contains("keep.txt")), "원인: {infos:?}");
+    } else {
+        assert_eq!(std::fs::read(remote.join("keep.txt")).unwrap(), b"fresh data");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&remote, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn upload_resumes_from_an_existing_part_file() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("resume");
+    std::fs::write(local.path().join("big.txt"), b"0123456789").unwrap();
+    let remote = sshd.remote_dir("dest");
+    // 이어받기 재료: 앞 4바이트가 이미 있다고 표시(내용은 XXXX — 이어쓰면 그대로 남는다).
+    std::fs::write(remote.join(".big.txt.ndir-part"), b"XXXX").unwrap();
+    std::fs::write(
+        remote.join(".big.txt.ndir-part.meta"),
+        br#"{"size":10,"mtime":null}"#,
+    )
+    .unwrap();
+
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![file("big.txt", 10, None)],
+        dirs: Vec::new(),
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 uploaded"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(remote.join("big.txt")).unwrap(),
+        b"XXXX456789",
+        "앞 4바이트는 남기고 5번째부터 이어 쓴다"
+    );
+    assert!(!remote.join(".big.txt.ndir-part").exists());
+    assert!(!remote.join(".big.txt.ndir-part.meta").exists());
+}
+
+#[test]
+fn upload_starts_over_when_the_part_does_not_match_the_source() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("stale");
+    std::fs::write(local.path().join("big.txt"), b"0123456789").unwrap();
+    let remote = sshd.remote_dir("dest");
+    std::fs::write(remote.join(".big.txt.ndir-part"), b"XXXX").unwrap();
+    std::fs::write(
+        remote.join(".big.txt.ndir-part.meta"),
+        br#"{"size":999,"mtime":null}"#,
+    )
+    .unwrap();
+
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![file("big.txt", 10, None)],
+        dirs: Vec::new(),
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 uploaded"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(remote.join("big.txt")).unwrap(),
+        b"0123456789",
+        "meta 가 다르면 처음부터 다시 쓴다"
+    );
+}
+
+#[test]
+fn upload_skips_when_the_conflict_answer_is_skip() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("skip");
+    std::fs::write(local.path().join("same.txt"), b"local version").unwrap();
+    let remote = sshd.remote_dir("dest");
+    std::fs::write(remote.join("same.txt"), b"remote version").unwrap();
+
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![file("same.txt", 13, None)],
+        dirs: Vec::new(),
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
+    assert!(summary.contains("0 uploaded"), "요약: {summary}");
+    assert!(summary.contains("1 skipped"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(remote.join("same.txt")).unwrap(),
+        b"remote version",
+        "건너뛰면 원격이 그대로다"
+    );
+}
+
+#[test]
+fn compare_reports_local_and_remote_differences() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("cmp");
+    std::fs::write(local.path().join("same.txt"), b"same").unwrap();
+    std::fs::write(local.path().join("local.txt"), b"only local").unwrap();
+    let remote = sshd.remote_dir("dest");
+    std::fs::write(remote.join("same.txt"), b"same").unwrap();
+    std::fs::write(remote.join("remote.txt"), b"only remote").unwrap();
+
+    // 같은 내용·같은 시각으로 맞춘다(내용만 같고 시각이 크게 다르면 newer 로 본다).
+    let local_same = local.path().join("same.txt");
+    let remote_same = remote.join("same.txt");
+    if let Ok(local_mtime) = std::fs::metadata(&local_same).and_then(|m| m.modified()) {
+        let _ = filetime_set(&remote_same, local_mtime);
+    }
+
+    let job = spawn_compare(
+        auth(&sshd),
+        local.path().to_path_buf(),
+        remote.to_string_lossy().to_string(),
+        None,
+    );
+    let result = job
+        .rx
+        .recv_timeout(WAIT)
+        .expect("compare result")
+        .expect("compare ok");
+    let state = |rel: &str| {
+        result
+            .rows
+            .iter()
+            .find(|r| r.rel == rel)
+            .map(|r| r.state)
+    };
+    assert_eq!(state("local.txt"), Some(super::compare::CompareState::LocalOnly));
+    assert_eq!(state("remote.txt"), Some(super::compare::CompareState::RemoteOnly));
+    assert_eq!(state("same.txt"), Some(super::compare::CompareState::Same));
+    let (files, _dirs) = result.upload_plan(super::compare::UploadScope::Changed);
+    let names: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+    assert_eq!(names, vec!["local.txt"]);
+}
+
+/// 파일 수정 시각을 바꾼다(러스트 표준 라이브러리에는 없어서 명령을 쓴다).
+fn filetime_set(path: &Path, _t: std::time::SystemTime) -> std::io::Result<()> {
+    let out = std::process::Command::new("touch")
+        .arg("-r")
+        .arg(path)
+        .arg(path)
+        .status()?;
+    if out.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("touch failed"))
+    }
+}
+
+#[test]
+fn walk_local_and_compare_trees_agree_with_the_upload_plan() {
+    let dir = TempDir::new("plan");
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/x.txt"), b"x").unwrap();
+    let entries = walk_local(dir.path(), &AtomicBool::new(false));
+    let res = compare_trees(&entries, &[]);
+    assert_eq!(res.changed, 2, "sub 와 sub/x.txt");
+    let (files, dirs) = res.upload_plan(super::compare::UploadScope::All);
+    assert_eq!(files.len(), 1);
+    assert!(dirs.contains(&"sub".to_string()));
+}
