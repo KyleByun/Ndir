@@ -397,30 +397,14 @@ pub fn filter_top_names(entries: Vec<TreeEntry>, names: &[String]) -> Vec<TreeEn
 }
 
 /// 긴 문장을 폭에 맞춰 줄바꿈한다(공백에서 자르고, 폭보다 긴 단어는 글자 단위로 자른다).
+///
+/// **공백 문자는 하나도 잃지 않는다** — `backup  2026` 같은 실제 경로의 연속 공백이
+/// 그대로 남아야 사용자가 경로를 찾을 수 있다.
 pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
     let mut out: Vec<String> = Vec::new();
-    let mut line = String::new();
-    let mut line_w = 0usize;
-    for word in text.split(' ') {
-        let ww = word.width();
-        if ww == 0 {
-            continue;
-        }
-        if line_w == 0 {
-            push_word(&mut out, &mut line, &mut line_w, word, width);
-        } else if line_w + 1 + ww <= width {
-            line.push(' ');
-            line.push_str(word);
-            line_w += 1 + ww;
-        } else {
-            out.push(std::mem::take(&mut line));
-            line_w = 0;
-            push_word(&mut out, &mut line, &mut line_w, word, width);
-        }
-    }
-    if !line.is_empty() {
-        out.push(line);
+    for para in text.split('\n') {
+        wrap_paragraph(para, width, &mut out);
     }
     if out.is_empty() {
         out.push(String::new());
@@ -428,20 +412,67 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// 한 단어를 현재 줄에 붙인다. 폭보다 길면 글자 단위로 나눠 여러 줄에 넣는다.
-fn push_word(
+/// 한 문단을 줄로 나눈다. 공백 덩어리와 단어를 번갈아 넣어 공백을 모두 보존한다.
+fn wrap_paragraph(para: &str, width: usize, out: &mut Vec<String>) {
+    if para.is_empty() {
+        out.push(String::new());
+        return;
+    }
+    let mut line = String::new();
+    let mut line_w = 0usize;
+    for token in space_tokens(para) {
+        let tw = token.width();
+        if line_w + tw <= width {
+            line.push_str(&token);
+            line_w += tw;
+        } else if tw > width {
+            // 폭보다 긴 토큰 — 줄을 비우고 글자 단위로 채운다.
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+                line_w = 0;
+            }
+            push_chars(out, &mut line, &mut line_w, &token, width);
+        } else {
+            out.push(std::mem::take(&mut line));
+            line.push_str(&token);
+            line_w = tw;
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+}
+
+/// 공백 덩어리와 나머지 글자 덩어리로 나눈다(공백은 빼지 않는다).
+fn space_tokens(text: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_space: Option<bool> = None;
+    for ch in text.chars() {
+        let is_space = ch.is_whitespace();
+        if let Some(prev) = cur_space {
+            if prev != is_space {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        }
+        cur_space = Some(is_space);
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// 토큰을 글자 단위로 현재 줄에 채운다(폭을 넘으면 줄을 바꾼다).
+fn push_chars(
     out: &mut Vec<String>,
     line: &mut String,
     line_w: &mut usize,
-    word: &str,
+    token: &str,
     width: usize,
 ) {
-    if word.width() <= width {
-        line.push_str(word);
-        *line_w = word.width();
-        return;
-    }
-    for ch in word.chars() {
+    for ch in token.chars() {
         let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
         if *line_w + cw > width && *line_w > 0 {
             out.push(std::mem::take(line));
@@ -452,29 +483,28 @@ fn push_word(
     }
 }
 
-/// 비교 경고 전체를 상세 창 본문으로 만든다(폭에 맞춰 줄바꿈 — 경로와 원인을 자르지 않는다).
-pub fn warnings_report(warnings: &[WalkWarning], width: usize) -> String {
-    let mut out = String::new();
-    let head = format!(
-        "{} item(s) could not be read — this compare is incomplete.",
-        warnings.len()
-    );
-    for line in wrap_text(&head, width) {
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out.push('\n');
+/// 비교 경고를 상세 창의 논리 줄 목록으로 만든다(줄바꿈 전 — 표시 시점에 실제 폭으로 접는다).
+pub fn warnings_lines(warnings: &[WalkWarning]) -> Vec<String> {
+    let mut lines: Vec<String> = vec![
+        format!(
+            "{} item(s) could not be read — this compare is incomplete.",
+            warnings.len()
+        ),
+        String::new(),
+    ];
     for (i, w) in warnings.iter().enumerate() {
         let shown = if w.rel.is_empty() { "." } else { &w.rel };
-        let head = format!("{}. {}: {}", i + 1, w.side.label(), shown);
-        for line in wrap_text(&head, width) {
-            out.push_str(&line);
-            out.push('\n');
-        }
-        for line in wrap_text(&format!("   {}", w.message), width) {
-            out.push_str(&line);
-            out.push('\n');
-        }
+        lines.push(format!("{}. {}: {}", i + 1, w.side.label(), shown));
+        lines.push(format!("   {}", w.message));
+    }
+    lines
+}
+
+/// 경고 논리 줄을 지정한 폭으로 접는다(창을 좁혀도 다시 접을 수 있게 분리해 둔다).
+pub fn wrap_warning_lines(lines: &[String], width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        out.extend(wrap_text(line, width));
     }
     out
 }
@@ -698,7 +728,7 @@ mod tests {
             },
         ];
         let width = 30;
-        let report = warnings_report(&warnings, width);
+        let report = wrap_warning_lines(&warnings_lines(&warnings), width).join("\n");
         for line in report.lines() {
             assert!(
                 line.width() <= width,
@@ -717,6 +747,37 @@ mod tests {
         assert!(flat.contains("Permissiondenied(oserror13)"));
         assert!(flat.contains("remote:.connectionclosed"), "{flat}");
         assert!(flat.contains("2item(s)couldnotberead"), "개수 머리말: {flat}");
+    }
+
+    /// 연속 공백이 있는 실제 경로가 줄바꿈 뒤에도 그대로 남아야 한다(경로를 찾을 수 있게).
+    #[test]
+    fn wrap_text_preserves_consecutive_spaces() {
+        let text = "1. local: dir/backup  2026/report  final.txt";
+        assert_eq!(wrap_text(text, 80), vec![text.to_string()]);
+        // 좁은 폭에서 접어도 공백 개수는 그대로 — 합치면 원래 문장이 된다.
+        for width in [10usize, 14, 20, 30] {
+            let lines = wrap_text(text, width);
+            for line in &lines {
+                assert!(line.width() <= width, "폭 초과: {line:?}");
+            }
+            assert_eq!(lines.concat(), text, "폭 {width} 에서 글자 손실/변형 없음");
+        }
+        // 경고 보고서에서도 경로의 연속 공백이 보존된다.
+        let warnings = vec![WalkWarning {
+            side: WalkSide::Local,
+            rel: "dir/backup  2026".to_string(),
+            message: "Permission denied".to_string(),
+        }];
+        let lines = warnings_lines(&warnings);
+        assert!(
+            lines.iter().any(|l| l.contains("dir/backup  2026")),
+            "경고 줄에 연속 공백: {lines:?}"
+        );
+        let report = wrap_warning_lines(&warnings_lines(&warnings), 60).join("\n");
+        assert!(
+            report.contains("dir/backup  2026"),
+            "보고서에 연속 공백 경로: {report}"
+        );
     }
 
     #[test]

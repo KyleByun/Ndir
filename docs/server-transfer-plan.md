@@ -324,3 +324,15 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 | 2 | 비교 경고의 경로·원인을 업로드 없이 확인할 수 없음 | compare 창에 `w: warnings` 키 추가 — `warnings_report(warnings, width)` 가 모든 경고의 경로와 원인을 폭에 맞춰 줄바꿈해 메시지 창으로 보여 준다(스크롤, Esc 로 compare 창 복귀). 전송 대상이 없어 "nothing to upload" 로 바뀐 뒤에도 열린다. 테스트: `warnings_report_lists_every_path_and_reason_without_truncation`, `compare_w_opens_the_full_warning_list_without_uploading`, `compare_window_shows_the_warnings_key_when_incomplete` |
 
 검증: `cargo test --locked` 217 passed, 3타깃 `cargo check` 경고 0, `build_release.sh` 로 0.15.3 재빌드.
+
+## 18. C7 리뷰 지적 반영 (2026-12-16)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | Alt-N 호스트키 확인창(Modal::Confirm)은 지문이 잘려도 Enter/Y 승인 | `remote_ui::confirm_trust_layout(screen_w, screen_h, message)` 로 `draw_confirm` 의 실제 계산(폭 62·안쪽 w-4·줄바꿈 줄 수)과 같은 fit 판정을 한다. `key_confirm` 은 `TrustHostKey` 일 때 `fits` 가 아니면 Enter/Y 를 무시하고, `draw_confirm` 은 그 경우 지문 대신 resize 안내 + `Esc/N No` 만 그린다. 테스트: 80×6 에서 y/Enter 거부·지문 미저장·재연결 없음, 100×24 에서 Enter 승인 후 RemotePick |
+| 2 | 좁은 화면·크기 변경 시 경고 상세 글자 잘림 | 경고 상세를 논리 줄(`compare::warnings_lines`)로 열고 `MessageState::wrapped` 로 표시 시점마다 실제 안쪽 폭으로 다시 접는다(`wrap_warning_lines`). `message_inner_width` 를 `draw_message` 의 popup 폭 계산과 같은 식으로 맞추고 `draw_message` 도 그 함수를 쓴다. 테스트: 30×40·44×30·100×24 렌더에서 모든 경로·원인이 보임, `message_inner_width(30)=18`, `message_inner_width(100)=86` |
+| 3 | `wrap_text` 가 연속 공백을 합침 | 공백 덩어리·단어를 번갈아 토큰으로 만들어 공백을 하나도 잃지 않게 다시 썼다(`space_tokens`/`wrap_paragraph`). 테스트: `wrap_text` 를 10/14/20/30 폭으로 접어도 이은 문자열이 원문과 같음, 연속 공백 경로가 경고 줄·보고서에 그대로 남음 |
+
+부수 수정: `secret.rs` 테스트가 전역 `NDIR_CONFIG_DIR` 환경변수를 바꿔 병렬 테스트의 설정 경로를 흔들던 간헐 실패(`alt_n_key_opens_the_server_picker` 의 `servers::save` NotFound)를 없앴다 — 볼트 함수에 폴더 인자를 받는 `*_in` 내부 함수를 두고 테스트는 환경변수 없이 그 폴더를 쓴다.
+
+검증: `cargo test --locked` 221 passed(5회 연속), 3타깃 `cargo check` 경고 0, `build_release.sh` 0.15.4.

@@ -15,13 +15,13 @@ use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use serde::{Deserialize, Serialize};
 
 /// 볼트 파일 경로.
-pub fn vault_path() -> PathBuf {
-    crate::config::Config::dir().join("secrets.vault")
+fn vault_path(dir: &std::path::Path) -> PathBuf {
+    dir.join("secrets.vault")
 }
 
 /// 암호화 키 파일 경로.
-pub fn key_path() -> PathBuf {
-    crate::config::Config::dir().join("vault.key")
+fn key_path(dir: &std::path::Path) -> PathBuf {
+    dir.join("vault.key")
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -32,8 +32,8 @@ struct VaultFile {
     entries: BTreeMap<String, String>,
 }
 
-fn load_entries() -> BTreeMap<String, String> {
-    match std::fs::read_to_string(vault_path()) {
+fn load_entries(dir: &std::path::Path) -> BTreeMap<String, String> {
+    match std::fs::read_to_string(vault_path(dir)) {
         Ok(text) => serde_json::from_str::<VaultFile>(&text)
             .map(|f| f.entries)
             .unwrap_or_default(),
@@ -41,18 +41,21 @@ fn load_entries() -> BTreeMap<String, String> {
     }
 }
 
-fn save_entries(entries: &BTreeMap<String, String>) -> io::Result<()> {
+fn save_entries(
+    dir: &std::path::Path,
+    entries: &BTreeMap<String, String>,
+) -> io::Result<()> {
     let file = VaultFile {
         version: 1,
         entries: entries.clone(),
     };
     let text = serde_json::to_string_pretty(&file).unwrap_or_else(|_| "{}".to_string());
-    crate::servers::write_private(&vault_path(), &text)
+    crate::servers::write_private(&vault_path(dir), &text)
 }
 
 /// 키를 읽는다(없으면 `create` 일 때 새로 만든다).
-fn load_key(create: bool) -> io::Result<Option<[u8; 32]>> {
-    if let Ok(bytes) = std::fs::read(key_path()) {
+fn load_key(dir: &std::path::Path, create: bool) -> io::Result<Option<[u8; 32]>> {
+    if let Ok(bytes) = std::fs::read(key_path(dir)) {
         if bytes.len() == 32 {
             let mut key = [0u8; 32];
             key.copy_from_slice(&bytes);
@@ -64,13 +67,13 @@ fn load_key(create: bool) -> io::Result<Option<[u8; 32]>> {
     }
     let mut key = [0u8; 32];
     OsRng.fill_bytes(&mut key);
-    write_key(&key)?;
+    write_key(dir, &key)?;
     Ok(Some(key))
 }
 
 /// 키 파일을 0600 으로 쓴다(원자적 rename).
-fn write_key(key: &[u8]) -> io::Result<()> {
-    let path = key_path();
+fn write_key(dir: &std::path::Path, key: &[u8]) -> io::Result<()> {
+    let path = key_path(dir);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -98,7 +101,12 @@ fn write_key(key: &[u8]) -> io::Result<()> {
 
 /// 서버 비밀번호를 볼트에 저장한다.
 pub fn save_password(server: &str, password: &str) -> io::Result<()> {
-    let key = load_key(true)?.ok_or_else(|| io::Error::other("no vault key"))?;
+    save_password_in(&crate::config::Config::dir(), server, password)
+}
+
+/// 지정한 설정 폴더의 볼트에 저장한다(테스트에서 환경변수 없이 쓰려고 분리).
+fn save_password_in(dir: &std::path::Path, server: &str, password: &str) -> io::Result<()> {
+    let key = load_key(dir, true)?.ok_or_else(|| io::Error::other("no vault key"))?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
     let mut nonce_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut nonce_bytes);
@@ -108,15 +116,19 @@ pub fn save_password(server: &str, password: &str) -> io::Result<()> {
         .map_err(|e| io::Error::other(e.to_string()))?;
     let mut blob = nonce_bytes.to_vec();
     blob.extend_from_slice(&sealed);
-    let mut entries = load_entries();
+    let mut entries = load_entries(dir);
     entries.insert(server.to_string(), hex_encode(&blob));
-    save_entries(&entries)
+    save_entries(dir, &entries)
 }
 
 /// 저장된 비밀번호를 읽는다(없거나 복호화 실패면 None).
 pub fn load_password(server: &str) -> Option<String> {
-    let key = load_key(false).ok()??;
-    let entries = load_entries();
+    load_password_in(&crate::config::Config::dir(), server)
+}
+
+fn load_password_in(dir: &std::path::Path, server: &str) -> Option<String> {
+    let key = load_key(dir, false).ok()??;
+    let entries = load_entries(dir);
     let blob = hex_decode(entries.get(server)?)?;
     if blob.len() < 12 {
         return None;
@@ -130,9 +142,13 @@ pub fn load_password(server: &str) -> Option<String> {
 
 /// 저장된 비밀번호를 지운다(없어도 오류 아님).
 pub fn remove_password(server: &str) -> io::Result<()> {
-    let mut entries = load_entries();
+    remove_password_in(&crate::config::Config::dir(), server)
+}
+
+fn remove_password_in(dir: &std::path::Path, server: &str) -> io::Result<()> {
+    let mut entries = load_entries(dir);
     if entries.remove(server).is_some() {
-        save_entries(&entries)?;
+        save_entries(dir, &entries)?;
     }
     Ok(())
 }
@@ -173,26 +189,23 @@ mod tests {
 
     #[test]
     fn password_is_encrypted_and_removable() {
-        let dir = std::env::temp_dir().join(format!("ndir_vault_{}", std::process::id()));
+        // 전역 환경변수를 바꾸지 않는다 — 병렬 테스트의 설정 경로를 흔들지 않게 폴더를 직접 준다.
+        let dir = std::env::temp_dir().join(format!(
+            "ndir_vault_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // 테스트 동안 설정 폴더를 이 임시 폴더로 바꾼다(다른 테스트와 겹치지 않게).
-        let prev = std::env::var("NDIR_CONFIG_DIR").ok();
-        std::env::set_var("NDIR_CONFIG_DIR", &dir);
 
-        save_password("nas", "s3cret").unwrap();
-        assert_eq!(load_password("nas").as_deref(), Some("s3cret"));
-        assert_eq!(load_password("other"), None);
+        save_password_in(&dir, "nas", "s3cret").unwrap();
+        assert_eq!(load_password_in(&dir, "nas").as_deref(), Some("s3cret"));
+        assert_eq!(load_password_in(&dir, "other"), None);
         // 볼트 파일에는 평문이 없다.
-        let vault = std::fs::read_to_string(vault_path()).unwrap();
+        let vault = std::fs::read_to_string(vault_path(&dir)).unwrap();
         assert!(!vault.contains("s3cret"), "평문이 남으면 안 된다");
-        remove_password("nas").unwrap();
-        assert_eq!(load_password("nas"), None);
-
-        match prev {
-            Some(v) => std::env::set_var("NDIR_CONFIG_DIR", v),
-            None => std::env::remove_var("NDIR_CONFIG_DIR"),
-        }
+        remove_password_in(&dir, "nas").unwrap();
+        assert_eq!(load_password_in(&dir, "nas"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

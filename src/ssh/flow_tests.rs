@@ -496,3 +496,57 @@ fn trust_y_needs_the_whole_fingerprint_on_screen() {
     drop(app);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Alt-N 의 호스트키 확인창은 지문 전체가 보일 때만 Enter/Y 를 승인한다.
+#[test]
+fn alt_n_host_key_confirm_refuses_y_when_the_fingerprint_does_not_fit() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_flow_fit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.txt"), b"a").unwrap();
+    let mut def = sshd.server_def();
+    def.remote_dir = Some(sshd.dir.to_string_lossy().to_string());
+    servers::save(&[def]).unwrap();
+    let mut app = App::new(Config::load(), Some(local.clone()));
+    app.refresh();
+    select(&mut app, "a.txt");
+    app.start_remote_upload();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| matches!(a.modal, Modal::Confirm(_)), "host key confirm");
+
+    // 낮은 화면: 지문이 다 안 들어가므로 Enter/Y 모두 거부된다(문장 3줄 + 여백 5줄 = 8줄 필요).
+    app.screen = (80, 6);
+    for key in [
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyCode::Enter,
+    ] {
+        app.handle_key(crossterm::event::KeyEvent::new(
+            key,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(
+            matches!(app.modal, Modal::Confirm(_)),
+            "작은 화면에서는 승인되지 않는다: {}",
+            modal_name(&app.modal)
+        );
+    }
+    let saved = servers::load();
+    assert!(
+        saved.iter().all(|s| s.host_key.is_none()),
+        "거부했으면 지문을 저장하지 않는다: {saved:?}"
+    );
+    assert!(app.remote.is_none(), "재연결도 하지 않는다");
+
+    // 넓은 화면: 이제 Enter 로 승인한다.
+    app.screen = (100, 24);
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker after trust");
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}

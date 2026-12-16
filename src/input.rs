@@ -634,6 +634,17 @@ impl App {
     fn key_confirm(&mut self, st: crate::app::ConfirmState, key: KeyEvent) -> Option<Modal> {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                // 호스트키 신뢰 확인은 지문 전체가 화면에 보일 때만 승인한다.
+                if matches!(st.action, crate::app::ConfirmAction::TrustHostKey { .. }) {
+                    let layout = crate::remote_ui::confirm_trust_layout(
+                        self.screen.0,
+                        self.screen.1,
+                        &st.message,
+                    );
+                    if !layout.fits {
+                        return Some(Modal::Confirm(st));
+                    }
+                }
                 self.modal = Modal::Confirm(st);
                 self.confirm_accept();
                 None
@@ -1580,12 +1591,12 @@ impl App {
             // 경고 상세 — 업로드 여부와 관계없이 읽지 못한 모든 경로와 원인을 보여 준다.
             KeyCode::Char('w') | KeyCode::Char('W') if !st.result.warnings.is_empty() => {
                 let count = st.result.warnings.len();
-                let width = crate::remote_ui::message_inner_width(self.screen.0);
-                let body = crate::ssh::compare::warnings_report(&st.result.warnings, width);
+                // 논리 줄만 넘기고 실제 접기는 그리는 쪽이 한다(창 폭이 바뀌어도 안 잘림).
+                let lines = crate::ssh::compare::warnings_lines(&st.result.warnings);
                 self.return_modal = Some(Box::new(Modal::Compare(st)));
-                self.modal = Modal::Message(crate::viewer::MessageState::new(
+                self.modal = Modal::Message(crate::viewer::MessageState::wrapped(
                     &format!("Compare warnings ({count})"),
-                    &body,
+                    lines,
                 ));
                 return None;
             }

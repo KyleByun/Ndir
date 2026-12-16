@@ -379,6 +379,8 @@ pub struct MessageState {
     pub top: usize,
     /// 클릭하면 열리는 줄 — (줄 번호, 열 URL). 그 줄은 밑줄로 표시한다.
     pub links: Vec<(usize, String)>,
+    /// 표시할 때 실제 창 폭으로 다시 접는다(긴 경로·이유를 좁은 화면에서도 자르지 않게).
+    pub wrap: bool,
 }
 
 impl MessageState {
@@ -388,6 +390,18 @@ impl MessageState {
             lines: body.lines().map(|s| s.to_string()).collect(),
             top: 0,
             links: Vec::new(),
+            wrap: false,
+        }
+    }
+
+    /// 논리 줄을 주고 그리기 시점의 실제 폭으로 접히게 한다(창 크기가 바뀌어도 온전히 보인다).
+    pub fn wrapped(title: impl Into<String>, lines: Vec<String>) -> MessageState {
+        MessageState {
+            title: title.into(),
+            lines,
+            top: 0,
+            links: Vec::new(),
+            wrap: true,
         }
     }
 

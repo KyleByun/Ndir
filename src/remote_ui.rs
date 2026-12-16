@@ -284,10 +284,37 @@ pub fn trust_layout(screen_w: u16, screen_h: u16, text: &str) -> TrustLayout {
     }
 }
 
-/// 메시지 창(경고 상세 등)의 안쪽 폭 — `draw_message` 의 폭 계산과 맞춘다.
+/// Alt-N 의 호스트키 확인창(`Modal::Confirm`) 배치 — `draw_confirm` 계산과 맞춘다.
+///
+/// `fits` 가 false 면 지문을 온전히 보여 줄 수 없으므로 `y`/`Enter` 승인을 거부해야 한다.
+pub fn confirm_trust_layout(screen_w: u16, screen_h: u16, text: &str) -> TrustLayout {
+    let rect_w = 62u16.min(screen_w).max(2);
+    let inner_w = rect_w.saturating_sub(4).max(1) as usize;
+    let text_lines = wrapped_line_count(text, inner_w) as u16;
+    let needed_h = text_lines.saturating_add(5);
+    let rect_h = needed_h.min(screen_h).max(2);
+    let inner_h = rect_h.saturating_sub(4) as usize;
+    let fits = screen_w > 0
+        && screen_h > 0
+        && inner_w >= TRUST_MIN_INNER_WIDTH
+        && rect_h >= needed_h
+        && inner_h >= text_lines as usize;
+    TrustLayout {
+        rect_w,
+        rect_h,
+        inner_w,
+        inner_h,
+        fits,
+        text_lines,
+        needed_h,
+    }
+}
+
+/// 메시지 창(경고 상세 등)의 실제 안쪽 폭 — `popup_rect` 와 같은 계산을 그대로 쓴다.
 pub fn message_inner_width(screen_w: u16) -> usize {
-    let popup = screen_w.saturating_sub(8).min(90).min(screen_w);
-    popup.saturating_sub(4).max(20) as usize
+    let want = screen_w.saturating_sub(8).min(90);
+    let popup = want.max(2).min(screen_w);
+    popup.saturating_sub(4).max(1) as usize
 }
 
 /// 백그라운드 연결 테스트 결과.

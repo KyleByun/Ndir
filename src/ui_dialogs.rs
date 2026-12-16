@@ -474,16 +474,45 @@ fn draw_confirm(
     area: Rect,
     st: &crate::app::ConfirmState,
 ) {
+    // 호스트키 신뢰 확인은 지문 전체가 보여야 승인할 수 있다 — 안 들어가면 resize 안내만.
+    let trust = matches!(st.action, crate::app::ConfirmAction::TrustHostKey { .. });
+    let trust_layout = if trust {
+        Some(crate::remote_ui::confirm_trust_layout(
+            area.width,
+            area.height,
+            &st.message,
+        ))
+    } else {
+        None
+    };
+    let fits = trust_layout.map(|l| l.fits).unwrap_or(true);
     let w = 62.min(area.width);
     let inner_w = w.saturating_sub(4).max(1) as usize;
     let lines = crate::remote_ui::wrapped_line_count(&st.message, inner_w) as u16;
     let h = (lines + 5).min(area.height);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
-    let title = popup_title(&st.title, &[("Enter", "yes"), ("Esc", "no")]);
+    let title = if trust && !fits {
+        popup_title("Host key", &[("Esc", "no")])
+    } else {
+        popup_title(&st.title, &[("Enter", "yes"), ("Esc", "no")])
+    };
     frame.render_widget(frame_block(app, &title), rect);
     let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width.saturating_sub(4), rect.height.saturating_sub(2));
-    let body = Paragraph::new(st.message.clone())
+    let body_text = if let Some(layout) = trust_layout {
+        if layout.fits {
+            st.message.clone()
+        } else {
+            format!(
+                "Window too small to show the full host key.\nNeed at least {} rows and {} columns.\nResize the window, then answer again.",
+                layout.needed_h,
+                crate::remote_ui::TRUST_MIN_INNER_WIDTH + 4
+            )
+        }
+    } else {
+        st.message.clone()
+    };
+    let body = Paragraph::new(body_text)
         .style(popup_style(app))
         .wrap(Wrap { trim: false });
     frame.render_widget(body, inner);
@@ -506,10 +535,24 @@ fn draw_confirm(
         Span::styled(" No    ", popup_style(app)),
     ]);
     let y = rect.y + rect.height.saturating_sub(3);
-    frame.render_widget(
-        Paragraph::new(hint).style(popup_style(app)),
-        Rect::new(rect.x + 2, y, rect.width.saturating_sub(4), 1),
-    );
+    if fits {
+        frame.render_widget(
+            Paragraph::new(hint).style(popup_style(app)),
+            Rect::new(rect.x + 2, y, rect.width.saturating_sub(4), 1),
+        );
+    } else {
+        let no = Line::from(Span::styled(
+            " Esc/N  No ",
+            Style::default()
+                .bg(color(app.cfg.theme.fkey_key))
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        ));
+        frame.render_widget(
+            Paragraph::new(no).style(popup_style(app)),
+            Rect::new(rect.x + 2, y, rect.width.saturating_sub(4), 1),
+        );
+    }
 }
 
 fn draw_choose_dir(
@@ -1795,28 +1838,46 @@ fn help_lines() -> Vec<String> {
 }
 
 fn draw_message(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::viewer::MessageState) {
-    let rect = popup_rect(area, area.width.saturating_sub(8).min(90), area.height.saturating_sub(4));
+    // 폭 계산은 `message_inner_width` 와 같은 식(창·안쪽 폭을 그대로 맞춘다).
+    let popup_w = crate::remote_ui::message_inner_width(area.width)
+        .saturating_add(4)
+        .min(area.width as usize) as u16;
+    let rect = popup_rect(area, popup_w, area.height.saturating_sub(4));
     clear_padded(frame, app, rect);
     frame.render_widget(frame_block(app, &format!("[ {} ]", st.title)), rect);
     let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width.saturating_sub(4), rect.height.saturating_sub(2));
     let visible = inner.height.saturating_sub(1) as usize;
+    // `wrap` 메시지는 지금 실제 안쪽 폭으로 다시 접는다 — 좁은 화면·창 크기 변경에도
+    // 글자가 잘리지 않는다(경고 상세 등).
+    let display: Vec<String> = if st.wrap {
+        crate::ssh::compare::wrap_warning_lines(&st.lines, inner.width as usize)
+    } else {
+        st.lines.clone()
+    };
+    let top = st.top.min(display.len().saturating_sub(visible));
     let mut lines: Vec<Line> = Vec::new();
     app.hits.message_links.clear();
-    for (row, idx) in (st.top..st.top.saturating_add(visible)).enumerate() {
-        let Some(text) = st.lines.get(idx) else { break };
-        let shown = trunc(text, inner.width as usize);
+    for (row, idx) in (top..top.saturating_add(visible)).enumerate() {
+        let Some(text) = display.get(idx) else { break };
+        let shown = if st.wrap {
+            text.clone()
+        } else {
+            trunc(text, inner.width as usize)
+        };
         // 클릭할 수 있는 줄은 색만 다르게(밑줄 없음).
-        let style = if st.link_at(idx).is_some() {
+        let style = if !st.wrap && st.link_at(idx).is_some() {
             Style::default().fg(Color::LightCyan)
         } else {
             Style::default().fg(Color::White)
         };
         lines.push(Line::from(Span::styled(shown, style)));
-        if let Some(url) = st.link_at(idx) {
-            app.hits.message_links.push((
-                Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
-                url.to_string(),
-            ));
+        if !st.wrap {
+            if let Some(url) = st.link_at(idx) {
+                app.hits.message_links.push((
+                    Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+                    url.to_string(),
+                ));
+            }
         }
     }
     frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
@@ -2324,6 +2385,60 @@ mod tests {
             !text.contains("Host          :"),
             "신뢰 확인 중에는 서버 필드를 그리지 않는다"
         );
+    }
+
+    /// 좁은 화면에서도 경고 상세의 모든 글자가 보인다(그리기 시점에 실제 폭으로 접는다).
+    #[test]
+    fn warning_details_fit_on_a_narrow_screen_and_after_resize() {
+        use crate::ssh::compare::{warnings_lines, WalkSide, WalkWarning};
+        let lines = warnings_lines(&[
+            WalkWarning {
+                side: WalkSide::Local,
+                rel: "backup  2026/very/long/path/that/needs/wrapping".to_string(),
+                message: "Permission denied (os error 13)".to_string(),
+            },
+            WalkWarning {
+                side: WalkSide::Remote,
+                rel: "nested/denied".to_string(),
+                message: "connection closed".to_string(),
+            },
+        ]);
+        for (w, h) in [(30u16, 40u16), (44, 30), (100, 24)] {
+            let lines = lines.clone();
+            let rows = render_modal(w, h, |app| {
+                app.modal = Modal::Message(crate::viewer::MessageState::wrapped(
+                    "Compare warnings (2)",
+                    lines.clone(),
+                ));
+            });
+            let text: String = rows.iter().map(|r| r.concat()).collect();
+            let compact: String = text
+                .chars()
+                .filter(|c| !c.is_whitespace() && !"│┌┐└┘─".contains(*c))
+                .collect();
+            for needle in [
+                "backup2026/very/long/path/that/needs/wrapping",
+                "Permissiondenied(oserror13)",
+                "nested/denied",
+                "connectionclosed",
+            ] {
+                assert!(
+                    compact.contains(needle),
+                    "폭 {w} 에서 전체 내용이 보인다({needle}): {compact}"
+                );
+            }
+        }
+        // 줄바꿈을 하더라도 글자·공백을 하나도 잃지 않는다(접은 줄을 이으면 원래 논리 줄).
+        let original = lines.join("\n");
+        let wrapped = crate::ssh::compare::wrap_warning_lines(&lines, 18).join("\n");
+        assert_eq!(
+            wrapped.replace('\n', ""),
+            original.replace('\n', ""),
+            "연속 공백을 포함해 모든 글자가 남는다"
+        );
+        // 실제 안쪽 폭 계산이 메시지 창의 폭과 같아야 한다.
+        assert_eq!(crate::remote_ui::message_inner_width(30), 18);
+        assert_eq!(crate::remote_ui::message_inner_width(100), 86);
     }
 
     /// compare 창이 경고 상세 키(`w`)와 안내를 보여 준다(전송 목록이 비어도).

@@ -423,8 +423,9 @@ Register a server once, then copy files or folders to it over SFTP.
   items are compared by their names inside the current folder. Folders that could not be
   read are never dropped silently: the window shows a yellow `… could not be read — press
   w for details: …` line, **`w`** opens the full list of every unreadable path with its
-  reason (wrapped, scrollable — also when nothing is left to upload), and the upload
-  summary repeats the count and the paths.
+  reason (re-wrapped for the window width each time it is drawn, scrollable, spaces in
+  paths kept exactly — also when nothing is left to upload), and the upload summary
+  repeats the count and the paths.
 - Every upload writes `.{name}.ndir-part` (plus `.ndir-part.meta` with the original size
   and mtime) and only swaps it to the real name once the size checks out — the previous
   file is never deleted first, so a failed or cancelled transfer leaves it untouched.
@@ -441,8 +442,9 @@ Register a server once, then copy files or folders to it over SFTP.
   `SHA256:` fingerprint (wrapped; the server fields are hidden there): `y` trusts it and
   `n` cancels. If the window is too small to display the entire fingerprint, only a
   "resize" note is shown and `y` is refused — you can never trust a key you could not
-  read. The Alt-N flow asks with a Yes/No box instead; nothing is sent to a server whose
-  key you have not accepted.
+  read. The Alt-N flow asks with a Yes/No box that applies the same rule (Enter/`y` is
+  ignored until the whole fingerprint fits). Nothing is sent to a server whose key you
+  have not accepted.
 - `servers.json` holds host/port/user/key file and the host-key fingerprint only.
   Passwords are not stored unless **Save password** is on; then they are encrypted with
   AES-256-GCM into `secrets.vault`, keyed by a random 32-byte `vault.key` (both 0600,
@@ -910,9 +912,9 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   `a` 는 모든 로컬 파일을 올리고 `Esc` 는 돌아갑니다. 폴더 하나만 골랐으면 그 폴더를
   `Target/<폴더>` 로 비교·복사하고, 여러 항목을 골랐으면 현재 폴더 안에서 고른 이름들만
   비교합니다. 읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽지 못함 —
-  w 로 상세` 와 첫 경로를 보여 주고, **`w`** 를 누르면 모든 경로와 원인을 줄바꿈해 전체
-  목록으로 보여 줍니다(스크롤 가능, 올릴 파일이 없을 때도 열립니다). 업로드 요약에도
-  건수와 경로를 다시 적습니다.
+  w 로 상세` 와 첫 경로를 보여 주고, **`w`** 를 누르면 모든 경로와 원인을 전체 목록으로
+  보여 줍니다(그릴 때마다 창 폭에 맞춰 다시 접고, 스크롤 가능하며, 경로 안의 공백도 그대로
+  보존, 올릴 파일이 없을 때도 열립니다). 업로드 요약에도 건수와 경로를 다시 적습니다.
 - 전송은 `.{name}.ndir-part`(+ 원본 크기·시각을 적은 `.ndir-part.meta`)에 쓰고, 크기까지
   확인된 뒤에만 실제 이름으로 바꿉니다. 기존 파일을 먼저 지우지 않으므로 실패·취소해도
   원본은 그대로이고, 취소·끊김이 나면 part 파일이 남아 다음에 그 위치부터 이어받습니다 —
@@ -926,8 +928,9 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   처음 보는 호스트키는 **인증 전에** 멈춥니다 — 전용 확인 화면(서버 필드 대신 지문)에서
   `SHA256:` 지문 **전체**를 줄바꿈해 보여 주고 `y` 로 신뢰(저장·연결), `n` 으로 취소합니다.
   창이 너무 작아 지문 전체를 보여 줄 수 없으면 "resize" 안내만 그리고 `y` 를 거부합니다
-  (읽지 못한 키를 신뢰할 수 없게). Alt-N 흐름에서는 Yes/No 확인 창이 뜹니다. 신뢰하지 않은
-  서버로 인증 정보를 보내지 않습니다.
+  (읽지 못한 키를 신뢰할 수 없게). Alt-N 흐름의 Yes/No 확인 창도 같은 규칙을 씁니다 —
+  지문 전체가 들어가지 않으면 Enter/`y` 를 무시합니다. 신뢰하지 않은 서버로 인증 정보를
+  보내지 않습니다.
 - `servers.json` 에는 호스트·포트·사용자·키 경로와 호스트키 지문만 저장합니다. 비밀번호는
   **Save password** 를 켠 경우에만 AES-256-GCM 으로 암호화해 `secrets.vault` 에 넣고, 키는
   32바이트 랜덤 `vault.key`(둘 다 0600, `config.json` 옆)입니다. 파일 유출은 막지만 같은
