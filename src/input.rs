@@ -438,7 +438,6 @@ impl App {
             // Ctrl-O: 메뉴를 연다 (기존 '정렬 안 함'은 F12 메뉴 > View 에서 선택).
             'o' => self.open_menu(),
             'x' => {
-                self.save_config();
                 self.should_quit = true;
             }
             'w' => self.start_transfer(true),
@@ -678,7 +677,7 @@ impl App {
                     let show = !st.tree.show_hidden;
                     st.tree.set_show_hidden(show);
                     self.cfg.ncd_show_hidden = show;
-                    let _ = self.cfg.save();
+                    self.save_view_prefs();
                 }
                 // 아래 기능키는 NCD 트리와 같은 동작이다 — 목적지 폴더를 고르다가
                 // 바로 새 폴더를 만들거나 이름을 바꿀 수 있어야 한다.
@@ -1018,7 +1017,7 @@ impl App {
                 let show = !st.show_hidden;
                 st.set_show_hidden(show);
                 self.cfg.ncd_show_hidden = show;
-                let _ = self.cfg.save();
+                self.save_view_prefs();
                 st.set_status(if show {
                     "Hidden folders: shown"
                 } else {
@@ -1173,6 +1172,7 @@ impl App {
                 KeyCode::Enter => {
                     let c = crate::config::ColorName::ALL[idx];
                     target.set(&mut self.cfg, c);
+                    self.save_view_prefs();
                     st.color_pick = None;
                     return Some(Modal::Settings(st));
                 }
@@ -1221,6 +1221,7 @@ impl App {
                     SettingsTab::Display => {
                         let item = DisplayItem::ALL[st.row.min(DisplayItem::ALL.len() - 1)];
                         item.adjust(&mut self.cfg);
+                        self.save_view_prefs();
                         // 시간 형식은 목록을 그릴 때 쓰는 캐시도 같이 갱신한다.
                         self.date_fmt =
                             crate::fsutil::resolve_date_format(&self.cfg.date_format);
@@ -1248,7 +1249,7 @@ impl App {
                             self.return_modal = Some(Box::new(Modal::Settings(st)));
                             self.open_input(
                                 InputKind::Hotkey(idx),
-                                &format!("{label} command  e.g. nano %F"),
+                                &format!("{label} shortcut"),
                                 &cur,
                             );
                             return None;
@@ -1263,6 +1264,7 @@ impl App {
                     if crate::config::fixed_hotkey(st.row).is_none() {
                         if let Some(slot) = self.cfg.hotkeys.get_mut(st.row) {
                             slot.clear();
+                            self.save_hotkeys();
                             st.set_status("Hotkey cleared");
                         }
                     }

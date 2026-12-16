@@ -22,7 +22,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Display => "Display",
             SettingsTab::Colors => "Colors",
-            SettingsTab::Hotkeys => "Hotkeys",
+            SettingsTab::Hotkeys => "Shortcut",
             SettingsTab::Font => "Font",
             SettingsTab::About => "About",
         }
@@ -478,6 +478,16 @@ pub fn about_links(lines: &[String]) -> Vec<(usize, String)> {
 }
 
 pub fn about_help(enhanced: bool, bar_switch: bool, saw_modifier: bool) -> Vec<String> {
+    // Windows 콘솔은 modifier 단독 이벤트가 없어 OS 상태를 폴링한다.
+    let polled = cfg!(windows);
+    let bar_on = (enhanced || polled) && bar_switch;
+    let protocol = if enhanced {
+        "kitty"
+    } else if polled {
+        "console poll"
+    } else {
+        "legacy"
+    };
     // 단축키 목록은 F1 Help 에 있다 — 여기서는 중복을 피하고 프로그램 정보만 적는다.
     vec![
         format!(
@@ -496,9 +506,9 @@ pub fn about_help(enhanced: bool, bar_switch: bool, saw_modifier: bool) -> Vec<S
         "  theme + hotkeys + recent + QCD + find history".to_string(),
         format!(
             "Modifier bar: {}  (protocol: {}, bare Ctrl/Shift events: {})",
-            if enhanced && bar_switch { "on" } else { "off" },
-            if enhanced { "kitty" } else { "legacy" },
-            if !enhanced || !bar_switch {
+            if bar_on { "on" } else { "off" },
+            protocol,
+            if !bar_on {
                 "off"
             } else if saw_modifier {
                 "seen"

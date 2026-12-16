@@ -443,6 +443,18 @@ impl Config {
                 return PathBuf::from(dir);
             }
         }
+        // 단위 테스트가 실제 사용자 설정 파일을 덮어쓰지 않도록 테스트별 임시 폴더를 쓴다.
+        #[cfg(test)]
+        {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::thread::current().id().hash(&mut h);
+            return std::env::temp_dir().join(format!(
+                "ndir_test_cfg_{}_{}",
+                std::process::id(),
+                h.finish()
+            ));
+        }
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("ndir")
@@ -483,6 +495,24 @@ impl Config {
         }
         let text = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string());
         std::fs::write(&path, text)
+    }
+
+    /// 디스크의 최신 설정을 새로 읽어 `apply` 로 바꾼 필드만 저장한다.
+    /// 다른 인스턴스가 바꾼 필드를 덮어쓰지 않는다.
+    pub fn patch(apply: impl FnOnce(&mut Config)) {
+        let mut cfg = Config::load();
+        apply(&mut cfg);
+        let _ = cfg.save();
+    }
+
+    /// 디스크에서 최신 QCD 슬롯만 읽어 온다.
+    pub fn load_qcd() -> Vec<Option<PathBuf>> {
+        Config::load().qcd
+    }
+
+    /// 디스크에서 최신 Tab 짝 폴더만 읽어 온다.
+    pub fn load_tab_dir() -> Option<PathBuf> {
+        Config::load().tab_dir
     }
 
     pub fn push_recent(&mut self, dir: &std::path::Path) {

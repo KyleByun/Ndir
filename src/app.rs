@@ -388,6 +388,8 @@ pub struct App {
     pub alt_dir: Option<PathBuf>,
     /// 목록 시간 칸에 쓸 chrono 형식(설정의 `date_format` 을 시작할 때 풀어 둔다).
     pub date_fmt: String,
+    /// 입력 칸 커서 블록을 켤 차례인지(깜빡임).
+    pub cursor_blink: bool,
     /// 선택한 줄의 파일명이 칸보다 길어 마퀴 스크롤 중인지(그리는 중에 갱신).
     pub marquee_on: bool,
     /// 마퀴 스크롤 기준 시각 — 선택이 바뀌면 처음부터 다시 시작한다.
@@ -441,6 +443,7 @@ impl App {
             last_click: None,
             alt_dir: tab_dir,
             date_fmt,
+            cursor_blink: true,
             marquee_on: false,
             marquee_start: std::time::Instant::now(),
             marquee_sel: None,
@@ -658,6 +661,7 @@ impl App {
         self.sel = 0;
         self.last_jump = None;
         self.marked.clear();
+        self.save_last_dir();
         self.refresh();
     }
 
@@ -739,11 +743,13 @@ impl App {
 
     pub fn set_sort(&mut self, key: SortKey) {
         self.cfg.sort = key;
+        self.save_view_prefs();
         self.refresh();
     }
 
     pub fn set_columns(&mut self, n: usize) {
         self.cfg.columns = n.clamp(2, 4);
+        self.save_view_prefs();
         self.clamp_selection_to_page();
     }
 
@@ -755,11 +761,14 @@ impl App {
 
     pub fn open_settings(&mut self) {
         self.return_modal = None;
+        // 설정 창을 열 때 디스크의 최신 설정을 다시 읽는다(다른 인스턴스의 변경 반영).
+        self.reload_cfg();
+        self.alt_dir = self.cfg.tab_dir.clone();
+        self.refresh();
         self.modal = Modal::Settings(SettingsState::new());
     }
 
     pub fn close_settings(&mut self) {
-        let _ = self.cfg.save();
         self.modal = Modal::None;
         self.refresh();
     }
@@ -792,15 +801,20 @@ impl App {
         }
     }
 
-    /// Tab 짝 폴더를 바꾸고 설정에 저장한다 — 다음 실행에서도 그대로 쓴다.
+    /// Tab 짝 폴더를 바꾸고 그 시점에 바로 저장한다 — 다음 실행에서도 그대로 쓴다.
     pub fn set_alt_dir(&mut self, dir: Option<PathBuf>) {
         self.alt_dir = dir.clone();
         self.cfg.tab_dir = dir;
-        let _ = self.cfg.save();
+        self.save_tab_dir();
     }
 
     /// Tab: 짝이 되는 폴더가 있으면 서로 맞바꾸고, 없으면 NCD 로 폴더를 고르게 한다.
     pub fn toggle_dir(&mut self) {
+        // Tab 을 누를 때 디스크의 최신 짝 폴더를 다시 읽는다(다른 인스턴스 변경 반영).
+        if let Some(disk) = Config::load_tab_dir() {
+            self.cfg.tab_dir = Some(disk.clone());
+            self.alt_dir = Some(disk);
+        }
         let Some(alt) = self.alt_dir.take() else {
             self.status = "Pick a folder to toggle with".to_string();
             self.open_mcd_pick();
@@ -818,6 +832,8 @@ impl App {
     }
 
     pub fn open_qcd(&mut self) {
+        // QCD 창을 열 때 디스크의 최신 슬롯을 다시 읽는다.
+        self.cfg.qcd = Config::load_qcd();
         self.modal = Modal::Qcd(QcdState { sel: 0, picking: false });
     }
 
@@ -872,7 +888,7 @@ impl App {
             at: now_epoch(),
             hits: 0,
         });
-        let _ = self.cfg.save();
+        self.save_find_history();
         self.modal = Modal::FindResults(FindResultsState::start(root, pattern, text, content));
     }
 
@@ -892,7 +908,7 @@ impl App {
             }
         }
         if changed {
-            let _ = self.cfg.save();
+            self.save_find_history();
         }
     }
 
@@ -1074,7 +1090,7 @@ impl App {
             let idx = crate::config::slot_index(kind, n);
             self.open_input(
                 crate::app::InputKind::Hotkey(idx),
-                &format!("{} command  e.g. nano %F", kind.label(n)),
+                &format!("{} shortcut", kind.label(n)),
                 "",
             );
             self.status = format!("{} has no command yet - type one", kind.label(n));
@@ -1114,6 +1130,8 @@ impl App {
         self.cmd_history.insert(0, cmd.to_string());
         self.cmd_history.truncate(50);
         self.cfg.cmd_history = self.cmd_history.clone();
+        let hist = self.cfg.cmd_history.clone();
+        Config::patch(move |c| c.cmd_history = hist);
     }
 
     pub fn poll_task(&mut self) {
@@ -1213,9 +1231,69 @@ impl App {
         }
     }
 
-    pub fn save_config(&mut self) {
-        self.cfg.last_dir = Some(self.cwd.clone());
-        let _ = self.cfg.save();
+    /// QCD 슬롯만 디스크 최신 설정에 반영해 즉시 저장한다.
+    pub fn save_qcd(&self) {
+        let qcd = self.cfg.qcd.clone();
+        Config::patch(move |c| c.qcd = qcd);
+    }
+
+    /// Tab 짝 폴더만 즉시 저장한다.
+    pub fn save_tab_dir(&self) {
+        let tab = self.cfg.tab_dir.clone();
+        Config::patch(move |c| c.tab_dir = tab);
+    }
+
+    /// 펑션키 명령만 즉시 저장한다.
+    pub fn save_hotkeys(&self) {
+        let hotkeys = self.cfg.hotkeys.clone();
+        Config::patch(move |c| c.hotkeys = hotkeys);
+    }
+
+    /// 표시·테마·정렬 등 보기 설정을 즉시 저장한다(다른 필드는 디스크 값을 유지).
+    pub fn save_view_prefs(&self) {
+        let cur = &self.cfg;
+        Config::patch(|c| {
+            c.columns = cur.columns;
+            c.show_hidden = cur.show_hidden;
+            c.ncd_show_hidden = cur.ncd_show_hidden;
+            c.show_attrs = cur.show_attrs;
+            c.lowercase = cur.lowercase;
+            c.exes_only = cur.exes_only;
+            c.sort = cur.sort;
+            c.descending = cur.descending;
+            c.dirs_first = cur.dirs_first;
+            c.confirm_delete = cur.confirm_delete;
+            c.delete_to_trash = cur.delete_to_trash;
+            c.bar_modifier_switch = cur.bar_modifier_switch;
+            c.date_format = cur.date_format.clone();
+            c.theme = cur.theme;
+            c.cmd_history = cur.cmd_history.clone();
+        });
+    }
+
+    /// 디스크에서 최신 설정을 다시 읽어 메모리에 반영한다.
+    pub fn reload_cfg(&mut self) {
+        self.cfg = Config::load();
+        self.cmd_history = self.cfg.cmd_history.clone();
+        self.date_fmt = crate::fsutil::resolve_date_format(&self.cfg.date_format);
+    }
+
+    /// 마지막 폴더만 즉시 저장한다(다음 실행 시작 위치).
+    pub fn save_last_dir(&self) {
+        let dir = Some(self.cwd.clone());
+        Config::patch(move |c| c.last_dir = dir);
+    }
+
+    /// 찾기 기록만 즉시 저장한다.
+    pub fn save_find_history(&self) {
+        let hist = self.cfg.find_history.clone();
+        Config::patch(move |c| c.find_history = hist);
+    }
+
+    /// 최근 대상 폴더만 즉시 저장한다.
+    pub fn save_recent_dest(&self) {
+        let recent = self.cfg.recent_dest.clone();
+        Config::patch(move |c| c.recent_dest = recent);
     }
 }
 
@@ -2010,6 +2088,7 @@ mod tests {
         let first = std::fs::canonicalize(&app.cwd).unwrap().join("one");
         std::fs::create_dir_all(&first).unwrap();
         app.cfg.qcd[0] = Some(first.clone());
+        app.save_qcd();
         // 1번(채워짐) → 숫자 '1' 로 바로 이동.
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
         app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
@@ -2375,5 +2454,28 @@ mod tests {
             _ => panic!("짝 폴더가 없으면 NCD 가 열려야 한다"),
         }
         let _ = std::fs::remove_dir_all(app.cwd.parent().unwrap());
+    }
+
+    #[test]
+    fn hotkey_and_qcd_are_saved_at_once_and_reread_when_opened() {
+        let mut app = demo_app("reloadcfg");
+        app.apply_input(&crate::app::InputKind::Hotkey(2), "notepad %F");
+        assert_eq!(
+            Config::load().hotkeys[2],
+            "notepad %F",
+            "펑션키는 입력하는 그 시점에 저장된다"
+        );
+        // 다른 인스턴스가 디스크의 펑션키·QCD 를 바꾼 뒤 창을 열면 최신 값을 읽는다.
+        let mut disk = Config::load();
+        disk.hotkeys[2] = "code %D".to_string();
+        disk.qcd[0] = Some(app.cwd.clone());
+        let _ = disk.save();
+        app.cfg.hotkeys[2].clear();
+        app.cfg.qcd = vec![None; 10];
+        app.open_settings();
+        assert_eq!(app.cfg.hotkeys[2], "code %D", "설정 창을 열 때 디스크에서 다시 읽는다");
+        app.open_qcd();
+        assert_eq!(app.cfg.qcd[0].as_ref(), Some(&app.cwd), "QCD 창을 열 때 디스크에서 다시 읽는다");
+        let _ = std::fs::remove_dir_all(app.cwd);
     }
 }

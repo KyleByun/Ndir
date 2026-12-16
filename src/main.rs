@@ -94,6 +94,55 @@ fn pop_keyboard_flags(out: &mut impl io::Write) {
     }
 }
 
+/// 콘솔 키보드 이벤트(crossterm)는 modifier 단독 누름을 보내지 않으므로
+/// Windows 에서는 OS 에 지금 눌려 있는 modifier 상태를 직접 묻는다.
+#[cfg(windows)]
+mod win_mod {
+    use crate::app::BarMod;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+
+    const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+
+    fn down(vk: i32) -> bool {
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    pub fn held_modifier() -> BarMod {
+        if down(VK_CONTROL) {
+            BarMod::Ctrl
+        } else if down(VK_SHIFT) {
+            BarMod::Shift
+        } else if down(VK_MENU) {
+            BarMod::Alt
+        } else {
+            BarMod::Plain
+        }
+    }
+}
+
+/// 폴링한 modifier 상태가 바뀌었으면 바를 다시 그리게 true.
+#[cfg(windows)]
+fn poll_modifier_bar(app: &mut App) -> bool {
+    if !app.cfg.bar_modifier_switch {
+        return false;
+    }
+    let held = win_mod::held_modifier();
+    if held == app.bar_mod {
+        return false;
+    }
+    app.bar_mod = held;
+    if held != crate::app::BarMod::Plain {
+        app.saw_modifier_event = true;
+    }
+    true
+}
+
 /// CSI u 질의가 실패해도 널리 알려진 kitty 호환 터미널이면 지원으로 본다.
 fn env_supports_kitty() -> bool {
     let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
@@ -465,7 +514,11 @@ fn main() -> io::Result<()> {
         app.keyboard_enhanced
     ));
     if !app.keyboard_enhanced {
-        app.status = "Legacy keyboard: Ctrl-M unavailable (use Ctrl-W), bar switch off".to_string();
+        app.status = if cfg!(windows) {
+            "Legacy keyboard: Ctrl-M unavailable (use Ctrl-W)".to_string()
+        } else {
+            "Legacy keyboard: Ctrl-M unavailable (use Ctrl-W), bar switch off".to_string()
+        };
     }
 
     let default_hook = std::panic::take_hook();
@@ -480,6 +533,8 @@ fn main() -> io::Result<()> {
     let mut quit = false;
     let mut dirty = true;
     let mut last_sec = 0u64;
+    // 입력 커서 깜빡임 — 그리는 쪽(paint_cursor)이 반전 블록을 켜고 끈다.
+    let mut last_blink = std::time::Instant::now();
     while !quit {
         app.poll_task();
         app.poll_info();
@@ -487,6 +542,10 @@ fn main() -> io::Result<()> {
             dirty = true;
         }
         apply_keyboard_flags(&mut terminal, desired_key_flags(&app));
+        #[cfg(windows)]
+        if poll_modifier_bar(&mut app) {
+            dirty = true;
+        }
         if app.run_request.is_some() {
             run_pending(&mut app, &mut terminal);
             dirty = true;
@@ -506,13 +565,18 @@ fn main() -> io::Result<()> {
         if app.marquee_on {
             dirty = true;
         }
+        if app.modal_has_cursor() {
+            if last_blink.elapsed() >= std::time::Duration::from_millis(530) {
+                last_blink = std::time::Instant::now();
+                app.cursor_blink = !app.cursor_blink;
+                dirty = true;
+            }
+        } else if !app.cursor_blink {
+            app.cursor_blink = true;
+            dirty = true;
+        }
         if dirty {
             terminal.draw(|f| ui::draw(&mut app, f))?;
-            if app.modal_has_cursor() {
-                terminal.show_cursor()?;
-            } else {
-                terminal.hide_cursor()?;
-            }
             dirty = false;
         }
         if event::poll(Duration::from_millis(60))? {
@@ -522,6 +586,8 @@ fn main() -> io::Result<()> {
                         "key code={:?} mods={:?} kind={:?} bar={:?}",
                         key.code, key.modifiers, key.kind, app.bar_mod
                     ));
+                    app.cursor_blink = true;
+                    last_blink = std::time::Instant::now();
                     if app.handle_quit_key(key) {
                         quit = true;
                     } else {
@@ -538,7 +604,6 @@ fn main() -> io::Result<()> {
             quit = true;
         }
     }
-    app.save_config();
     restore_terminal(&mut terminal);
     Ok(())
 }
@@ -559,13 +624,12 @@ fn run_pending(app: &mut App, terminal: &mut Tui) {
         app.refresh();
         return;
     }
-    // GUI 런처는 터미널을 넘기지 않는다. 출력이 있으면 팝업으로만 알린다.
-    if fsutil::is_gui_launcher(&cmd) {
-        let r = fsutil::run_shell_interactive(&cmd, &cwd, true);
+    // GUI 프로그램(notepad 등)은 터미널을 넘기지 않고 기다리지도 않는다 — 바로 화면으로 돌아온다.
+    if fsutil::is_gui_command(&cmd, &cwd) {
+        let r = fsutil::spawn_gui_command(&cmd, &cwd);
         app.refresh();
         if !r.output.is_empty() {
-            let title = format!("{} (exit {})", r.cmd, r.code.unwrap_or(-1));
-            app.open_message(&title, &r.output);
+            app.open_message(&r.cmd, &r.output);
         }
         return;
     }
@@ -589,7 +653,6 @@ impl App {
             return false;
         }
         if key.code == KeyCode::Char('x') && key.modifiers.contains(event::KeyModifiers::CONTROL) {
-            self.save_config();
             return true;
         }
         false

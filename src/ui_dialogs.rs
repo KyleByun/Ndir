@@ -151,6 +151,32 @@ fn frame_block<'a>(app: &App, title: &'a str) -> Block<'a> {
         .style(popup_style(app))
 }
 
+/// 입력 칸 공통 스타일 — 노란 배경 + 검은 글씨. 포커스된 입력 칸은 모두 이 모양을 쓴다.
+fn input_field_style(app: &App) -> Style {
+    Style::default()
+        .bg(color(app.cfg.theme.fkey_key))
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// 입력 칸 커서를 깜빡이는 반전 블록으로 그린다(하드웨어 커서는 쓰지 않는다).
+fn paint_cursor(app: &App, frame: &mut Frame, x: u16, y: u16) {
+    if !app.cursor_blink {
+        return;
+    }
+    let buf = frame.buffer_mut();
+    if x >= buf.area.right() || y >= buf.area.bottom() {
+        return;
+    }
+    let cell = &mut buf[(x, y)];
+    let fg = cell.fg;
+    let bg = cell.bg;
+    if cell.symbol().is_empty() {
+        cell.set_symbol(" ");
+    }
+    cell.set_style(Style::default().fg(bg).bg(fg));
+}
+
 fn trunc(s: &str, w: usize) -> String {
     if s.width() <= w {
         return s.to_string();
@@ -263,7 +289,7 @@ fn draw_input(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::InputSt
     if area.height == 0 {
         return;
     }
-    // 검색어·압축 이름 입력은 화면 가운데 작은 상자로 띄운다.
+    // 검색어·압축 이름·펑션키 명령 입력은 화면 가운데 상자(팝업)로 띄운다.
     let boxed_title = match &st.kind {
         crate::app::InputKind::ViewSearch => Some(popup_title(
             "Search",
@@ -273,16 +299,21 @@ fn draw_input(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::InputSt
             "Compress",
             &[("Enter", "compress"), ("Esc", "cancel")],
         )),
+        crate::app::InputKind::Hotkey(_) => Some(popup_title(
+            &st.title,
+            &[("Enter", "save"), ("Esc", "cancel")],
+        )),
         _ => None,
     };
     if let Some(title) = boxed_title {
-        draw_center_box(app, frame, area, st, &title);
+        if matches!(st.kind, crate::app::InputKind::Hotkey(_)) {
+            draw_hotkey_box(app, frame, area, st, &title);
+        } else {
+            draw_center_box(app, frame, area, st, &title);
+        }
         return;
     }
     let hint = match st.kind {
-        crate::app::InputKind::Hotkey(_) => Some(
-            "%F selected file (quoted)  %D current dir (quoted)  %f/%d same without quotes",
-        ),
         crate::app::InputKind::Command => {
             Some("%F/%D insert the selected file / current dir   Up/Down = history")
         }
@@ -307,22 +338,18 @@ fn draw_input(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::InputSt
         }
     }
     let rect = Rect::new(area.x, y, area.width, 1);
-    let style = Style::default()
-        .bg(color(app.cfg.theme.fkey_bg))
-        .fg(Color::White);
+    let style = input_field_style(app);
     clear_padded(frame, app, rect);
     frame.render_widget(Paragraph::new("").style(style), rect);
     let title = format!(" {}: ", st.title);
     let tw = title.width() as u16;
-    frame
-        .buffer_mut()
-        .set_string(rect.x, y, &title, style.add_modifier(Modifier::BOLD));
+    frame.buffer_mut().set_string(rect.x, y, &title, style);
     let shown = trunc(&st.text, (rect.width.saturating_sub(tw + 1)) as usize);
     frame.buffer_mut().set_string(rect.x + tw, y, &shown, style);
     let before: String = st.text.chars().take(st.cursor).collect();
     let cx = rect.x + tw + before.width() as u16;
     if cx < rect.x + rect.width {
-        frame.set_cursor_position((cx, y));
+        paint_cursor(app, frame, cx, y);
     }
 }
 
@@ -333,7 +360,7 @@ fn draw_center_box(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::In
     clear_padded(frame, app, rect);
     frame.render_widget(frame_block(app, title), rect);
     let inner = Rect::new(rect.x + 1, rect.y + 1, rect.width.saturating_sub(2), 1);
-    let style = popup_style(app);
+    let style = input_field_style(app);
     frame.render_widget(Paragraph::new("").style(style), inner);
     let shown = trunc(&st.text, inner.width as usize);
     if !shown.is_empty() {
@@ -342,8 +369,83 @@ fn draw_center_box(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::In
     let before: String = st.text.chars().take(st.cursor).collect();
     let cx = inner.x + before.width() as u16;
     if cx < inner.x + inner.width {
-        frame.set_cursor_position((cx, inner.y));
+        paint_cursor(app, frame, cx, inner.y);
     }
+}
+
+/// 펑션키 명령 입력 상자 — 입력 칸 아래에 %f/%F/%d/%D 차이를 설명한다.
+fn draw_hotkey_box(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::InputState, title: &str) {
+    let w = 66.min(area.width.saturating_sub(4)).max(24);
+    let rect = popup_rect(area, w, 11);
+    clear_padded(frame, app, rect);
+    frame.render_widget(frame_block(app, title), rect);
+    let inner = Rect::new(
+        rect.x + 2,
+        rect.y + 1,
+        rect.width.saturating_sub(4),
+        rect.height.saturating_sub(2),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let bg = color(app.cfg.theme.fkey_bg);
+    let style = popup_style(app);
+    let dim = Style::default().bg(bg).fg(Color::Gray);
+    let key = Style::default()
+        .bg(bg)
+        .fg(color(app.cfg.theme.fkey_key))
+        .add_modifier(Modifier::BOLD);
+    frame.render_widget(Paragraph::new("").style(style), inner);
+    let field = input_field_style(app);
+    frame.render_widget(
+        Paragraph::new("").style(field),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let label = " command : ";
+    let label_w = (label.width() as u16).min(inner.width);
+    frame.buffer_mut().set_string(inner.x, inner.y, label, field);
+    let avail = inner.width.saturating_sub(label_w) as usize;
+    let shown = trunc(&st.text, avail);
+    if !shown.is_empty() {
+        frame
+            .buffer_mut()
+            .set_string(inner.x + label_w, inner.y, &shown, field);
+    }
+    let before: String = st.text.chars().take(st.cursor).collect();
+    let cx = inner.x
+        + label_w
+        + (before.width() as u16).min(inner.width.saturating_sub(label_w + 1));
+    if cx < inner.x + inner.width {
+        paint_cursor(app, frame, cx, inner.y);
+    }
+    let vars = [
+        ("%f", "selected file, without quotes"),
+        ("%F", "selected file, quoted \"...\" (spaces safe)"),
+        ("%d", "current folder, without quotes"),
+        ("%D", "current folder, quoted \"...\" (spaces safe)"),
+    ];
+    for (i, (var, desc)) in vars.iter().enumerate() {
+        let y = inner.y + 2 + i as u16;
+        if y >= inner.y + inner.height {
+            break;
+        }
+        frame.buffer_mut().set_string(inner.x, y, var, key);
+        let text = trunc(
+            &format!("  {desc}"),
+            (inner.width as usize).saturating_sub(4),
+        );
+        frame.buffer_mut().set_string(inner.x + 3, y, &text, dim);
+    }
+    let ex = trunc("e.g.  notepad %F     code %D", inner.width as usize);
+    let ex_y = inner.y + inner.height.saturating_sub(2);
+    frame.buffer_mut().set_string(inner.x, ex_y, &ex, dim);
+    let later = trunc(
+        "Change later: Shift-F1 > Settings > Shortcut",
+        inner.width as usize,
+    );
+    frame
+        .buffer_mut()
+        .set_string(inner.x, inner.y + inner.height - 1, &later, dim);
 }
 
 fn draw_confirm(
@@ -487,7 +589,7 @@ fn draw_choose_dir(
     let input_y = inner.y + inner.height.saturating_sub(2);
     let focused = st.focus == DirFocus::Input;
     let row_style = if focused {
-        sel_style(app)
+        input_field_style(app)
     } else {
         Style::default().bg(Color::Black).fg(Color::White)
     };
@@ -509,9 +611,13 @@ fn draw_choose_dir(
             .unwrap_or_default();
         (
             trunc(&placeholder, avail),
-            Style::default()
-                .bg(row_style.bg.unwrap_or(Color::Black))
-                .fg(Color::Gray),
+            if focused {
+                row_style.add_modifier(Modifier::DIM)
+            } else {
+                Style::default()
+                    .bg(row_style.bg.unwrap_or(Color::Black))
+                    .fg(Color::Gray)
+            },
         )
     } else {
         (trunc(&st.input, avail), row_style)
@@ -521,10 +627,12 @@ fn draw_choose_dir(
         .set_string(inner.x + label_w as u16, input_y, &text, text_style);
     if focused {
         let cx = inner.x + label_w as u16 + st.cursor.min(avail) as u16;
-        frame.set_cursor_position((
+        paint_cursor(
+            app,
+            frame,
             cx.min(inner.x + inner.width.saturating_sub(1)),
             input_y,
-        ));
+        );
     }
 
     // 측정 중이면 NCD 처럼 하단에 진행 바를 보여 준다(F9).
@@ -1157,14 +1265,8 @@ fn draw_qcd(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::QcdState)
             .and_then(|p| p.as_ref())
             .map(|p| crate::fsutil::short_path(p))
             .unwrap_or_else(|| "(empty)".to_string());
-        // 1~9 는 그 숫자, 10번은 0 키로도 바로 간다.
-        let key_hint = if i == 9 {
-            "0".to_string()
-        } else {
-            (i + 1).to_string()
-        };
         let text = pad_name(
-            &format!(" {:>2}. {}  [{}]", i + 1, path, key_hint),
+            &format!(" {:>2}. {}", i + 1, path),
             inner.width as usize,
         );
         let style = if selected { sel_style(app) } else { popup_style(app) };
@@ -1340,7 +1442,7 @@ fn draw_settings(
         " Shift-F1 opens this dialog and cannot be reassigned ".to_string()
     };
     let path_line = format!(
-        " File: {}  (theme + hotkeys + recent + QCD) ",
+        " File: {}  (theme + shortcuts + recent + QCD) ",
         crate::config::Config::path().display()
     );
     if body_h >= 1 {
@@ -2106,10 +2208,7 @@ fn draw_find(app: &App, frame: &mut Frame, area: Rect, st: &crate::find::FindSta
     }
     let width = inner.width as usize;
     let dim = Style::default().fg(Color::Gray);
-    let hot = Style::default()
-        .bg(color(app.cfg.theme.fkey_key))
-        .fg(Color::Black)
-        .add_modifier(Modifier::BOLD);
+    let hot = input_field_style(app);
     let label_style = |f: FindField| {
         if st.focus == f {
             hot
@@ -2165,7 +2264,7 @@ fn draw_find(app: &App, frame: &mut Frame, area: Rect, st: &crate::find::FindSta
         };
         let cx = inner.x + (lead + st.cursor) as u16;
         if cx < inner.x + inner.width {
-            frame.set_cursor_position((cx, inner.y + row));
+            paint_cursor(app, frame, cx, inner.y + row);
         }
     }
 }

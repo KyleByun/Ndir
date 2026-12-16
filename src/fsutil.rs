@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
@@ -686,6 +689,17 @@ fn parse_http_handler_bundle_id(plist_text: &str) -> Option<String> {
     found
 }
 
+/// 명령줄의 첫 토큰(따옴표로 묶인 경로 지원).
+fn command_word(cmd: &str) -> String {
+    let s = cmd.trim_start();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+    }
+    s.split_whitespace().next().unwrap_or("").to_string()
+}
+
 /// GUI 프로그램을 띄우는 런처인지 판별한다.
 /// 이들은 터미널이 필요 없어 화면 전환 없이 실행하고 출력도 파일로 받는다.
 pub fn is_gui_launcher(cmd: &str) -> bool {
@@ -715,15 +729,154 @@ pub fn is_gui_launcher(cmd: &str) -> bool {
         "firefox",
         "chromium",
     ];
-    let word = cmd
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
+    let word = command_word(cmd);
+    let base = word
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or("");
-    let base = word.trim_end_matches(".exe");
+        .unwrap_or("")
+        .trim_end_matches(".exe");
     LAUNCHERS.iter().any(|l| l.eq_ignore_ascii_case(base))
+}
+
+/// Windows: 첫 토큰이 가리키는 실행 파일 후보 경로들.
+#[cfg(windows)]
+fn exe_candidates(word: &str, cwd: &Path) -> Vec<PathBuf> {
+    let word = word.trim_matches('"');
+    if word.is_empty() {
+        return Vec::new();
+    }
+    let lower = word.to_ascii_lowercase();
+    if lower.ends_with(".bat") || lower.ends_with(".cmd") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let has_dir = word.contains('\\') || word.contains('/') || word.contains(':');
+    if has_dir {
+        let p = PathBuf::from(word);
+        let p = if p.is_absolute() { p } else { cwd.join(p) };
+        if lower.ends_with(".exe") {
+            out.push(p);
+        } else {
+            out.push(PathBuf::from(format!("{}.exe", p.display())));
+        }
+    } else {
+        let names = if lower.ends_with(".exe") {
+            vec![word.to_string()]
+        } else {
+            vec![format!("{word}.exe")]
+        };
+        if let Ok(paths) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                for name in &names {
+                    out.push(dir.join(name));
+                }
+            }
+        }
+        for name in &names {
+            out.push(cwd.join(name));
+        }
+    }
+    out
+}
+
+/// PE 헤더의 Subsystem 이 GUI(2)인지 읽는다. 콘솔(3)이거나 PE 가 아니면 false.
+#[cfg(windows)]
+fn exe_is_gui(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]) as u64;
+    if f.seek(SeekFrom::Start(pe_off)).is_err() {
+        return false;
+    }
+    let mut hdr = [0u8; 0x5e];
+    if f.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"PE\0\0" {
+        return false;
+    }
+    // PE 서명(4) + COFF 헤더(20) 뒤 선택적 헤더의 Subsystem(0x44) 위치.
+    let subsystem = u16::from_le_bytes([hdr[0x5c], hdr[0x5d]]);
+    subsystem == 2
+}
+
+/// 명령이 GUI 프로그램(콘솔이 아닌 프로그램)을 띄우는지 판별한다.
+/// notepad 처럼 GUI 하위 시스템인 실행 파일이면 화면을 넘기지 않고 바로 띄운다.
+pub fn is_gui_command(cmd: &str, cwd: &Path) -> bool {
+    if is_gui_launcher(cmd) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let word = command_word(cmd);
+        if word.is_empty() {
+            return false;
+        }
+        for cand in exe_candidates(&word, cwd) {
+            if cand.is_file() {
+                return exe_is_gui(&cand);
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cwd;
+        false
+    }
+}
+
+/// GUI 프로그램을 기다리지 않고 띄운다(터미널 화면은 그대로 유지).
+pub fn spawn_gui_command(cmd: &str, cwd: &Path) -> RunOutcome {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // `start ""` 로 띄워야 cmd 가 GUI 프로그램 종료를 기다리지 않고 바로 돌아온다.
+        let line = if command_word(cmd).eq_ignore_ascii_case("start") {
+            cmd.to_string()
+        } else {
+            format!("start \"\" {cmd}")
+        };
+        let res = Command::new("cmd")
+            .arg("/C")
+            .raw_arg(&line)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        return RunOutcome {
+            cmd: cmd.to_string(),
+            output: match res {
+                Ok(_) => String::new(),
+                Err(e) => format!("Run failed: {e}"),
+            },
+            code: None,
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let res = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        RunOutcome {
+            cmd: cmd.to_string(),
+            output: match res {
+                Ok(_) => String::new(),
+                Err(e) => format!("Run failed: {e}"),
+            },
+            code: None,
+        }
+    }
 }
 
 pub struct RunOutcome {
@@ -770,7 +923,7 @@ pub fn run_shell_interactive(cmd: &str, cwd: &Path, detach: bool) -> RunOutcome 
     #[cfg(windows)]
     {
         command = Command::new("cmd");
-        command.arg("/C").arg(cmd);
+        command.arg("/C").raw_arg(cmd);
     }
     #[cfg(not(windows))]
     {
@@ -839,7 +992,11 @@ pub fn capture_shell(cmd: &str, cwd: &Path) -> CmdResult {
 fn run_shell_output(cmd: &str, cwd: &Path) -> io::Result<std::process::Output> {
     #[cfg(windows)]
     {
-        Command::new("cmd").arg("/C").arg(cmd).current_dir(cwd).output()
+        Command::new("cmd")
+            .arg("/C")
+            .raw_arg(cmd)
+            .current_dir(cwd)
+            .output()
     }
     #[cfg(not(windows))]
     {
@@ -1018,6 +1175,22 @@ mod tests {
         assert!(!is_gui_launcher("nano %F"));
         assert!(!is_gui_launcher("ls -l"));
         assert!(!is_gui_launcher(""));
+    }
+
+    #[test]
+    fn windows_gui_exe_is_detected_by_subsystem() {
+        let cwd = Path::new(".");
+        // 콘솔 명령(cmd)과 없는 명령은 화면 전환이 필요한 콘솔 명령이다.
+        assert!(!is_gui_command("cmd /C dir", cwd));
+        assert!(!is_gui_command("nano %F", cwd));
+        #[cfg(windows)]
+        {
+            let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+            if notepad.is_file() {
+                assert!(is_gui_command("notepad %F", cwd), "notepad 는 GUI 프로그램");
+                assert!(is_gui_command(&format!("\"{}\" x.txt", notepad.display()), cwd));
+            }
+        }
     }
 
     #[test]

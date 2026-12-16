@@ -139,7 +139,7 @@ impl App {
             return;
         }
         self.cfg.push_recent(&dest);
-        let _ = self.cfg.save();
+        self.save_recent_dest();
         self.task = Some(task::spawn_transfer(sources, dest.clone(), move_mode));
         self.marked.clear();
         self.status = format!(
@@ -335,7 +335,6 @@ impl App {
                 }
             }
             ConfirmAction::Quit => {
-                self.save_config();
                 self.should_quit = true;
             }
         }
@@ -564,7 +563,7 @@ impl App {
                 if let Some(slot) = self.cfg.hotkeys.get_mut(*idx) {
                     *slot = text.clone();
                 }
-                let _ = self.cfg.save();
+                self.save_hotkeys();
                 self.restore_return_modal();
                 self.status = "Hotkey saved".to_string();
             }
@@ -719,7 +718,7 @@ impl App {
                 if let Some(slot) = self.cfg.qcd.get_mut(idx) {
                     *slot = None;
                 }
-                let _ = self.cfg.save();
+                self.save_qcd();
                 self.modal = Modal::Qcd(QcdState { sel: idx, picking: false });
             }
             None => self.qcd_pick_for(idx),
@@ -746,7 +745,7 @@ impl App {
             self.cfg.qcd.resize(10, None);
         }
         self.cfg.qcd[idx.min(9)] = Some(path.clone());
-        let _ = self.cfg.save();
+        self.save_qcd();
         self.status = format!("QCD {} set to: {}", idx.min(9) + 1, path.display());
         self.return_modal = None;
         self.modal = Modal::Qcd(QcdState { sel: idx.min(9), picking: false });
@@ -760,7 +759,7 @@ impl App {
             self.cfg.qcd.resize(10, None);
         }
         self.cfg.qcd[idx] = Some(self.cwd.clone());
-        let _ = self.cfg.save();
+        self.save_qcd();
         self.status = format!("QCD {} set to: {}", idx + 1, self.cwd.display());
     }
 
@@ -770,25 +769,28 @@ impl App {
         if let Some(slot) = self.cfg.qcd.get_mut(idx) {
             *slot = None;
         }
-        let _ = self.cfg.save();
+        self.save_qcd();
         self.status = format!("QCD {} cleared", idx + 1);
     }
 
     /// 정렬 키 단축 실행.
     pub fn sort_quick(&mut self, key: SortKey) {
         self.cfg.sort = key;
+        self.save_view_prefs();
         self.refresh();
     }
 
     /// 오름/내림차순을 뒤집는다(Shift--).
     pub fn toggle_desc(&mut self) {
         self.cfg.descending = !self.cfg.descending;
+        self.save_view_prefs();
         self.refresh();
     }
 
     /// 숨김 파일 표시를 뒤집는다(Shift-Z).
     pub fn toggle_hidden(&mut self) {
         self.cfg.show_hidden = !self.cfg.show_hidden;
+        self.save_view_prefs();
         self.refresh();
     }
 
@@ -796,18 +798,21 @@ impl App {
     pub fn toggle_attrs(&mut self) {
         self.cfg.show_hidden = true;
         self.cfg.show_attrs = !self.cfg.show_attrs;
+        self.save_view_prefs();
         self.refresh();
     }
 
     /// 실행 파일만 보기를 뒤집는다(Shift-G).
     pub fn toggle_exes(&mut self) {
         self.cfg.exes_only = !self.cfg.exes_only;
+        self.save_view_prefs();
         self.rebuild_view();
     }
 
     /// 소문자 표시를 뒤집는다(Shift-L).
     pub fn toggle_lowercase(&mut self) {
         self.cfg.lowercase = !self.cfg.lowercase;
+        self.save_view_prefs();
     }
 
     /// Alt-R / Ctrl-Shift-R: 지금 폴더를 다시 읽는다(외부에서 바뀐 목록 반영).
@@ -824,6 +829,7 @@ impl App {
             SortKey::Size => SortKey::Time,
             _ => SortKey::Name,
         };
+        self.save_view_prefs();
         self.refresh();
     }
 
