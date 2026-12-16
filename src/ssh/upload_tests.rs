@@ -101,6 +101,7 @@ fn upload_creates_folders_and_files_inside_the_target() {
         ],
         dirs: vec!["sub".to_string(), "sub/deep".to_string(), "emptydir".to_string()],
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -137,6 +138,7 @@ fn upload_replaces_existing_file_and_keeps_no_partials() {
         files: vec![file("a.txt", 12, Some(1_700_000_000))],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -181,6 +183,7 @@ fn upload_failure_keeps_the_existing_remote_file() {
         files: vec![file("keep.txt", 10, None)],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -224,6 +227,7 @@ fn upload_resumes_from_an_existing_part_file() {
         files: vec![file("big.txt", 10, None)],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -259,6 +263,7 @@ fn upload_restarts_when_the_meta_does_not_match() {
         files: vec![file("big.txt", 10, None)],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -288,6 +293,7 @@ fn upload_cancel_keeps_the_counts_and_earlier_errors() {
         ],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let handle = spawn_upload(auth(&sshd), plan);
     let cancel = handle.cancel.clone();
@@ -347,6 +353,7 @@ fn upload_restarts_when_the_part_content_differs_from_the_source() {
         files: vec![file("big.txt", 10, None)],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -383,6 +390,7 @@ fn upload_restarts_for_a_different_source_with_the_same_size_and_mtime() {
         files: vec![file("data.bin", 10, None)],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -409,6 +417,7 @@ fn upload_creates_an_empty_file() {
         files: vec![file("empty.txt", 0, None)],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -434,6 +443,7 @@ fn upload_overwrites_an_existing_file_with_an_empty_one() {
         files: vec![file("data.txt", 0, None)],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -456,6 +466,7 @@ fn upload_cancelled_before_start_is_reported_as_cancelled() {
         files: vec![file("a.txt", 3, None)],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     handle.request_cancel();
@@ -483,6 +494,7 @@ fn upload_summary_reports_unreadable_compare_warnings() {
         files: vec![file("a.txt", 3, None)],
         dirs: Vec::new(),
         warnings: vec!["local: secret: Permission denied (os error 13)".to_string()],
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -495,6 +507,37 @@ fn upload_summary_reports_unreadable_compare_warnings() {
         infos.iter().any(|s| s.contains("secret")),
         "경고 내용이 결과 창에 남는다: {infos:?}"
     );
+}
+
+/// 로컬에서 읽지 못한 선택 파일은 결과에 실패로 남는다(조용히 빼면 0 failed 로 보인다).
+#[test]
+fn upload_reports_missing_local_files_as_failures() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("missing");
+    std::fs::write(local.path().join("ok.txt"), b"ok").unwrap();
+    let remote = sshd.remote_dir("dest");
+
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![file("ok.txt", 2, None)],
+        dirs: Vec::new(),
+        warnings: Vec::new(),
+        missing: vec!["gone.txt: No such file or directory (os error 2)".to_string()],
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(
+        summary.contains("1 uploaded") && summary.contains("1 failed"),
+        "누락을 실패로 센다: {summary}"
+    );
+    assert!(
+        infos.iter().any(|s| s.contains("gone.txt") && s.contains("No such file")),
+        "실패한 이름과 이유가 결과 창에 남는다: {infos:?}"
+    );
+    assert_eq!(std::fs::read(remote.join("ok.txt")).unwrap(), b"ok");
 }
 
 #[test]
@@ -513,6 +556,7 @@ fn upload_skips_when_the_conflict_answer_is_skip() {
         files: vec![file("same.txt", 13, None)],
         dirs: Vec::new(),
         warnings: Vec::new(),
+        missing: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);

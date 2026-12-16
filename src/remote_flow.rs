@@ -362,13 +362,14 @@ impl App {
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_secs()),
                 }),
-                _ => missing.push(name.clone()),
+                Ok(_) => missing.push(format!("{name}: not a regular file")),
+                Err(e) => missing.push(format!("{name}: {e}")),
             }
         }
         if files.is_empty() {
             if let Modal::RemotePick(st) = &mut self.modal {
                 st.busy = false;
-                st.status = format!("Nothing to upload ({})", missing.join(", "));
+                st.status = format!("Nothing to upload ({})", missing.join("; "));
             }
             return;
         }
@@ -376,12 +377,14 @@ impl App {
             f.remote_target = remote_root.clone();
             f.remote_root = remote_root.clone();
         }
+        // 읽지 못한 항목은 실패로 넘겨 결과 창에 이름과 이유가 남게 한다(조용히 빼지 않는다).
         let plan = UploadPlan {
             local_root: flow.local_root,
             remote_root: remote_root.clone(),
             files,
             dirs: Vec::new(),
             warnings: Vec::new(),
+            missing,
         };
         self.modal = Modal::None;
         self.status = format!("Uploading to {}", plan.remote_root);
@@ -489,6 +492,7 @@ impl App {
             files,
             dirs,
             warnings,
+            missing: Vec::new(),
         };
         self.modal = Modal::None;
         self.status = format!("Uploading to {}", plan.remote_root);

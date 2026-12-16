@@ -381,3 +381,14 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
   `alt_n_file_selection_uploads_without_compare`, `esc_cancels_a_running_compare`.
 
 검증: `cargo test --locked` 237 passed, 3타깃 `cargo check` 경고 0, 0.15.7 빌드.
+
+## 22. C11 리뷰 지적 반영 (2026-12-16)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 파일 일부 누락을 알리지 않고 업로드 | `UploadPlan.missing` 추가 — `begin_upload_files` 가 읽지 못한 선택 파일의 `이름: 이유`를 모아 넘기고, `upload_all` 이 `errors` 를 `missing` 으로 시작해 요약(`N failed`)과 결과 창에 남긴다. 모두 실패하면 상태 줄에 이유까지 표시. 테스트: `upload_reports_missing_local_files_as_failures`, `alt_n_file_selection_reports_a_file_that_disappeared` |
+| 2 | 사슬 노드가 loaded=true 라 형제 폴더를 못 봄 | `RemoteTree::new` 의 경로 사슬 노드를 `loaded = false` 로 둔다 — 펼칠 때 `expand()` 가 목록 요청 경로를 돌려주고 `set_children` 이 전체 자식을 채운다(원래 사슬 노드의 펼침 상태는 경로 매칭으로 유지). 테스트: `remote_tree_chain_nodes_list_their_real_children` |
+| 3 | Unix 마운트에서 F3 순환 실패 | `cycle_drive` 가 `current_drive_id()`(가장 긴 일치 `drive_of`)로 소속 드라이브를 찾는다. 테스트: `remote_tree_cycle_drive_uses_the_longest_matching_drive` |
+| 4 | 비교 취소 후 SSH 연결 시도 | `run_compare` 가 시작 전·로컬 순회 후·`Connection::open` 후·`open_sftp` 후에 `cancel` 을 확인해 연결·인증을 더 진행하지 않고 빈 결과로 끝난다. 테스트: `cancelled_compare_does_not_try_to_connect`(취소 상태에선 아무도 안 듣는 포트로도 Ok, 취소 안 됐을 땐 Err) |
+
+검증: `cargo test --locked` 242 passed, 3타깃 `cargo check` 경고 0.

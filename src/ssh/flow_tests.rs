@@ -845,3 +845,55 @@ fn esc_cancels_a_running_compare() {
     drop(app);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// 여러 파일 중 일부가 사라져도 누락을 실패로 알린다(조용히 성공으로 끝나지 않는다).
+#[test]
+fn alt_n_file_selection_reports_a_file_that_disappeared() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_disappear_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("keep.txt"), b"keep").unwrap();
+    std::fs::write(local.join("gone.txt"), b"gone").unwrap();
+    let dest = sshd.remote_dir("dest");
+
+    let mut app = setup(&sshd, &local);
+    select(&mut app, "keep.txt");
+    app.toggle_mark();
+    select(&mut app, "gone.txt");
+    app.toggle_mark();
+    app.start_remote_upload();
+    assert!(matches!(app.modal, Modal::ServerPick(_)));
+    app.server_pick_accept();
+    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
+    wait_for(&mut app, |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy), "root listing");
+
+    // 목적지를 고르는 동안 선택한 파일 하나가 사라졌다.
+    std::fs::remove_file(local.join("gone.txt")).unwrap();
+    app.accept_remote_target(&dest.to_string_lossy());
+    wait_for(&mut app, |a| a.task.is_none(), "upload finish");
+
+    assert!(
+        app.status.contains("1 uploaded") && app.status.contains("1 failed"),
+        "누락을 실패로 보고한다: {}",
+        app.status
+    );
+    let text = match &app.modal {
+        Modal::Message(st) => st.lines.join("\n"),
+        other => panic!("실패 목록 창이 떠야 한다: {}", modal_name(other)),
+    };
+    assert!(
+        text.contains("gone.txt") && text.contains("No such file"),
+        "실패한 이름과 이유가 보인다: {text}"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("keep.txt")).unwrap(),
+        b"keep",
+        "남은 파일은 올라간다"
+    );
+    assert!(!dest.join("gone.txt").exists());
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}

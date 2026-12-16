@@ -649,15 +649,96 @@ mod tests {
         assert!(tree.is_drive_root("D:/"));
         assert!(!tree.is_drive_root("D:/Users"));
 
-        // F3 — 다음 드라이브로 옮기고 아직 안 읽었으면 목록을 요청할 경로를 돌려준다.
+        // F3 — 다음 드라이브로 옮기고, 아직 전체 목록을 안 읽었으면 그 경로를 돌려준다.
         let mut tree = tree;
         let want = tree.cycle_drive();
         assert_eq!(want.as_deref(), Some("C:/"));
         assert_eq!(tree.selected_path().as_deref(), Some("C:/"));
-        // 다시 누르면 D: 로 돌아온다(이미 목록 요청 중/읽음).
+        // 다시 누르면 D: 로 돌아오며, D: 도 사슬만 있는 상태라 전체 목록을 요청한다.
         let back = tree.cycle_drive();
-        assert!(back.is_none(), "이미 읽거나 기다리는 드라이브는 재요청 안 함");
+        assert_eq!(back.as_deref(), Some("D:/"));
         assert!(tree.selected_path().unwrap().starts_with("D:/"));
+        // 세 번째는 C: 로 가지만 이미 목록을 기다리는 중이라 다시 요청하지 않는다.
+        assert!(tree.cycle_drive().is_none());
+    }
+
+    /// 사슬 노드는 실제 목록을 읽은 것이 아니므로 펼치면 원격의 전체 자식을 읽는다.
+    #[test]
+    fn remote_tree_chain_nodes_list_their_real_children() {
+        let dir_entry = |name: &str| RemoteEntry {
+            name: name.to_string(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            mtime: None,
+        };
+        let mut tree = RemoteTree::new(&["/".to_string()], "/home/user");
+        let id_of = |tree: &RemoteTree, path: &str| -> usize {
+            tree.nodes.iter().position(|n| n.path == path).unwrap()
+        };
+        let root_id = id_of(&tree, "/");
+        let home_id = id_of(&tree, "/home");
+        assert!(!tree.nodes[root_id].loaded, "사슬 노드는 목록을 안 읽었다");
+        assert!(!tree.nodes[home_id].loaded);
+        assert!(tree.nodes[home_id].expanded, "사슬은 펼쳐진 채로 보인다");
+
+        // /home 을 펼치면(이미 펼쳐져 있어도) 목록 요청 경로를 돌려준다.
+        let rows = tree.visible();
+        tree.sel = rows.iter().position(|&id| id == home_id).unwrap();
+        assert_eq!(tree.expand().as_deref(), Some("/home"));
+        assert!(tree.nodes[home_id].loading);
+        tree.set_children("/home", &[dir_entry("user"), dir_entry("other")]);
+        let names: Vec<String> = tree
+            .visible_rows()
+            .iter()
+            .map(|r| tree.nodes[r.id].name.clone())
+            .collect();
+        assert!(
+            names.contains(&"other".to_string()),
+            "형제 폴더가 보인다: {names:?}"
+        );
+        let user_id = id_of(&tree, "/home/user");
+        assert!(tree.nodes[user_id].expanded, "원래 사슬 노드의 펼침 유지");
+
+        // 루트 "/" 도 같은 방식 — /etc 같은 형제가 보인다.
+        let rows = tree.visible();
+        tree.sel = rows.iter().position(|&id| id == root_id).unwrap();
+        assert_eq!(tree.expand().as_deref(), Some("/"));
+        tree.set_children("/", &[dir_entry("home"), dir_entry("etc")]);
+        let names: Vec<String> = tree
+            .visible_rows()
+            .iter()
+            .map(|r| tree.nodes[r.id].name.clone())
+            .collect();
+        assert!(names.contains(&"etc".to_string()), "루트 형제: {names:?}");
+        assert!(tree.nodes[root_id].expanded);
+    }
+
+    /// Unix 는 `/` 와 마운트가 함께 있으므로 가장 긴 일치로 소속 드라이브를 찾아야 한다.
+    #[test]
+    fn remote_tree_cycle_drive_uses_the_longest_matching_drive() {
+        let drives = vec![
+            "/".to_string(),
+            "/mnt/a".to_string(),
+            "/mnt/b".to_string(),
+        ];
+        let mut tree = RemoteTree::new(&drives, "/mnt/a/data");
+        let id_of = |tree: &RemoteTree, path: &str| -> usize {
+            tree.nodes.iter().position(|n| n.path == path).unwrap()
+        };
+        let data_id = id_of(&tree, "/mnt/a/data");
+        let rows = tree.visible();
+        tree.sel = rows.iter().position(|&id| id == data_id).unwrap();
+        // /mnt/a 아래에 있으므로 다음은 /mnt/b 이어야 한다(/ 로 판단하면 /mnt/a 로 되돌아온다).
+        let want = tree.cycle_drive();
+        assert_eq!(want.as_deref(), Some("/mnt/b"));
+        assert_eq!(tree.selected_path().as_deref(), Some("/mnt/b"));
+        // 한 번 더 → / 로 돌아간다.
+        let want = tree.cycle_drive();
+        assert_eq!(want.as_deref(), Some("/"));
+        // 또 → /mnt/a
+        let want = tree.cycle_drive();
+        assert_eq!(want.as_deref(), Some("/mnt/a"));
     }
 
     #[test]
@@ -882,6 +963,11 @@ impl RemoteTree {
             return tree;
         }
         // 사슬: 드라이브 → (중간 폴더들) → root
+        //
+        // 중간 노드는 **경로를 보여 주기 위한 자리**일 뿐 실제 목록을 읽은 것이 아니다 —
+        // `loaded = false` 로 둬서 접었다 펼치면(또는 선택해 펼치면) 원격의 전체 자식 목록을
+        // 읽는다(형제 폴더가 보이도록). 마지막(root) 노드와 root 가 드라이브 자체인 경우만
+        // 목록 요청을 기다린다(`loading = true`, 호출자가 root 목록을 요청한다).
         let mut parent = drive_id;
         let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
         for (i, part) in parts.iter().enumerate() {
@@ -891,11 +977,9 @@ impl RemoteTree {
             let child = tree.push_node(child_path.clone(), part.to_string(), depth);
             tree.nodes[parent].children = vec![child];
             tree.nodes[parent].expanded = true;
-            tree.nodes[parent].loaded = true;
             let last = i + 1 == parts.len();
             if !last {
                 tree.nodes[child].expanded = true;
-                tree.nodes[child].loaded = true;
             } else {
                 tree.nodes[child].expanded = true;
                 tree.nodes[child].loading = true;
@@ -944,21 +1028,28 @@ impl RemoteTree {
         self.drives.iter().any(|&id| self.nodes[id].path == p)
     }
 
+    /// 선택한 노드가 속한 드라이브 노드 번호(가장 긴 일치 — `/` 와 `/mnt/a` 가 함께 있으면
+    /// `/mnt/a` 아래 항목은 `/mnt/a` 로 판단한다).
+    fn current_drive_id(&self) -> usize {
+        let path = self.selected_path().unwrap_or_default();
+        let active = drive_of(&self.drive_paths, &path);
+        self.drives
+            .iter()
+            .copied()
+            .find(|&id| self.nodes[id].path == active)
+            .unwrap_or(self.drives[0])
+    }
+
     /// 다음 드라이브로 옮겨 펼친다. 아직 목록을 안 읽은 드라이브면 그 경로를 돌려준다.
     pub fn cycle_drive(&mut self) -> Option<String> {
         if self.drives.len() < 2 {
             return None;
         }
-        let cur = self.selected_id();
-        let cur_pos = cur
-            .and_then(|id| {
-                // 선택 노드가 속한 드라이브의 위치
-                self.drives.iter().position(|&d| {
-                    let dp = &self.nodes[d].path;
-                    let np = &self.nodes[id].path;
-                    np == dp || np.starts_with(dp.as_str()) && (dp.ends_with('/') || np.as_bytes().get(dp.len()) == Some(&b'/'))
-                })
-            })
+        let cur_id = self.current_drive_id();
+        let cur_pos = self
+            .drives
+            .iter()
+            .position(|&id| id == cur_id)
             .unwrap_or(0);
         let next = (cur_pos + 1) % self.drives.len();
         let id = self.drives[next];

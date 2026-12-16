@@ -42,6 +42,8 @@ pub struct UploadPlan {
     pub dirs: Vec<String>,
     /// 비교 때 읽지 못한 폴더 — 결과에 함께 알린다(조용히 빼지 않는다).
     pub warnings: Vec<String>,
+    /// 올리기로 고른 파일 중 로컬에서 읽지 못한 항목("이름: 이유") — 실패로 보고한다.
+    pub missing: Vec<String>,
 }
 
 /// 업로드에 쓸 연결 정보(비밀 포함).
@@ -225,7 +227,8 @@ async fn upload_all(
         skipped: 0,
         uploaded_bytes: 0,
     };
-    let mut errors: Vec<String> = Vec::new();
+    // 선택했지만 로컬에서 읽지 못한 파일도 실패로 센다(조용히 빼면 0 failed 로 보인다).
+    let mut errors: Vec<String> = plan.missing.clone();
     let mut rules = ConflictRules::default();
     let mut cancelled = false;
 
@@ -732,13 +735,30 @@ fn run_compare(
     names: Option<Vec<String>>,
     cancel: Arc<AtomicBool>,
 ) -> Result<CompareResult, SshError> {
+    // 취소됐으면 빈 결과로 끝난다 — 연결·인증을 새로 시도하지 않는다(UI 는 이미 job 을 버렸다).
+    let cancelled = || CompareResult::default();
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(cancelled());
+    }
     let local_cancel = Arc::clone(&cancel);
     let (mut local, mut warnings) = super::compare::walk_local(&local_root, &local_cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(cancelled());
+    }
     if let Some(names) = &names {
         local = super::compare::filter_top_names(local, names);
     }
     let conn = Connection::open(&auth.target, &auth.cred, auth.timeout_ms)?;
+    if cancel.load(Ordering::Relaxed) {
+        conn.close();
+        return Ok(cancelled());
+    }
     let session = conn.open_sftp()?;
+    if cancel.load(Ordering::Relaxed) {
+        let _ = conn.block_on(session.close());
+        conn.close();
+        return Ok(cancelled());
+    }
     let remote = conn.block_on(super::compare::walk_remote(
         &session,
         &remote_root,
@@ -917,6 +937,7 @@ mod tests {
             }],
             dirs: Vec::new(),
             warnings: Vec::new(),
+            missing: Vec::new(),
         };
         let (tx, _rx) = channel();
         let cancel = AtomicBool::new(true);
@@ -946,6 +967,57 @@ mod tests {
         );
         assert!(!remote.join("a.txt").exists(), "아무것도 확정되지 않는다");
         conn.close();
+        std::fs::remove_dir_all(&local).ok();
+    }
+
+    /// 취소된 비교는 SSH 연결을 새로 열지 않는다(아무도 안 듣는 포트라도 오류가 아니다).
+    #[test]
+    fn cancelled_compare_does_not_try_to_connect() {
+        // 연결하면 거부될 포트 하나(바인딩했다가 닫는다).
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let local = std::env::temp_dir().join(format!(
+            "ndir_cmpcancel_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&local);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("a.txt"), b"a").unwrap();
+        let auth = || UploadAuth {
+            target: Target {
+                host: "127.0.0.1".to_string(),
+                port,
+                user: "nobody".to_string(),
+                auth: crate::servers::AuthKind::Key,
+                key_file: None,
+                known_host_key: None,
+            },
+            cred: Credentials::default(),
+            timeout_ms: 1000,
+        };
+
+        // 취소 상태 — 연결을 시도하지 않고 빈 결과로 끝난다.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let result = run_compare(auth(), local.clone(), "/".to_string(), None, cancel);
+        assert!(
+            result.is_ok(),
+            "취소된 비교는 연결 오류 없이 끝나야 한다: {:?}",
+            result.err().map(|e| e.to_string())
+        );
+        assert!(result.unwrap().rows.is_empty());
+
+        // 취소되지 않았으면 실제로 연결을 시도한다(이 포트는 아무도 안 듣는다).
+        let result = run_compare(
+            auth(),
+            local.clone(),
+            "/".to_string(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(result.is_err(), "취소 안 됐으면 연결을 시도한다");
         std::fs::remove_dir_all(&local).ok();
     }
 
@@ -1092,6 +1164,7 @@ mod tests {
             }],
             dirs: Vec::new(),
             warnings: Vec::new(),
+            missing: Vec::new(),
         };
         let (tx, _rx) = channel();
         let cancel = AtomicBool::new(true);
