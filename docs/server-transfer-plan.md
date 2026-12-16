@@ -392,3 +392,12 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 | 4 | 비교 취소 후 SSH 연결 시도 | `run_compare` 가 시작 전·로컬 순회 후·`Connection::open` 후·`open_sftp` 후에 `cancel` 을 확인해 연결·인증을 더 진행하지 않고 빈 결과로 끝난다. 테스트: `cancelled_compare_does_not_try_to_connect`(취소 상태에선 아무도 안 듣는 포트로도 Ok, 취소 안 됐을 땐 Err) |
 
 검증: `cargo test --locked` 242 passed, 3타깃 `cargo check` 경고 0.
+
+## 23. C13 리뷰 지적 반영 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 원격 상위 폴더를 차례로 펼치면 응답이 화면 밖 옛 노드에 쌓임 | `RemoteTree::reachable_node`(드라이브에서 내려가 화면에 붙은 노드만 경로로 찾기) 추가. `set_children`·`mark_failed` 가 그 노드를 쓰고, 자식은 이전 자식/화면 노드에 같은 경로가 있으면 **새 노드를 만들지 않고 재사용**한다(경로당 노드 하나). 테스트: `remote_tree_responses_land_on_the_visible_node`(`/` → `/home` 순서로 펼침, 형제 표시, 실패 후 재시도) |
+| 2 | 누락이 6개 이상이면 앞 5개만 보이고 전부 누락이면 한 줄 상태로 잘림 | `summarize` 가 실패·경고를 자르지 않고 전부 `TaskMsg::Info`(스크롤 가능한 상세 창)로 보낸다 — `Failed (N):` 머리줄 + 전 항목. 전부 누락이면 한 줄 상태 대신 `Nothing to upload` 상세 창을 고르기 창 위에 띄운다(`open_message_over`, Esc 로 복귀). 테스트: `upload_reports_every_missing_file_not_just_five`(7개), `alt_n_all_missing_files_open_the_detail_window`(6개 전부 누락) |
+
+검증: `cargo test --locked` 245 passed, 3타깃 `cargo check` 경고 0.

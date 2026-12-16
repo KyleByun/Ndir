@@ -897,3 +897,52 @@ fn alt_n_file_selection_reports_a_file_that_disappeared() {
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
+
+/// 선택한 파일을 모두 읽지 못하면 상세 창에 전부 보여 주고 업로드는 하지 않는다.
+#[test]
+fn alt_n_all_missing_files_open_the_detail_window() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_allmiss_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    for i in 1..=6 {
+        std::fs::write(local.join(format!("f{i}.txt")), b"x").unwrap();
+    }
+    let dest = sshd.remote_dir("dest");
+
+    let mut app = setup(&sshd, &local);
+    for i in 1..=6 {
+        select(&mut app, &format!("f{i}.txt"));
+        app.toggle_mark();
+    }
+    app.start_remote_upload();
+    assert!(matches!(app.modal, Modal::ServerPick(_)));
+    app.server_pick_accept();
+    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
+    wait_for(&mut app, |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy), "root listing");
+
+    for i in 1..=6 {
+        std::fs::remove_file(local.join(format!("f{i}.txt"))).unwrap();
+    }
+    app.accept_remote_target(&dest.to_string_lossy());
+    assert!(app.task.is_none(), "올릴 파일이 없으면 업로드를 시작하지 않는다");
+    let text = match &app.modal {
+        Modal::Message(st) => st.lines.join("\n"),
+        other => panic!("상세 창이 떠야 한다: {}", modal_name(other)),
+    };
+    for i in 1..=6 {
+        assert!(
+            text.contains(&format!("f{i}.txt")),
+            "전부 상세 창에 있어야 한다: {text}"
+        );
+    }
+    assert!(text.contains("could not be read"), "안내 문장: {text}");
+    match app.return_modal.as_deref() {
+        Some(Modal::RemotePick(st)) => assert!(!st.busy, "돌아갈 고르기 창은 다시 입력을 받는다"),
+        _ => panic!("Esc 뒤에는 고르기 창으로 돌아와야 한다"),
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}

@@ -431,7 +431,8 @@ Register a server once, then copy files or folders to it over SFTP.
 - Choosing the folder for a **folder** selection runs a **compare** first; a selection of
   plain **files** skips compare and uploads straight away (a conflict box appears when the
   name already exists on the server). A selected file that can no longer be read is listed
-  as a failure with its reason instead of being dropped silently. Each compare row shows
+  as a failure with its reason instead of being dropped silently — every such file is shown,
+  in a scrollable window after the upload (or when nothing could be read at all). Each compare row shows
   `=` same, `+` local only,
   `L` local newer, `≠` size differs, `-` remote only, `R` remote newer, `!` type differs.
   `c` uploads the changed files only, `a` uploads every local file, `Esc` goes back (and
@@ -942,7 +943,8 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   고릅니다. 현재 기준 폴더·홈 폴더·드라이브 루트는 이름 변경·삭제할 수 없습니다.
 - **폴더**를 골랐을 때만 먼저 **비교**합니다. 파일만 골랐으면 비교 없이 바로 올라가고(원격에
   같은 이름이 있으면 충돌 창), 비교 중 `Esc` 를 누르면 그 비교를 취소합니다. 고른 파일 중
-  읽을 수 없게 된 항목은 조용히 빠지지 않고 이름과 이유를 실패로 보고합니다. 행마다 `=` 같음,
+  읽을 수 없게 된 항목은 조용히 빠지지 않고 이름과 이유를 실패로 보고하며, 몇 개든 전부
+  스크롤 가능한 창에 보여 줍니다(하나도 못 읽으면 업로드 없이 그 창이 바로 뜹니다). 행마다 `=` 같음,
   `+` 로컬만, `L` 로컬이 새로움,
   `≠` 크기 다름, `-` 원격만, `R` 원격이 새로움, `!` 종류 다름. `c` 는 변경된 파일만,
   `a` 는 모든 로컬 파일을 올리고 `Esc` 는 돌아갑니다. 폴더 하나만 골랐으면 그 폴더를

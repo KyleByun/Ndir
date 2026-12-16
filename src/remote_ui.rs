@@ -714,6 +714,74 @@ mod tests {
         assert!(tree.nodes[root_id].expanded);
     }
 
+    /// 화면에 붙은 순서(먼저 `/`, 다음 `/home`)로 펼쳐도 응답이 화면의 노드에 쌓인다.
+    ///
+    /// 예전에는 `/` 응답이 새 `/home` 노드를 만들어 화면에 붙이고, 뒤이은 `/home` 응답이
+    /// 화면 밖 옛 사슬 노드에 들어가 형제 폴더가 영원히 안 보였다.
+    #[test]
+    fn remote_tree_responses_land_on_the_visible_node() {
+        let dir = |name: &str| RemoteEntry {
+            name: name.to_string(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            mtime: None,
+        };
+        let mut tree = RemoteTree::new(&["/".to_string()], "/home/user");
+        let id_of = |tree: &RemoteTree, path: &str| -> Option<usize> {
+            tree.nodes.iter().position(|n| n.path == path)
+        };
+        let select = |tree: &mut RemoteTree, path: &str| {
+            let rows = tree.visible();
+            let id = tree.nodes.iter().position(|n| n.path == path).unwrap();
+            tree.sel = rows.iter().position(|&r| r == id).unwrap();
+        };
+
+        // 1) 먼저 `/` 를 펼친다.
+        select(&mut tree, "/");
+        assert_eq!(tree.expand().as_deref(), Some("/"));
+        tree.set_children("/", &[dir("home"), dir("etc")]);
+        let root_home = id_of(&tree, "/home").unwrap();
+        let root_id = id_of(&tree, "/").unwrap();
+        assert!(
+            tree.nodes[root_id].children.contains(&root_home),
+            "같은 경로의 사슬 `/home` 노드를 새로 만들지 않고 다시 쓴다"
+        );
+        let home_nodes = tree.nodes.iter().filter(|n| n.path == "/home").count();
+        assert_eq!(home_nodes, 1, "같은 경로 노드는 하나만");
+
+        // 2) 이어서 보이는 `/home` 을 펼친다 — 응답이 화면의 노드에 들어간다.
+        select(&mut tree, "/home");
+        assert_eq!(tree.expand().as_deref(), Some("/home"));
+        tree.set_children("/home", &[dir("user"), dir("other")]);
+        let names: Vec<String> = tree
+            .visible_rows()
+            .iter()
+            .map(|r| tree.nodes[r.id].name.clone())
+            .collect();
+        assert!(
+            names.contains(&"other".to_string()),
+            "형제 폴더가 화면에 보인다: {names:?}"
+        );
+        assert!(!tree.nodes[root_home].loading);
+        assert!(tree.nodes[root_home].loaded);
+
+        // 3) 실패하면 화면의 노드가 다시 요청 가능 상태가 된다(재시도).
+        let other = id_of(&tree, "/home/other").unwrap();
+        select(&mut tree, "/home/other");
+        assert_eq!(tree.expand().as_deref(), Some("/home/other"));
+        assert!(tree.expand().is_none(), "기다리는 동안 재요청 안 함");
+        tree.mark_failed("/home/other");
+        assert!(!tree.nodes[other].expanded, "실패하면 접힌다");
+        assert!(!tree.nodes[other].loading);
+        select(&mut tree, "/home/other");
+        assert!(
+            tree.expand().as_deref() == Some("/home/other"),
+            "실패 뒤 다시 펼치면 다시 요청한다"
+        );
+        assert!(tree.nodes[other].loading);
+    }
+
     /// Unix 는 `/` 와 마운트가 함께 있으므로 가장 긴 일치로 소속 드라이브를 찾아야 한다.
     #[test]
     fn remote_tree_cycle_drive_uses_the_longest_matching_drive() {
@@ -1006,6 +1074,29 @@ impl RemoteTree {
         id
     }
 
+    /// 드라이브에서 내려가 실제로 화면(트리)에 붙어 있는 같은 경로의 노드.
+    ///
+    /// 사슬에 남아 화면에서 떨어진 옛 노드와 섞이지 않도록 경로 조회는 이걸 먼저 쓴다.
+    fn reachable_node(&self, path: &str) -> Option<usize> {
+        fn walk(tree: &RemoteTree, id: usize, path: &str) -> Option<usize> {
+            if tree.nodes[id].path == path {
+                return Some(id);
+            }
+            for &c in &tree.nodes[id].children {
+                if let Some(hit) = walk(tree, c, path) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        for &d in &self.drives {
+            if let Some(hit) = walk(self, d, path) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
     /// 경로의 노드를 보이는 목록에서 선택한다.
     fn select_path(&mut self, path: &str) {
         let rows = self.visible();
@@ -1190,41 +1281,42 @@ impl RemoteTree {
     }
 
     /// 읽어 온 자식 폴더를 노드에 채운다(폴더만). 펼침 상태는 경로로 이어받는다.
+    ///
+    /// 응답은 **화면에 붙어 있는** 노드(요청을 보낸 그 노드)에만 반영한다. 같은 경로의
+    /// 노드가 이미 있으면 새로 만들지 않고 그 노드를 다시 쓴다 — 새로 만들면 경로 조회가
+    /// 옛 노드를 먼저 잡아 응답이 화면 밖 노드에 쌓인다(사슬 노드에서 펼칠 때).
     pub fn set_children(&mut self, path: &str, entries: &[RemoteEntry]) {
         let path = crate::ssh::normalize_remote(path);
-        let Some(id) = self.nodes.iter().position(|n| n.path == path) else {
+        let Some(id) = self
+            .reachable_node(&path)
+            .or_else(|| self.nodes.iter().position(|n| n.path == path))
+        else {
             return;
         };
+        let parent_path = self.nodes[id].path.clone();
         let depth = self.nodes[id].depth + 1;
-        let old: Vec<RemoteNode> = self.nodes[id]
-            .children
-            .iter()
-            .map(|&c| self.nodes[c].clone())
-            .collect();
+        let old_children = self.nodes[id].children.clone();
         let mut children = Vec::new();
         for entry in entries {
             if !entry.is_dir || entry.is_symlink {
                 continue;
             }
-            let child_path = crate::ssh::remote_join(&self.nodes[id].path.clone(), &entry.name);
-            let mut node = RemoteNode {
-                path: child_path.clone(),
-                name: entry.name.clone(),
-                depth,
-                expanded: false,
-                loaded: false,
-                loading: false,
-                hidden: entry.name.starts_with('.'),
-                children: Vec::new(),
+            let child_path = crate::ssh::remote_join(&parent_path, &entry.name);
+            // 이전 자식이나 사슬 노드에 같은 경로가 있으면 그 노드를 재사용한다.
+            let existing = old_children
+                .iter()
+                .copied()
+                .find(|&c| self.nodes[c].path == child_path)
+                .or_else(|| self.reachable_node(&child_path));
+            let cid = match existing {
+                Some(cid) => cid,
+                None => self.push_node(child_path, entry.name.clone(), depth),
             };
-            if let Some(prev) = old.iter().find(|o| o.path == child_path) {
-                node.expanded = prev.expanded;
-                node.loaded = prev.loaded;
-                node.children = prev.children.clone();
-            }
-            let new_id = self.nodes.len();
-            self.nodes.push(node);
-            children.push(new_id);
+            let node = &mut self.nodes[cid];
+            node.name = entry.name.clone();
+            node.depth = depth;
+            node.hidden = entry.name.starts_with('.');
+            children.push(cid);
         }
         self.nodes[id].children = children;
         self.nodes[id].loaded = true;
@@ -1234,7 +1326,10 @@ impl RemoteTree {
     /// 목록 읽기 실패 표시.
     pub fn mark_failed(&mut self, path: &str) {
         let path = crate::ssh::normalize_remote(path);
-        if let Some(id) = self.nodes.iter().position(|n| n.path == path) {
+        if let Some(id) = self
+            .reachable_node(&path)
+            .or_else(|| self.nodes.iter().position(|n| n.path == path))
+        {
             self.nodes[id].loading = false;
             self.nodes[id].expanded = false;
         }

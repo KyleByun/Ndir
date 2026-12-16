@@ -367,10 +367,22 @@ impl App {
             }
         }
         if files.is_empty() {
-            if let Modal::RemotePick(st) = &mut self.modal {
-                st.busy = false;
-                st.status = format!("Nothing to upload ({})", missing.join("; "));
-            }
+            // 전부 읽지 못했으면 한 줄 상태가 아니라 스크롤 가능한 상세 창으로 이름과 이유를
+            // 전부 보여 준다(긴 목록이 잘려 어떤 파일을 다시 골라야 할지 알 수 없게 되지 않게).
+            let body = format!(
+                "{} selected file(s) could not be read:\n\n{}",
+                missing.len(),
+                missing.join("\n")
+            );
+            let back = match std::mem::replace(&mut self.modal, Modal::None) {
+                Modal::RemotePick(mut st) => {
+                    st.busy = false;
+                    st.status = format!("Nothing to upload — {} file(s) unreadable", missing.len());
+                    Modal::RemotePick(st)
+                }
+                other => other,
+            };
+            self.open_message_over("Nothing to upload", &body, back);
             return;
         }
         if let Some(f) = self.flow.as_mut() {

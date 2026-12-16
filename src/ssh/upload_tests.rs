@@ -540,6 +540,42 @@ fn upload_reports_missing_local_files_as_failures() {
     assert_eq!(std::fs::read(remote.join("ok.txt")).unwrap(), b"ok");
 }
 
+/// 누락 파일이 6개 이상이어도 결과 창(Info)에 전부 실린다(앞 5개만 남기지 않는다).
+#[test]
+fn upload_reports_every_missing_file_not_just_five() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("manymissing");
+    std::fs::write(local.path().join("ok.txt"), b"ok").unwrap();
+    let remote = sshd.remote_dir("dest");
+    let missing: Vec<String> = (1..=7)
+        .map(|i| format!("gone{i}.txt: No such file or directory (os error 2)"))
+        .collect();
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![file("ok.txt", 2, None)],
+        dirs: Vec::new(),
+        warnings: Vec::new(),
+        missing,
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(
+        summary.contains("1 uploaded") && summary.contains("7 failed"),
+        "누락 건수를 모두 센다: {summary}"
+    );
+    let joined = infos.join("\n");
+    for i in 1..=7 {
+        assert!(
+            joined.contains(&format!("gone{i}.txt")),
+            "누락 {i}번이 결과 창에 있어야 한다: {joined}"
+        );
+    }
+    assert!(joined.contains("Failed (7)"), "실패 머리줄: {joined}");
+}
+
 #[test]
 fn upload_skips_when_the_conflict_answer_is_skip() {
     let Some(sshd) = TestSshd::start() else {

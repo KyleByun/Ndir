@@ -202,10 +202,15 @@ fn summarize(
     if !warnings.is_empty() {
         summary.push_str(&format!(", {} folder(s) could not be compared", warnings.len()));
     }
-    let mut lines: Vec<String> = errors.iter().take(5).cloned().collect();
+    // 상세 화면은 스크롤되므로 자르지 않고 전부 넘긴다(어떤 파일을 다시 보낼지 알 수 있게).
+    let mut lines: Vec<String> = Vec::new();
+    if !errors.is_empty() {
+        lines.push(format!("Failed ({}):", errors.len()));
+        lines.extend(errors.iter().cloned());
+    }
     if !warnings.is_empty() {
         lines.push(format!("Not compared ({} unreadable):", warnings.len()));
-        lines.extend(warnings.iter().take(5).cloned());
+        lines.extend(warnings.iter().cloned());
     }
     if !lines.is_empty() {
         let _ = tx.send(TaskMsg::Info(lines.join("\n")));
