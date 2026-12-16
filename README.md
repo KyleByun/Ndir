@@ -421,8 +421,10 @@ Register a server once, then copy files or folders to it over SFTP.
   `c` uploads the changed files only, `a` uploads every local file, `Esc` goes back.
   A single selected folder is compared and copied as `Target/<folder>`; several selected
   items are compared by their names inside the current folder. Folders that could not be
-  read are never dropped silently: the window shows a yellow `… could not be read — this
-  compare is incomplete` line, and the upload summary repeats the count and the paths.
+  read are never dropped silently: the window shows a yellow `… could not be read — press
+  w for details: …` line, **`w`** opens the full list of every unreadable path with its
+  reason (wrapped, scrollable — also when nothing is left to upload), and the upload
+  summary repeats the count and the paths.
 - Every upload writes `.{name}.ndir-part` (plus `.ndir-part.meta` with the original size
   and mtime) and only swaps it to the real name once the size checks out — the previous
   file is never deleted first, so a failed or cancelled transfer leaves it untouched.
@@ -435,9 +437,12 @@ Register a server once, then copy files or folders to it over SFTP.
 - Auth: ssh-agent, a private key (`~/.ssh/id_ed25519` by default), or a password.
   Host keys are checked against `~/.ssh/known_hosts` and against the fingerprint saved
   with the server; a changed fingerprint refuses to connect. An **unknown** host key stops
-  before authentication: the edit dialog shows the `SHA256:` fingerprint and `y` trusts it
-  (the Alt-N flow asks with a Yes/No box); nothing is sent to a server whose key you have
-  not accepted.
+  before authentication and opens a dedicated confirmation screen that shows the whole
+  `SHA256:` fingerprint (wrapped; the server fields are hidden there): `y` trusts it and
+  `n` cancels. If the window is too small to display the entire fingerprint, only a
+  "resize" note is shown and `y` is refused — you can never trust a key you could not
+  read. The Alt-N flow asks with a Yes/No box instead; nothing is sent to a server whose
+  key you have not accepted.
 - `servers.json` holds host/port/user/key file and the host-key fingerprint only.
   Passwords are not stored unless **Save password** is on; then they are encrypted with
   AES-256-GCM into `secrets.vault`, keyed by a random 32-byte `vault.key` (both 0600,
@@ -904,8 +909,10 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   `≠` 크기 다름, `-` 원격만, `R` 원격이 새로움, `!` 종류 다름. `c` 는 변경된 파일만,
   `a` 는 모든 로컬 파일을 올리고 `Esc` 는 돌아갑니다. 폴더 하나만 골랐으면 그 폴더를
   `Target/<폴더>` 로 비교·복사하고, 여러 항목을 골랐으면 현재 폴더 안에서 고른 이름들만
-  비교합니다. 읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽을 수 없음 —
-  비교가 불완전함` 과 경로를 보여 주고, 업로드 요약에도 건수와 경로를 다시 적습니다.
+  비교합니다. 읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽지 못함 —
+  w 로 상세` 와 첫 경로를 보여 주고, **`w`** 를 누르면 모든 경로와 원인을 줄바꿈해 전체
+  목록으로 보여 줍니다(스크롤 가능, 올릴 파일이 없을 때도 열립니다). 업로드 요약에도
+  건수와 경로를 다시 적습니다.
 - 전송은 `.{name}.ndir-part`(+ 원본 크기·시각을 적은 `.ndir-part.meta`)에 쓰고, 크기까지
   확인된 뒤에만 실제 이름으로 바꿉니다. 기존 파일을 먼저 지우지 않으므로 실패·취소해도
   원본은 그대로이고, 취소·끊김이 나면 part 파일이 남아 다음에 그 위치부터 이어받습니다 —
@@ -916,8 +923,10 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   지우지 않습니다.
 - 인증은 ssh-agent, 개인키(기본 `~/.ssh/id_ed25519`), 비밀번호를 지원합니다. 호스트키는
   `~/.ssh/known_hosts` 와 서버에 저장된 지문으로 확인하며, 지문이 바뀌면 연결을 거부합니다.
-  처음 보는 호스트키는 **인증 전에** 멈춥니다 — 편집 창에 `SHA256:` 지문을 보여 주고 `y`
-  로 신뢰해야 저장·연결하며, Alt-N 흐름에서는 Yes/No 확인 창이 뜹니다. 신뢰하지 않은
+  처음 보는 호스트키는 **인증 전에** 멈춥니다 — 전용 확인 화면(서버 필드 대신 지문)에서
+  `SHA256:` 지문 **전체**를 줄바꿈해 보여 주고 `y` 로 신뢰(저장·연결), `n` 으로 취소합니다.
+  창이 너무 작아 지문 전체를 보여 줄 수 없으면 "resize" 안내만 그리고 `y` 를 거부합니다
+  (읽지 못한 키를 신뢰할 수 없게). Alt-N 흐름에서는 Yes/No 확인 창이 뜹니다. 신뢰하지 않은
   서버로 인증 정보를 보내지 않습니다.
 - `servers.json` 에는 호스트·포트·사용자·키 경로와 호스트키 지문만 저장합니다. 비밀번호는
   **Save password** 를 켠 경우에만 AES-256-GCM 으로 암호화해 `secrets.vault` 에 넣고, 키는

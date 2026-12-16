@@ -315,3 +315,12 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 | 1 | 배포 바이너리에 C4/C5 수정 미반영 | `scripts/build_release.sh` 로 0.15.2 재빌드(linux-musl·windows-gnu·native). 새 문자열(`restoring the old file failed`, `this compare is incomplete`, `Unknown host key`)이 두 바이너리에 있음을 확인 |
 
 검증: `cargo test --locked` 212 passed, 3타깃 `cargo check` 경고 0, `bin/ndir-linux-x86_64 --version` = 0.15.2.
+
+## 17. C6 리뷰 지적 반영 (2026-12-16)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 높이 낮은 터미널에서 지문 없이 `y` 신뢰 가능 | 호스트키 확인 중에는 서버 필드 대신 **전용 확인 화면**(`draw_trust_confirm`)을 그린다. `trust_prompt_text` + `trust_layout(screen_w, screen_h, text)` 로 전체 문장이 들어가는지(`fits`) 계산하고, 들어가지 않으면 지문 대신 "Window too small … resize" 안내만 그리며 `y` 승인을 거부한다(`input.rs` 의 `key_server_edit`). 입력 처리와 그리기가 같은 `trust_layout` 을 쓴다(App.screen 을 ui::draw 에서 갱신). 테스트: 80×7/80×6/20×12 에서 지문 일부도 안 보이고 상태에 too small, 80×13·44×16·60×20·100×30 에서 지문 전체 표시, `trust_y_needs_the_whole_fingerprint_on_screen`(80×6 거부 → 80×20 승인) |
+| 2 | 비교 경고의 경로·원인을 업로드 없이 확인할 수 없음 | compare 창에 `w: warnings` 키 추가 — `warnings_report(warnings, width)` 가 모든 경고의 경로와 원인을 폭에 맞춰 줄바꿈해 메시지 창으로 보여 준다(스크롤, Esc 로 compare 창 복귀). 전송 대상이 없어 "nothing to upload" 로 바뀐 뒤에도 열린다. 테스트: `warnings_report_lists_every_path_and_reason_without_truncation`, `compare_w_opens_the_full_warning_list_without_uploading`, `compare_window_shows_the_warnings_key_when_incomplete` |
+
+검증: `cargo test --locked` 217 passed, 3타깃 `cargo check` 경고 0, `build_release.sh` 로 0.15.3 재빌드.

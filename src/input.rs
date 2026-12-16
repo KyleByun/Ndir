@@ -1577,6 +1577,18 @@ impl App {
                 self.compare_start_upload(crate::ssh::compare::UploadScope::All);
                 return None;
             }
+            // 경고 상세 — 업로드 여부와 관계없이 읽지 못한 모든 경로와 원인을 보여 준다.
+            KeyCode::Char('w') | KeyCode::Char('W') if !st.result.warnings.is_empty() => {
+                let count = st.result.warnings.len();
+                let width = crate::remote_ui::message_inner_width(self.screen.0);
+                let body = crate::ssh::compare::warnings_report(&st.result.warnings, width);
+                self.return_modal = Some(Box::new(Modal::Compare(st)));
+                self.modal = Modal::Message(crate::viewer::MessageState::new(
+                    &format!("Compare warnings ({count})"),
+                    &body,
+                ));
+                return None;
+            }
             _ => {}
         }
         Some(Modal::Compare(st))
@@ -1648,11 +1660,22 @@ impl App {
         if let Some(fp) = st.pending_trust.clone() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    st.pending_trust = None;
-                    st.def.host_key = Some(fp);
-                    st.testing = true;
-                    st.status = "Testing connection...".to_string();
-                    self.start_probe(st.def.clone(), st.password.clone());
+                    // 전체 지문이 화면에 보일 때만 신뢰를 승인한다(낮은 터미널에서 지문 없이 승인 금지).
+                    let text = crate::remote_ui::trust_prompt_text(&st.def, &fp);
+                    let layout =
+                        crate::remote_ui::trust_layout(self.screen.0, self.screen.1, &text);
+                    if layout.fits {
+                        st.pending_trust = None;
+                        st.def.host_key = Some(fp);
+                        st.testing = true;
+                        st.status = "Testing connection...".to_string();
+                        self.start_probe(st.def.clone(), st.password.clone());
+                    } else {
+                        st.status = format!(
+                            "Window too small to show the full host key (need {} rows) — resize first",
+                            layout.needed_h
+                        );
+                    }
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     st.pending_trust = None;

@@ -468,21 +468,6 @@ fn draw_hotkey_box(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::In
         .set_string(inner.x, inner.y + inner.height - 1, &later, dim);
 }
 
-/// 줄바꿈을 고려한 표시 줄 수(좁은 터미널에서 메시지가 팝업 밖으로 넘치지 않게).
-pub fn wrapped_line_count(text: &str, width: usize) -> usize {
-    let width = width.max(1);
-    let mut total = 0usize;
-    for line in text.lines() {
-        let w = line.width();
-        total += if w == 0 {
-            1
-        } else {
-            (w + width - 1) / width
-        };
-    }
-    total.max(1)
-}
-
 fn draw_confirm(
     app: &App,
     frame: &mut Frame,
@@ -491,7 +476,7 @@ fn draw_confirm(
 ) {
     let w = 62.min(area.width);
     let inner_w = w.saturating_sub(4).max(1) as usize;
-    let lines = wrapped_line_count(&st.message, inner_w) as u16;
+    let lines = crate::remote_ui::wrapped_line_count(&st.message, inner_w) as u16;
     let h = (lines + 5).min(area.height);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
@@ -2287,13 +2272,93 @@ mod tests {
         }
     }
 
+    /// 높이가 낮으면 지문 대신 "resize" 안내만 보이고 지문 일부도 보이지 않는다.
+    #[test]
+    fn unknown_host_key_refuses_a_screen_too_short_for_the_fingerprint() {
+        let fingerprint = "SHA256:ldyiXa1JQakitNU5tErauu8DvWQ1dZ7aXu+rm7KQuog";
+        for (w, h) in [(80u16, 7u16), (80, 6), (20, 12)] {
+            let rows = render_modal(w, h, |app| {
+                let mut def = crate::servers::ServerDef::blank();
+                def.name = "nas".to_string();
+                def.host = "192.168.0.10".to_string();
+                def.user = "kyle".to_string();
+                let mut st = crate::remote_ui::ServerEditState::new(def, String::new(), false);
+                st.pending_trust = Some(fingerprint.to_string());
+                app.modal = Modal::ServerEdit(st);
+            });
+            let text: String = rows.iter().map(|r| r.concat()).collect();
+            assert!(
+                text.contains("too small"),
+                "낮은 화면에서는 resize 안내가 보여야 한다 {w}x{h}: {text}"
+            );
+            assert!(
+                !text.contains("ldyiXa1J"),
+                "지문 일부도 보여 주면 안 된다 {w}x{h}: {text}"
+            );
+        }
+    }
+
+    /// 높이가 13줄이어도 필드 대신 지문 화면이라 지문 전체가 보인다(예전에는 필드가 자리를 먹었다).
+    #[test]
+    fn unknown_host_key_fits_at_thirteen_rows() {
+        let fingerprint = "SHA256:ldyiXa1JQakitNU5tErauu8DvWQ1dZ7aXu+rm7KQuog";
+        let rows = render_modal(80, 13, |app| {
+            let mut def = crate::servers::ServerDef::blank();
+            def.name = "nas".to_string();
+            def.host = "192.168.0.10".to_string();
+            def.user = "kyle".to_string();
+            let mut st = crate::remote_ui::ServerEditState::new(def, String::new(), false);
+            st.pending_trust = Some(fingerprint.to_string());
+            app.modal = Modal::ServerEdit(st);
+        });
+        let text: String = rows.iter().map(|r| r.concat()).collect();
+        let compact: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && !"│┌┐└┘─".contains(*c))
+            .collect();
+        assert!(
+            compact.contains(fingerprint),
+            "80x13 에서 지문 전체가 보인다: {compact}"
+        );
+        assert!(
+            !text.contains("Host          :"),
+            "신뢰 확인 중에는 서버 필드를 그리지 않는다"
+        );
+    }
+
+    /// compare 창이 경고 상세 키(`w`)와 안내를 보여 준다(전송 목록이 비어도).
+    #[test]
+    fn compare_window_shows_the_warnings_key_when_incomplete() {
+        use crate::remote_ui::CompareState;
+        use crate::ssh::compare::{CompareResult, WalkSide, WalkWarning};
+        let mut result = CompareResult::default();
+        result.warnings = vec![WalkWarning {
+            side: WalkSide::Local,
+            rel: "secret".to_string(),
+            message: "Permission denied (os error 13)".to_string(),
+        }];
+        let rows = render_modal(80, 20, |app| {
+            app.modal = Modal::Compare(CompareState {
+                result: result.clone(),
+                sel: 0,
+                choose_scope: false,
+                title: "Compare — nothing to upload".to_string(),
+                back: None,
+            });
+        });
+        let text: String = rows.iter().map(|r| r.concat()).collect();
+        assert!(text.contains("w: warnings"), "제목에 w 키 안내: {text}");
+        assert!(text.contains("press w for details"), "노란 줄에 안내: {text}");
+        assert!(text.contains("secret"), "첫 경고 경로: {text}");
+    }
+
     #[test]
     fn confirm_popup_counts_wrapped_lines() {
         let fp = "SHA256:ldyiXa1JQakitNU5tErauu8DvWQ1dZ7aXu+rm7KQuog";
         let message = format!("Unknown host key\n{fp}\nTrust it and connect?");
         // 넓은 폭에서는 3줄, 아주 좁으면 지문이 여러 줄로 접힌다.
-        assert_eq!(super::wrapped_line_count(&message, 58), 3);
-        assert!(super::wrapped_line_count(&message, 20) >= 5);
+        assert_eq!(crate::remote_ui::wrapped_line_count(&message, 58), 3);
+        assert!(crate::remote_ui::wrapped_line_count(&message, 20) >= 5);
     }
 }
 
@@ -2538,42 +2603,33 @@ fn draw_find_history(
 }
 
 /// 서버 편집 팝업 — 필드 9개와 상태 줄.
+///
+/// 처음 보는 호스트키를 확인하는 중(`pending_trust`)이면 필드 대신 **지문 확인 화면**을
+/// 그린다 — 서버 필드가 자리를 차지해 지문이 잘리는 일을 없앤다.
 fn draw_server_edit(
     app: &App,
     frame: &mut Frame,
     area: Rect,
     st: &crate::remote_ui::ServerEditState,
 ) {
+    if let Some(fp) = st.pending_trust.as_deref() {
+        draw_trust_confirm(app, frame, area, st, fp);
+        return;
+    }
     let w = area.width.saturating_sub(6).clamp(44, 74).min(area.width);
-    // 처음 보는 호스트키를 확인할 때는 지문을 줄바꿈해 전체를 보여 줄 수 있게 높이를 늘린다.
-    let inner_w_est = w.saturating_sub(2).max(1) as usize;
-    let trust_footer_rows = st
-        .pending_trust
-        .as_deref()
-        .map(|fp| wrapped_line_count(&format!("Unknown host key\n{fp}"), inner_w_est) as u16 + 1)
-        .unwrap_or(0);
-    let footer_rows = trust_footer_rows.max(2);
-    let want = crate::remote_ui::ServerField::ALL.len() as u16 + 2 + footer_rows;
+    let want = crate::remote_ui::ServerField::ALL.len() as u16 + 4;
     let h = want.min(area.height.saturating_sub(2)).max(8);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
     let title_name = if st.is_new { "Add Server" } else { "Server" };
-    // 처음 보는 호스트키를 확인하는 중에는 그 두 키만 보여 준다.
-    let keys: &[(&str, &str)] = if st.pending_trust.is_some() {
-        &[("y", "trust"), ("n", "cancel")]
-    } else {
-        &[
-            ("Up/Down", "field"),
-            ("Enter", "edit"),
-            ("s", "save"),
-            ("t", "test"),
-            ("Esc", "close"),
-        ]
-    };
-    frame.render_widget(
-        frame_block(app, &popup_title(title_name, keys)),
-        rect,
-    );
+    let keys: &[(&str, &str)] = &[
+        ("Up/Down", "field"),
+        ("Enter", "edit"),
+        ("s", "save"),
+        ("t", "test"),
+        ("Esc", "close"),
+    ];
+    frame.render_widget(frame_block(app, &popup_title(title_name, keys)), rect);
     let inner = inner_of(rect);
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -2607,35 +2663,26 @@ fn draw_server_edit(
         Paragraph::new(lines).style(popup_style(app)),
         Rect::new(inner.x, inner.y, inner.width, body_h.min(body_rows)),
     );
-    // 아래 영역 — 처음 보는 호스트키면 지문을 줄바꿈해 **전체**를 보여 준다(좁은 터미널에서도
-    // 일부만 보고 y 로 신뢰하지 않게). 그 밖에는 상태 한 줄.
-    let footer_y = inner.y + body_rows.min(inner.height);
-    let footer_h = inner.height.saturating_sub(body_rows);
-    if footer_h > 0 {
-        let (text, style) = if let Some(fp) = st.pending_trust.as_deref() {
-            (
-                format!(" Unknown host key\n {fp}"),
-                Style::default().fg(Color::LightYellow),
-            )
+    // 상태 한 줄 — 테스트 중이거나 결과 메시지.
+    let status = if st.testing {
+        " Testing connection...".to_string()
+    } else if st.status.is_empty() {
+        if st.is_new {
+            " Fill Host and User, then press s to save".to_string()
         } else {
-            let status = if st.testing {
-                " Testing connection...".to_string()
-            } else if st.status.is_empty() {
-                if st.is_new {
-                    " Fill Host and User, then press s to save".to_string()
-                } else {
-                    String::new()
-                }
-            } else {
-                format!(" {}", st.status)
-            };
-            (status, Style::default().fg(Color::Gray))
-        };
+            String::new()
+        }
+    } else {
+        format!(" {}", st.status)
+    };
+    if inner.height > body_h {
         frame.render_widget(
-            Paragraph::new(Span::styled(text, style))
-                .style(popup_style(app))
-                .wrap(Wrap { trim: false }),
-            Rect::new(inner.x, footer_y, inner.width, footer_h),
+            Paragraph::new(Span::styled(
+                trunc(&status, width),
+                Style::default().fg(Color::Gray),
+            ))
+            .style(popup_style(app)),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
         );
     }
     // 입력 중이면 커서를 글자 끝에 둔다.
@@ -2648,6 +2695,63 @@ fn draw_server_edit(
         if st.field < body_h as usize {
             paint_cursor(app, frame, cx, inner.y + st.field as u16);
         }
+    }
+}
+
+/// 처음 보는 호스트키 확인 화면 — 지문 전체를 줄바꿈해 보여 준다.
+///
+/// 문장 전체가 화면에 들어가지 않으면 지문 대신 "resize" 안내를 쓰고 `y` 승인도 막는다
+/// (`trust_layout` 의 `fits` 를 입력 처리와 함께 본다).
+fn draw_trust_confirm(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::remote_ui::ServerEditState,
+    fp: &str,
+) {
+    let text = crate::remote_ui::trust_prompt_text(&st.def, fp);
+    let layout = crate::remote_ui::trust_layout(area.width, area.height, &text);
+    let rect = popup_rect(area, layout.rect_w, layout.rect_h);
+    clear_padded(frame, app, rect);
+    let keys: &[(&str, &str)] = if layout.fits {
+        &[("y", "trust"), ("n", "cancel")]
+    } else {
+        &[("n", "cancel"), ("resize", "to see the key")]
+    };
+    frame.render_widget(
+        frame_block(app, &popup_title("Host key", keys)),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    // Span 은 줄바꿈을 나누지 못한다 — 줄 단위 Line 으로 만들어야 `\n` 이 제 줄로 간다.
+    let to_lines = |body: &str, style: Style| -> Vec<Line<'static>> {
+        body.lines()
+            .map(|l| Line::from(Span::styled(l.to_string(), style)))
+            .collect()
+    };
+    if layout.fits {
+        let lines = to_lines(&text, Style::default().fg(Color::LightYellow));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(popup_style(app))
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+    } else {
+        let msg = format!(
+            "Window too small to show the full host key.\nNeed at least {} rows and {} columns.\nResize the window, then press y to trust.",
+            layout.needed_h, crate::remote_ui::TRUST_MIN_INNER_WIDTH + 2
+        );
+        let lines = to_lines(&msg, Style::default().fg(Color::LightRed));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(popup_style(app))
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
     }
 }
 
@@ -2938,12 +3042,16 @@ fn draw_compare(
     let h = area.height.saturating_sub(2).max(10);
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
-    let keys: &[(&str, &str)] = if st.choose_scope {
-        &[("c", "changed only"), ("a", "all"), ("Esc", "back")]
-    } else {
-        &[("Esc", "close")]
-    };
-    frame.render_widget(frame_block(app, &popup_title(&st.title, keys)), rect);
+    let mut keys: Vec<(&str, &str)> = Vec::new();
+    if st.choose_scope {
+        keys.push(("c", "changed only"));
+        keys.push(("a", "all"));
+    }
+    if !st.result.warnings.is_empty() {
+        keys.push(("w", "warnings"));
+    }
+    keys.push(("Esc", if st.choose_scope { "back" } else { "close" }));
+    frame.render_widget(frame_block(app, &popup_title(&st.title, &keys)), rect);
     let inner = inner_of(rect);
     if inner.width == 0 || inner.height == 0 {
         return;
@@ -3016,7 +3124,7 @@ fn draw_compare(
     );
     if warn_line {
         let warn_text = format!(
-            " ! {} folder(s) could not be read — this compare is incomplete: {} ",
+            " ! {} folder(s) could not be read — press w for details: {} ",
             st.result.warnings.len(),
             st.result.warnings[0].display_line()
         );

@@ -364,3 +364,135 @@ fn alt_n_host_key_rejection_returns_to_the_server_list() {
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
+
+#[test]
+fn compare_w_opens_the_full_warning_list_without_uploading() {
+    use crate::remote_ui::CompareState;
+    use crate::ssh::compare::{CompareResult, WalkSide, WalkWarning};
+    let dir = std::env::temp_dir().join(format!("ndir_cmpkeys_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    app.screen = (80, 24);
+    // 전송할 항목은 없고 경고만 있는 비교(가장 흔히 확인이 막히는 경우).
+    let mut result = CompareResult::default();
+    result.warnings = vec![
+        WalkWarning {
+            side: WalkSide::Local,
+            rel: "secret".to_string(),
+            message: "Permission denied (os error 13)".to_string(),
+        },
+        WalkWarning {
+            side: WalkSide::Remote,
+            rel: "nested/denied".to_string(),
+            message: "Permission denied".to_string(),
+        },
+    ];
+    app.modal = Modal::Compare(CompareState {
+        result,
+        sel: 0,
+        choose_scope: true,
+        title: "Compare".to_string(),
+        back: None,
+    });
+    // Alt-N 흐름 정보(서버가 있어야 업로드 시작 경로를 지난다).
+    let mut def = servers::ServerDef::blank();
+    def.name = "nas".to_string();
+    def.host = "127.0.0.1".to_string();
+    def.user = "kyle".to_string();
+    app.flow = Some(crate::remote_ui::TransferFlow {
+        local_root: dir.clone(),
+        names: None,
+        folder_name: None,
+        server: Some(def),
+        password: String::new(),
+        remote_target: "/dest".to_string(),
+        remote_root: "/dest".to_string(),
+    });
+
+    // 전송 대상이 없어 "nothing to upload" 상태가 돼도 경고 상세를 열 수 있다.
+    app.compare_start_upload(crate::ssh::compare::UploadScope::Changed);
+    let choose_scope = match &app.modal {
+        Modal::Compare(st) => st.choose_scope,
+        _ => panic!("compare 창이 유지돼야 한다"),
+    };
+    assert!(!choose_scope, "전송 대상이 없으면 선택 단계가 닫힌다");
+
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('w'),
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    let lines = match &app.modal {
+        Modal::Message(st) => st.lines.join("\n"),
+        _ => panic!("w 키가 경고 상세 창을 연다: {}", modal_name(&app.modal)),
+    };
+    for needle in ["secret", "nested/denied", "Permission denied", "could not be read"] {
+        assert!(lines.contains(needle), "경고 상세에 {needle} 가 있다: {lines}");
+    }
+    // Esc 로 비교 창으로 돌아간다.
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(
+        matches!(app.modal, Modal::Compare(_)),
+        "Esc 로 비교 창에 돌아온다: {}",
+        modal_name(&app.modal)
+    );
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn trust_y_needs_the_whole_fingerprint_on_screen() {
+    use crate::remote_ui::ServerEditState;
+    let dir = std::env::temp_dir().join(format!("ndir_trustkey_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    let fp = "SHA256:ldyiXa1JQakitNU5tErauu8DvWQ1dZ7aXu+rm7KQuog";
+    let mut def = servers::ServerDef::blank();
+    def.name = "nas".to_string();
+    def.host = "127.0.0.1".to_string();
+    def.port = 1;
+    def.user = "kyle".to_string();
+    let mut st = ServerEditState::new(def, String::new(), false);
+    st.pending_trust = Some(fp.to_string());
+    app.modal = Modal::ServerEdit(st);
+
+    // 화면이 너무 낮으면 지문이 보이지 않으므로 y 를 거부한다.
+    app.screen = (80, 6);
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    if let Modal::ServerEdit(st) = &app.modal {
+        assert_eq!(st.pending_trust.as_deref(), Some(fp), "거부되어 아직 신뢰 전");
+        assert!(
+            st.status.contains("too small"),
+            "이유를 알려 준다: {}",
+            st.status
+        );
+        assert!(st.def.host_key.is_none(), "지문을 저장하지 않는다");
+    } else {
+        panic!("편집 창이 유지돼야 한다");
+    }
+
+    // 지문 전체가 들어가는 크기에서는 y 로 신뢰한다.
+    app.screen = (80, 20);
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    match &app.modal {
+        Modal::ServerEdit(st) => {
+            assert!(st.pending_trust.is_none(), "신뢰 후 지문 확인이 끝난다");
+            assert_eq!(st.def.host_key.as_deref(), Some(fp), "지문을 저장한다");
+        }
+        other => panic!("편집 창이어야 한다: {}", modal_name(other)),
+    }
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
+}

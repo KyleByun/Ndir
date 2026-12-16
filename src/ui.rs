@@ -236,6 +236,8 @@ fn name_cell(app: &App, name: &str, width: usize, selected: bool) -> String {
 
 pub fn draw(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
+    // 입력 처리 쪽도 화면 크기를 알아야 한다(호스트키 지문 전체 표시 여부 등).
+    app.screen = (area.width, area.height);
     frame.render_widget(Paragraph::new("").style(base_style(app)), area);
     if area.width < 10 || area.height < 4 {
         frame.render_widget(

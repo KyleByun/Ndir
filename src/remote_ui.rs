@@ -215,6 +215,81 @@ fn on_off(v: bool) -> String {
     }
 }
 
+/// 줄바꿈을 고려한 표시 줄 수(좁은 터미널에서 문장이 영역 밖으로 넘치지 않게).
+pub fn wrapped_line_count(text: &str, width: usize) -> usize {
+    let width = width.max(1);
+    let mut total = 0usize;
+    for line in text.lines() {
+        let w = line.width();
+        total += if w == 0 { 1 } else { (w + width - 1) / width };
+    }
+    total.max(1)
+}
+
+/// 처음 보는 호스트키를 신뢰할지 묻는 문장(지문 전체를 포함).
+pub fn trust_prompt_text(def: &ServerDef, fp: &str) -> String {
+    format!(
+        "Unknown host key for {}\n{}@{}:{}\n\n{}\n\nTrust this host key and connect?",
+        def.display_name(),
+        def.user,
+        def.host,
+        def.port,
+        fp
+    )
+}
+
+/// 신뢰 확인 화면의 배치 — 그리기와 `y` 승인 판정이 같은 값을 쓴다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrustLayout {
+    /// 화면 안에 들어가는 팝업 폭·높이.
+    pub rect_w: u16,
+    pub rect_h: u16,
+    /// 테두리 안쪽 크기.
+    pub inner_w: usize,
+    pub inner_h: usize,
+    /// 지문을 포함한 문장이 전부 들어가는가. 들어가지 않으면 신뢰를 승인하지 않는다.
+    pub fits: bool,
+    /// 문장이 차지하는 줄 수(줄바꿈 포함).
+    pub text_lines: u16,
+    /// 전체를 보여 주는 데 필요한 최소 높이.
+    pub needed_h: u16,
+}
+
+/// 최소한 이 폭(안쪽 칸 수)보다 좁으면 지문을 읽기 어렵다고 본다.
+pub const TRUST_MIN_INNER_WIDTH: usize = 20;
+
+/// 화면 크기로 신뢰 확인 팝업 배치를 계산한다.
+///
+/// 팝업은 화면 높이를 거의 다 쓸 수 있고(서버 필드 대신 지문을 보여 주는 별도 화면),
+/// 문장 전체가 들어가지 않으면 `fits = false`.
+pub fn trust_layout(screen_w: u16, screen_h: u16, text: &str) -> TrustLayout {
+    let rect_w = screen_w.saturating_sub(6).clamp(44, 74).min(screen_w);
+    let inner_w = rect_w.saturating_sub(2).max(1) as usize;
+    let text_lines = wrapped_line_count(text, inner_w) as u16;
+    let needed_h = text_lines.saturating_add(2);
+    let rect_h = needed_h.min(screen_h).max(2);
+    let inner_h = rect_h.saturating_sub(2) as usize;
+    let fits = screen_w > 0
+        && screen_h > 0
+        && inner_w >= TRUST_MIN_INNER_WIDTH
+        && inner_h >= text_lines as usize;
+    TrustLayout {
+        rect_w,
+        rect_h,
+        inner_w,
+        inner_h,
+        fits,
+        text_lines,
+        needed_h,
+    }
+}
+
+/// 메시지 창(경고 상세 등)의 안쪽 폭 — `draw_message` 의 폭 계산과 맞춘다.
+pub fn message_inner_width(screen_w: u16) -> usize {
+    let popup = screen_w.saturating_sub(8).min(90).min(screen_w);
+    popup.saturating_sub(4).max(20) as usize
+}
+
 /// 백그라운드 연결 테스트 결과.
 pub struct ProbeOutcome {
     pub ok: bool,
@@ -276,6 +351,8 @@ mod tests {
         assert_eq!(st.field(), ServerField::Name);
     }
 }
+
+use unicode_width::UnicodeWidthStr;
 
 use crate::ssh::compare::CompareResult;
 use crate::ssh::sftp::RemoteEntry;

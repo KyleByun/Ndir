@@ -397,6 +397,8 @@ pub struct App {
     pub compare_job: Option<crate::ssh::transfer::CompareJob>,
     /// Alt-N 흐름 정보(로컬 선택·서버·원격 목표).
     pub flow: Option<crate::remote_ui::TransferFlow>,
+    /// 마지막으로 그린 화면 크기(폭, 높이). 아직 그리기 전이면 (0, 0).
+    pub screen: (u16, u16),
     /// NCD 폴더 크기 측정 작업(백그라운드). 진행 중이면 Some.
     pub measure: Option<MeasureJob>,
     pub bar_mod: BarMod,
@@ -463,6 +465,7 @@ impl App {
             remote: None,
             compare_job: None,
             flow: None,
+            screen: (0, 0),
             measure: None,
             bar_mod: BarMod::Plain,
             saw_modifier_event: false,
@@ -881,12 +884,9 @@ impl App {
                 // 처음 보는 호스트키 — 인증은 하지 않았으니 사용자에게 지문을 보여 주고
                 // y(신뢰)/n(취소)을 받는다.
                 if out.trust_needed {
+                    // 전용 확인 화면이 지문 전체를 보여 준다(상태 줄에는 짧게만).
                     st.pending_trust = out.fingerprint.clone();
-                    // y/n 키 안내는 팝업 제목에 있으므로 상태 줄에는 지문만 적는다.
-                    st.status = format!(
-                        "Unknown host key {}",
-                        out.fingerprint.unwrap_or_default()
-                    );
+                    st.status = "Unknown host key — confirm to trust".to_string();
                     self.modal = Modal::ServerEdit(st);
                     return;
                 }

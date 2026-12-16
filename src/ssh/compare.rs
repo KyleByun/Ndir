@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use russh_sftp::client::SftpSession;
+use unicode_width::UnicodeWidthStr;
 
 use super::sftp;
 use super::SshError;
@@ -395,6 +396,89 @@ pub fn filter_top_names(entries: Vec<TreeEntry>, names: &[String]) -> Vec<TreeEn
         .collect()
 }
 
+/// 긴 문장을 폭에 맞춰 줄바꿈한다(공백에서 자르고, 폭보다 긴 단어는 글자 단위로 자른다).
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut line_w = 0usize;
+    for word in text.split(' ') {
+        let ww = word.width();
+        if ww == 0 {
+            continue;
+        }
+        if line_w == 0 {
+            push_word(&mut out, &mut line, &mut line_w, word, width);
+        } else if line_w + 1 + ww <= width {
+            line.push(' ');
+            line.push_str(word);
+            line_w += 1 + ww;
+        } else {
+            out.push(std::mem::take(&mut line));
+            line_w = 0;
+            push_word(&mut out, &mut line, &mut line_w, word, width);
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// 한 단어를 현재 줄에 붙인다. 폭보다 길면 글자 단위로 나눠 여러 줄에 넣는다.
+fn push_word(
+    out: &mut Vec<String>,
+    line: &mut String,
+    line_w: &mut usize,
+    word: &str,
+    width: usize,
+) {
+    if word.width() <= width {
+        line.push_str(word);
+        *line_w = word.width();
+        return;
+    }
+    for ch in word.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if *line_w + cw > width && *line_w > 0 {
+            out.push(std::mem::take(line));
+            *line_w = 0;
+        }
+        line.push(ch);
+        *line_w += cw;
+    }
+}
+
+/// 비교 경고 전체를 상세 창 본문으로 만든다(폭에 맞춰 줄바꿈 — 경로와 원인을 자르지 않는다).
+pub fn warnings_report(warnings: &[WalkWarning], width: usize) -> String {
+    let mut out = String::new();
+    let head = format!(
+        "{} item(s) could not be read — this compare is incomplete.",
+        warnings.len()
+    );
+    for line in wrap_text(&head, width) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push('\n');
+    for (i, w) in warnings.iter().enumerate() {
+        let shown = if w.rel.is_empty() { "." } else { &w.rel };
+        let head = format!("{}. {}: {}", i + 1, w.side.label(), shown);
+        for line in wrap_text(&head, width) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        for line in wrap_text(&format!("   {}", w.message), width) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// 두 트리를 합쳐 상태를 분류한다(경로 순 정렬).
 pub fn compare_trees(local: &[TreeEntry], remote: &[TreeEntry]) -> CompareResult {
     let mut map: BTreeMap<String, (Option<&TreeEntry>, Option<&TreeEntry>)> = BTreeMap::new();
@@ -597,6 +681,42 @@ mod tests {
         let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
         assert!(rels.contains(&"vis.txt"), "읽을 수 있는 항목은 그대로: {rels:?}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn warnings_report_lists_every_path_and_reason_without_truncation() {
+        let warnings = vec![
+            WalkWarning {
+                side: WalkSide::Local,
+                rel: "very/deep/folder/name/that/is/long".to_string(),
+                message: "Permission denied (os error 13)".to_string(),
+            },
+            WalkWarning {
+                side: WalkSide::Remote,
+                rel: String::new(),
+                message: "connection closed".to_string(),
+            },
+        ];
+        let width = 30;
+        let report = warnings_report(&warnings, width);
+        for line in report.lines() {
+            assert!(
+                line.width() <= width,
+                "줄이 폭을 넘지 않는다: {line:?} ({})",
+                line.width()
+            );
+        }
+        let flat: String = report
+            .lines()
+            .collect::<Vec<_>>()
+            .join("")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(flat.contains("very/deep/folder/name/that/is/long"));
+        assert!(flat.contains("Permissiondenied(oserror13)"));
+        assert!(flat.contains("remote:.connectionclosed"), "{flat}");
+        assert!(flat.contains("2item(s)couldnotberead"), "개수 머리말: {flat}");
     }
 
     #[test]
