@@ -3260,7 +3260,7 @@ fn draw_remote_pick(
             format!(
                 " {}",
                 if st.status.is_empty() {
-                    "Up/Down: move  Left/Right: fold  .: hidden  F6: rename  F7: mkdir  F8: delete"
+                    "Up/Down: move  Left/Right: fold  .: hidden  F2: rescan  F3: drive  F6: rename  F7: mkdir  F8: delete"
                         .to_string()
                 } else {
                     st.status.clone()

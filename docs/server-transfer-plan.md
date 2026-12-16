@@ -358,3 +358,26 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 | 사용자 요청: `s` 저장 후 Network 서버 추가 화면으로 복귀 | Settings Network 탭에서 `open_server_edit` 를 부르는 시점에 `self.modal` 이 이미 `Modal::None`(handle_key 가 꺼낸 상태)이라 복귀 창이 `None` 으로 저장돼 **파일 목록으로 나가던 버그**를 고쳤다. key_settings Network 분기와 network_tab_key n/e 가 `Settings` 를 `return_modal` 에 보관하고, `open_server_edit` 는 현재 창이 `None` 이면 기존 `return_modal` 을 덮지 않는다. 테스트: `network_add_server_esc_returns_to_the_network_tab`, `saving_a_server_returns_to_the_network_list`(sshd 로 실제 저장 → Settings Network 탭의 목록에 서버가 보임) |
 
 검증: `cargo test --locked` 231 passed, 3타깃 `cargo check` 경고 0, 0.15.6 빌드.
+
+## 21. 원격 드라이브 표시 + 파일 복사는 compare 생략 + 비교 취소 (2026-12-16)
+
+- **드라이브 목록**: `sftp::list_drives(home)` — Windows 서버(홈이 `C:/…` 또는 Win32 OpenSSH 의
+  `/C:/…`)는 실제 있는 드라이브 문자를 `C:/` 형태로, 그 밖은 `/` 와 마운트 지점
+  (`/Volumes/*`, `/mnt/*`, `/media/*/*`, `/run/media/*/*`)을 돌려준다. `RemoteInfo.drives` 로
+  세션에서 UI 로 전달.
+- `RemoteTree` 를 다중 루트로 바꿨다: 드라이브마다 최상위 행(2개 이상이면 NCD 처럼), 현재
+  폴더가 속한 드라이브를 펼쳐 경로 사슬을 만들고 선택을 맞춘다. `F3` 은 다음 드라이브로
+  옮기며 아직 안 읽은 드라이브면 목록을 요청한다. 드라이브 루트는 F6/F8 로 이름 변경·삭제 불가.
+- Windows 드라이브 경로 지원: `normalize_remote("d:") = "d:/"`, `remote_join`, `remote_parent`,
+  `remote_name`, `mkdir_all`(드라이브 루트에서 시작), `normalize_windows_root("/C:/…")`.
+- **파일만 골랐을 때 compare 생략**: `TransferFlow.has_folder` — 폴더가 하나라도 있으면 compare
+  후 c/a 선택, 파일만이면 `accept_remote_target` 이 `begin_upload_files` 로 바로 업로드(충돌 창은
+  기존대로). 이전에는 단일 파일 복사에도 cwd 전체를 walk_local 해(홈 디렉터리) 오래 걸리고
+  compare 창이 떴다.
+- **비교 중 Esc**: RemotePick 이 busy 인 동안 Esc 를 누르면 `CompareJob.cancel` 로 취소하고
+  busy 를 푼다. 이전에는 busy 상태에서 모든 키를 무시해 멈춘 것처럼 보였다.
+- 테스트: `remote_tree_lists_drives_like_ncd`, `remote_tree_single_drive_has_no_cycle`,
+  `drive_label_shows_the_letter_for_windows_roots`, `windows_drive_paths_keep_their_root_slash`,
+  `alt_n_file_selection_uploads_without_compare`, `esc_cancels_a_running_compare`.
+
+검증: `cargo test --locked` 237 passed, 3타깃 `cargo check` 경고 0, 0.15.7 빌드.

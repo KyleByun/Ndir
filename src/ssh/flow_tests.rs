@@ -79,7 +79,7 @@ fn alt_n_folder_flow_compares_then_uploads_changed_files() {
     wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
     wait_for(
         &mut app,
-        |a| matches!(&a.modal, Modal::RemotePick(st) if !st.tree.nodes[0].children.is_empty()),
+        |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy),
         "root listing",
     );
 
@@ -157,7 +157,7 @@ fn remote_picker_creates_and_deletes_a_folder_with_keys() {
     wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
     wait_for(
         &mut app,
-        |a| matches!(&a.modal, Modal::RemotePick(st) if st.tree.nodes[0].loaded),
+        |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy),
         "root listing",
     );
 
@@ -405,6 +405,7 @@ fn compare_w_opens_the_full_warning_list_without_uploading() {
         local_root: dir.clone(),
         names: None,
         folder_name: None,
+        has_folder: true,
         server: Some(def),
         password: String::new(),
         remote_target: "/dest".to_string(),
@@ -761,6 +762,86 @@ fn saving_a_server_returns_to_the_network_list() {
         servers::load().iter().any(|s| s.name == def.name),
         "servers.json 에 저장된다"
     );
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 파일만 골랐으면 compare 없이 바로 업로드한다(원격에 같은 이름이 있으면 충돌 창).
+#[test]
+fn alt_n_file_selection_uploads_without_compare() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_fileonly_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("ds.js"), b"console.log(1)").unwrap();
+    let dest = sshd.remote_dir("dest");
+
+    let mut app = setup(&sshd, &local);
+    select(&mut app, "ds.js");
+    app.start_remote_upload();
+    assert!(matches!(app.modal, Modal::ServerPick(_)));
+    app.server_pick_accept();
+    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
+    wait_for(&mut app, |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy), "root listing");
+
+    // 원격 폴더를 목표로 확정(Enter) — compare 창이 뜨지 않고 업로드가 시작된다.
+    app.accept_remote_target(&dest.to_string_lossy());
+    assert!(
+        app.compare_job.is_none(),
+        "파일 복사는 compare 를 하지 않는다"
+    );
+    assert!(app.task.is_some(), "바로 업로드가 시작된다");
+    wait_for(&mut app, |a| a.task.is_none(), "upload finish");
+    assert_eq!(
+        std::fs::read(dest.join("ds.js")).unwrap(),
+        b"console.log(1)",
+        "선택한 파일이 원격 목표 폴더에 복사된다"
+    );
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// compare 가 도는 중 Esc 를 누르면 취소되고 창이 다시 입력을 받는다(멈춘 것처럼 보이지 않게).
+#[test]
+fn esc_cancels_a_running_compare() {
+    use crate::remote_ui::{RemotePickState, RemoteTree};
+    use crate::ssh::transfer::CompareJob;
+    let dir = std::env::temp_dir().join(format!("ndir_cmpesc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    app.screen = (100, 30);
+    let mut st = RemotePickState::new("nas", "/home/kyle", "/home/kyle", &["/".to_string()]);
+    st.busy = true;
+    st.status = "Comparing with /home/kyle…".to_string();
+    app.modal = Modal::RemotePick(st);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.compare_job = Some(CompareJob {
+        rx,
+        cancel: cancel.clone(),
+    });
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(
+        cancel.load(std::sync::atomic::Ordering::Relaxed),
+        "Esc 로 비교 작업에 취소를 표시한다"
+    );
+    assert!(app.compare_job.is_none());
+    match &app.modal {
+        Modal::RemotePick(st) => {
+            assert!(!st.busy, "Esc 뒤에는 다시 키를 받는다");
+            assert!(st.status.contains("cancelled"), "상태: {}", st.status);
+        }
+        other => panic!("RemotePick 이어야 한다: {}", modal_name(other)),
+    }
+    let _ = std::sync::atomic::AtomicBool::new(false);
+    let _ = RemoteTree::new(&["/".to_string()], "/");
     drop(app);
     std::fs::remove_dir_all(&dir).ok();
 }

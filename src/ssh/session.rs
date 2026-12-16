@@ -38,6 +38,8 @@ pub enum RemoteEvent {
 pub struct RemoteInfo {
     pub home: String,
     pub host_key: String,
+    /// 최상위 드라이브/볼륨(`/` 또는 `C:/`, `D:/`, `/Volumes/…`).
+    pub drives: Vec<String>,
 }
 
 /// 원격 세션 핸들. drop 하면 워커 스레드가 끝난다.
@@ -108,9 +110,12 @@ fn worker(auth: UploadAuth, crx: Receiver<RemoteCmd>, etx: Sender<RemoteEvent>) 
     let home = conn
         .block_on(sftp::real_home(&sftp))
         .unwrap_or_else(|_| "/".to_string());
+    // 최상위 드라이브 목록 — Windows 서버면 C:/, D:/ …, 아니면 / 와 마운트 지점.
+    let drives = conn.block_on(sftp::list_drives(&sftp, &home));
     let info = RemoteInfo {
         home,
         host_key: conn.host_key().to_string(),
+        drives,
     };
     let _ = etx.send(RemoteEvent::Connected(Ok(info)));
 

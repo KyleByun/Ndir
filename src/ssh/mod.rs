@@ -80,7 +80,10 @@ impl From<std::io::Error> for SshError {
     }
 }
 
-/// 원격 경로를 정규화한다 — 중복 `/` 를 합치고 뒤의 `/` 를 뺀다(루트는 `/` 로 남긴다).
+/// 원격 경로를 정규화한다 — 중복 `/` 를 합치고 뒤의 `/` 를 뺀다.
+///
+/// 루트는 `/` 로, Windows 드라이브 루트는 `C:/` 로 남긴다(드라이브 루트는 뒤의 `/` 를
+/// 유지해야 `list_dir("C:/")` 가 모든 SFTP 서버에서 동작한다).
 pub fn normalize_remote(path: &str) -> String {
     let mut out = String::new();
     let mut prev_slash = false;
@@ -101,15 +104,51 @@ pub fn normalize_remote(path: &str) -> String {
     if out.len() > 1 && out.ends_with('/') {
         out.pop();
     }
+    // `C:` 만 남으면 Windows 드라이브 루트 `C:/` 로 되돌린다.
+    if is_windows_drive_root(&out) {
+        out.push('/');
+    }
     out
 }
 
-/// 원격 부모 폴더(`/a/b/c` → `/a/b`, `/a` → `/`).
+/// `C:` 처럼 드라이브 문자 + 콜론만 있는 문자열인지(루트 표기는 `C:/`).
+pub fn is_windows_drive_root(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// `C:/Users/...` 또는 Win32 OpenSSH 가 주는 `/C:/Users/...` 에서 드라이브 문자를 돌려준다.
+pub fn windows_drive(path: &str) -> Option<char> {
+    let p = path.trim();
+    let p = p.strip_prefix('/').unwrap_or(p);
+    let mut chars = p.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    if chars.next()? != ':' {
+        return None;
+    }
+    Some(letter)
+}
+
+/// Win32 OpenSSH 가 홈을 `/C:/Users/...` 처럼 앞에 `/` 를 붙여 줄 때 `C:/Users/...` 로 맞춘다.
+pub fn normalize_windows_root(path: &str) -> String {
+    let p = path.trim();
+    if let Some(rest) = p.strip_prefix('/') {
+        if windows_drive(rest).is_some() {
+            return normalize_remote(rest);
+        }
+    }
+    normalize_remote(p)
+}
+
+/// 원격 부모 폴더(`/a/b/c` → `/a/b`, `/a` → `/`, `C:/Users/a` → `C:/Users`).
 pub fn remote_parent(path: &str) -> String {
     let p = normalize_remote(path);
     match p.rfind('/') {
         Some(0) => "/".to_string(),
-        Some(i) => p[..i].to_string(),
+        Some(i) => normalize_remote(&p[..i]),
         None => "/".to_string(),
     }
 }
@@ -117,6 +156,9 @@ pub fn remote_parent(path: &str) -> String {
 /// 원격 경로의 마지막 이름(`/a/b/c` → `c`).
 pub fn remote_name(path: &str) -> String {
     let p = normalize_remote(path);
+    if p == "/" || (p.len() == 3 && p.ends_with(":/") && windows_drive(&p).is_some()) {
+        return p;
+    }
     match p.rfind('/') {
         Some(i) => p[i + 1..].to_string(),
         None => p,
@@ -129,8 +171,8 @@ pub fn remote_join(dir: &str, name: &str) -> String {
     if name.is_empty() {
         return d;
     }
-    if d == "/" {
-        format!("/{name}")
+    if d.ends_with('/') {
+        format!("{d}{name}")
     } else {
         format!("{d}/{name}")
     }
@@ -155,5 +197,23 @@ mod tests {
         assert_eq!(remote_name("/a/b/c"), "c");
         assert_eq!(remote_join("/", "x"), "/x");
         assert_eq!(remote_join("/a/", "x"), "/a/x");
+    }
+
+    #[test]
+    fn windows_drive_paths_keep_their_root_slash() {
+        assert_eq!(normalize_remote("C:/"), "C:/");
+        assert_eq!(normalize_remote("C:"), "C:/");
+        assert_eq!(normalize_remote("C:/Users/kyle/"), "C:/Users/kyle");
+        assert_eq!(remote_join("C:/", "Users"), "C:/Users");
+        assert_eq!(remote_join("C:/Users", "kyle"), "C:/Users/kyle");
+        assert_eq!(remote_parent("C:/Users/kyle"), "C:/Users");
+        assert_eq!(remote_parent("C:/Users"), "C:/");
+        assert_eq!(remote_name("C:/Users/kyle"), "kyle");
+        assert_eq!(remote_name("C:/"), "C:/");
+        assert_eq!(windows_drive("C:/Users"), Some('C'));
+        assert_eq!(windows_drive("/C:/Users"), Some('C'));
+        assert_eq!(windows_drive("/home/kyle"), None);
+        assert_eq!(normalize_windows_root("/C:/Users/kyle"), "C:/Users/kyle");
+        assert_eq!(normalize_windows_root("/home/kyle"), "/home/kyle");
     }
 }

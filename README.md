@@ -421,13 +421,19 @@ Register a server once, then copy files or folders to it over SFTP.
   aliases of `~/.ssh/config`.
 - **`Alt-N`** starts a copy to a server from the file list: pick the server, type
   user/password when the server uses password auth (skipped while the password is in the
-  vault), then pick the target folder in an NCD-style tree. Inside the tree `F6` rename,
-  `F7` mkdir, `F8` delete (with a `y/n` question), `F2` rescan, `.` hidden files, and
-  `Tab` moves to the `Target:` line where a path can be typed. `Enter` accepts the folder.
-  The current folder and the home folder cannot be renamed or deleted there.
-- Choosing the folder runs a **compare** first. Each row shows `=` same, `+` local only,
+  vault), then pick the target folder in an NCD-style tree. When the server has more than
+  one drive/volume (Windows `C:`, `D:` … or Unix `/` plus `/Volumes/*`, `/mnt/*`,
+  `/media/*`), each one is a top-level row like in the local NCD; `F3` cycles to the next
+  drive. Inside the tree `F6` rename, `F7` mkdir, `F8` delete (with a `y/n` question),
+  `F2` rescan, `.` hidden files, and `Tab` moves to the `Target:` line where a path can be
+  typed. `Enter` accepts the folder. The current folder, the home folder and a drive root
+  cannot be renamed or deleted there.
+- Choosing the folder for a **folder** selection runs a **compare** first; a selection of
+  plain **files** skips compare and uploads straight away (a conflict box appears when the
+  name already exists on the server). Each compare row shows `=` same, `+` local only,
   `L` local newer, `≠` size differs, `-` remote only, `R` remote newer, `!` type differs.
-  `c` uploads the changed files only, `a` uploads every local file, `Esc` goes back.
+  `c` uploads the changed files only, `a` uploads every local file, `Esc` goes back (and
+  `Esc` during the compare itself cancels it).
   A single selected folder is compared and copied as `Target/<folder>`; several selected
   items are compared by their names inside the current folder. Folders that could not be
   read are never dropped silently: the window shows a yellow `… could not be read — press
@@ -927,10 +933,14 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   `~/.ssh/config` 의 Host 별칭을 가져옵니다.
 - 파일 목록에서 **`Alt-N`** 을 누르면 서버로 복사가 시작됩니다: 서버 선택 → 비밀번호
   인증이면 id/pwd 입력(볼트에 비밀번호가 있으면 생략) → NCD 모양 트리에서 대상 폴더 선택.
-  트리 안에서 `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제(`y/n` 확인), `F2` 다시 읽기,
+  서버에 드라이브/볼륨이 여러 개면(Windows `C:`, `D:` …, Unix 는 `/` 와 `/Volumes/*`,
+  `/mnt/*`, `/media/*`) 로컬 NCD 처럼 각각이 최상위 행이 되고 `F3` 으로 다음 드라이브로
+  옵니다. 트리 안에서 `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제(`y/n` 확인), `F2` 다시 읽기,
   `.` 숨김, `Tab` 으로 `Target:` 입력줄에 경로를 직접 입력할 수 있고 `Enter` 로 폴더를
-  고릅니다. 현재 기준 폴더와 홈 폴더는 이름 변경·삭제할 수 없습니다.
-- 폴더를 고르면 **먼저 비교**합니다. 행마다 `=` 같음, `+` 로컬만, `L` 로컬이 새로움,
+  고릅니다. 현재 기준 폴더·홈 폴더·드라이브 루트는 이름 변경·삭제할 수 없습니다.
+- **폴더**를 골랐을 때만 먼저 **비교**합니다. 파일만 골랐으면 비교 없이 바로 올라가고(원격에
+  같은 이름이 있으면 충돌 창), 비교 중 `Esc` 를 누르면 그 비교를 취소합니다. 행마다 `=` 같음,
+  `+` 로컬만, `L` 로컬이 새로움,
   `≠` 크기 다름, `-` 원격만, `R` 원격이 새로움, `!` 종류 다름. `c` 는 변경된 파일만,
   `a` 는 모든 로컬 파일을 올리고 `Esc` 는 돌아갑니다. 폴더 하나만 골랐으면 그 폴더를
   `Target/<폴더>` 로 비교·복사하고, 여러 항목을 골랐으면 현재 폴더 안에서 고른 이름들만

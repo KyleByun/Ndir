@@ -703,6 +703,8 @@ fn local_path_of(root: &Path, rel: &str) -> PathBuf {
 /// 비교 작업 결과를 UI 로 보내는 채널.
 pub struct CompareJob {
     pub rx: std::sync::mpsc::Receiver<Result<CompareResult, SshError>>,
+    /// Esc 로 비교를 취소할 때 세운다(로컬·원격 순회가 확인한다).
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// 로컬·원격 비교를 백그라운드에서 시작한다.
@@ -713,17 +715,13 @@ pub fn spawn_compare(
     names: Option<Vec<String>>,
 ) -> CompareJob {
     let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let result = run_compare(
-            auth,
-            local_root,
-            remote_root,
-            names,
-            Arc::new(AtomicBool::new(false)),
-        );
+        let result = run_compare(auth, local_root, remote_root, names, worker_cancel);
         let _ = tx.send(result);
     });
-    CompareJob { rx }
+    CompareJob { rx, cancel }
 }
 
 /// 워커 스레드: 연결 → 양쪽 트리 수집 → 분류.

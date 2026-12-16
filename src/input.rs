@@ -1404,6 +1404,15 @@ impl App {
     ) -> Option<Modal> {
         use crate::remote_ui::RemotePrompt;
         if st.busy {
+            // 비교 중 Esc — 비교를 취소하고 창을 다시 쓸 수 있게 한다(멈춘 것처럼 보이지 않게).
+            if key.code == KeyCode::Esc {
+                if let Some(job) = self.compare_job.take() {
+                    job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    st.busy = false;
+                    st.pending_list = None;
+                    st.status = "Compare cancelled".to_string();
+                }
+            }
             return Some(Modal::RemotePick(st));
         }
         // 삭제 확인(y/n)
@@ -1481,7 +1490,7 @@ impl App {
                     let target = st.target_text.trim().to_string();
                     if !target.is_empty() {
                         self.modal = Modal::RemotePick(st);
-                        self.begin_compare(&target);
+                        self.accept_remote_target(&target);
                         return None;
                     }
                 }
@@ -1510,20 +1519,33 @@ impl App {
             KeyCode::Enter => {
                 if let Some(target) = st.tree.selected_path() {
                     self.modal = Modal::RemotePick(st);
-                    self.begin_compare(&target);
+                    self.accept_remote_target(&target);
                     return None;
                 }
             }
             KeyCode::Char('.') => st.tree.show_hidden = !st.tree.show_hidden,
             KeyCode::F(2) => {
-                let root = st.root.clone();
-                st.tree.reset(&root);
-                st.tree.nodes[0].expanded = true;
-                self.remote_send_list(&mut st, &root);
+                // 다시 읽기 — 지금 위치(없으면 기준 폴더)에서 트리를 새로 만든다. 드라이브 목록은 유지.
+                let cur = st.tree.selected_path().unwrap_or_else(|| st.root.clone());
+                st.tree.reset(&cur);
+                self.remote_send_list(&mut st, &cur);
+            }
+            KeyCode::F(3) => {
+                // 다음 드라이브/볼륨으로 — 아직 안 읽은 드라이브면 목록을 요청한다.
+                if let Some(path) = st.tree.cycle_drive() {
+                    self.remote_send_list(&mut st, &path);
+                } else if st.tree.drives_len() >= 2 {
+                    st.status = format!(
+                        "Drive: {}",
+                        crate::remote_ui::drive_label(
+                            &st.tree.selected_path().unwrap_or_default()
+                        )
+                    );
+                }
             }
             KeyCode::F(6) => {
                 if let Some(path) = st.tree.selected_path() {
-                    if path == st.root || path == st.home || path == "/" {
+                    if st.tree.is_drive_root(&path) || path == st.root || path == st.home || path == "/" {
                         st.status = "Cannot rename this folder".to_string();
                     } else {
                         st.prompt = Some(RemotePrompt::Rename {
@@ -1540,7 +1562,7 @@ impl App {
             }
             KeyCode::F(8) => {
                 if let Some(path) = st.tree.selected_path() {
-                    if path == st.root || path == st.home || path == "/" {
+                    if st.tree.is_drive_root(&path) || path == st.root || path == st.home || path == "/" {
                         st.status = "Cannot delete this folder".to_string();
                     } else {
                         st.confirm = Some(path);

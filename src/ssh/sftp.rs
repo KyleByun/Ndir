@@ -50,8 +50,66 @@ pub fn is_not_found(e: &SftpError) -> bool {
 /// 서버의 홈(기본) 폴더를 절대 경로로.
 pub async fn real_home(sftp: &SftpSession) -> Result<String, SshError> {
     let p = sftp.canonicalize(".").await?;
-    Ok(super::normalize_remote(&p))
+    Ok(super::normalize_windows_root(&p))
 }
+
+/// 서버의 최상위 드라이브/볼륨 목록(트리의 최상단 행).
+///
+/// - **Windows 서버**(홈이 `C:/…` 또는 `/C:/…`): 실제로 있는 드라이브 문자를 `C:/` 형태로.
+/// - 그 밖(리눅스·macOS·NAS): `/` 와 마운트 지점(`/Volumes/*`, `/mnt/*`, `/media/*/*`,
+///   `/run/media/*/*`)을 함께 보여 준다.
+pub async fn list_drives(sftp: &SftpSession, home: &str) -> Vec<String> {
+    if let Some(letter) = super::windows_drive(home) {
+        let mut out: Vec<String> = Vec::new();
+        for c in b'A'..=b'Z' {
+            let ch = c as char;
+            // A:/ B:/ 는 플로피 드라이브 자리라 홈 드라이브일 때만 본다(탐색이 느릴 수 있다).
+            if (ch == 'A' || ch == 'B') && ch != letter.to_ascii_uppercase() {
+                continue;
+            }
+            let root = format!("{ch}:/");
+            if let Ok(Some(_)) = metadata(sftp, &root).await {
+                out.push(root);
+            }
+        }
+        if out.is_empty() {
+            out.push(format!("{letter}:/"));
+        }
+        return out;
+    }
+    let mut out: Vec<String> = vec!["/".to_string()];
+    for base in ["/Volumes", "/mnt", "/media", "/run/media"] {
+        let Ok(entries) = list_dir(sftp, base, true).await else {
+            continue;
+        };
+        for entry in entries {
+            if !entry.is_dir {
+                continue;
+            }
+            let path = super::remote_join(base, &entry.name);
+            out.push(path.clone());
+            // /media·/run/media 는 "마운트지점/볼륨라벨" 두 단계라 한 단계 더 들어간다.
+            if base == "/media" || base == "/run/media" {
+                if let Ok(inner) = list_dir(sftp, &path, true).await {
+                    for e2 in inner {
+                        if e2.is_dir {
+                            out.push(super::remote_join(&path, &e2.name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut others: Vec<String> = out.split_off(1);
+    others.sort();
+    others.dedup();
+    out.extend(others);
+    out.truncate(MAX_DRIVES);
+    out
+}
+
+/// 드라이브 목록 상한(너무 많으면 트리가 가득 찬다).
+pub const MAX_DRIVES: usize = 64;
 
 /// 경로의 메타데이터. 없는 경로면 `Ok(None)`.
 pub async fn metadata(sftp: &SftpSession, path: &str) -> Result<Option<RemoteMeta>, SshError> {
@@ -132,12 +190,23 @@ pub fn backup_name(name: &str) -> String {
 /// `mkdir -p` — 없는 중간 폴더까지 만든다.
 pub async fn mkdir_all(sftp: &SftpSession, path: &str) -> Result<(), SshError> {
     let target = super::normalize_remote(path);
-    if target == "/" {
+    if target == "/" || is_drive_root(&target) {
         return Ok(());
     }
-    let mut prefix = String::new();
-    for part in target.split('/').filter(|s| !s.is_empty()) {
-        prefix.push('/');
+    let mut parts = target.split('/').filter(|s| !s.is_empty()).peekable();
+    // Windows 드라이브 경로(C:/Users/…)면 `C:/` 에서, 아니면 `/` 에서 시작한다.
+    let mut prefix = if super::windows_drive(&target).is_some() {
+        match parts.next() {
+            Some(drive) => format!("{drive}/"),
+            None => return Ok(()),
+        }
+    } else {
+        "/".to_string()
+    };
+    for part in parts {
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
         prefix.push_str(part);
         match sftp.create_dir(&prefix).await {
             Ok(()) => {}
@@ -153,6 +222,11 @@ pub async fn mkdir_all(sftp: &SftpSession, path: &str) -> Result<(), SshError> {
         }
     }
     Ok(())
+}
+
+/// 드라이브 루트(`C:/`)인지 — 폴더를 만들 필요가 없다.
+fn is_drive_root(path: &str) -> bool {
+    super::windows_drive(path).is_some() && path.len() <= 3 && path.ends_with(":/")
 }
 
 /// 파일 하나 지우기.

@@ -21,6 +21,8 @@ impl App {
         if sources.is_empty() {
             return;
         }
+        // 폴더가 하나라도 있으면 compare 로 바뀐 것만 고르고, 파일만 있으면 바로 올린다.
+        let has_folder = sources.iter().any(|p| p.is_dir());
         // 폴더 하나만 골랐으면 그 폴더를, 여러 개/파일이면 현재 폴더에서 고른 이름만 다룬다.
         let (local_root, names, folder_name) = if sources.len() == 1 && sources[0].is_dir() {
             let p = sources[0].clone();
@@ -40,6 +42,7 @@ impl App {
             local_root,
             names,
             folder_name,
+            has_folder,
             server: None,
             password: String::new(),
             remote_target: String::new(),
@@ -167,7 +170,12 @@ impl App {
                     }
                     None => (String::new(), info.home.clone()),
                 };
-                self.modal = Modal::RemotePick(RemotePickState::new(&name, &info.home, &root));
+                self.modal = Modal::RemotePick(RemotePickState::new(
+                    &name,
+                    &info.home,
+                    &root,
+                    &info.drives,
+                ));
                 self.remote_list(&root);
             }
             RemoteEvent::Connected(Err(crate::ssh::SshError::HostKeyUnknown(fp))) => {
@@ -322,6 +330,62 @@ impl App {
         if let Some(session) = self.remote.as_ref() {
             session.list(id, path);
         }
+    }
+
+    /// 원격 목표를 확정한다 — 폴더가 선택에 있으면 compare, 파일만 있으면 바로 업로드.
+    pub fn accept_remote_target(&mut self, remote_path: &str) {
+        let has_folder = self.flow.as_ref().map(|f| f.has_folder).unwrap_or(true);
+        if has_folder {
+            self.begin_compare(remote_path);
+        } else {
+            self.begin_upload_files(remote_path);
+        }
+    }
+
+    /// 파일만 고른 경우 — compare 없이 바로 업로드한다(원격에 같은 이름이 있으면 충돌 창).
+    pub fn begin_upload_files(&mut self, remote_path: &str) {
+        let Some(flow) = self.flow.clone() else { return };
+        let Some(auth) = self.remote_auth() else { return };
+        let remote_root = normalize_remote(remote_path);
+        let names = flow.names.clone().unwrap_or_default();
+        let mut files: Vec<super::ssh::compare::UploadFile> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        for name in &names {
+            let path = flow.local_root.join(name);
+            match std::fs::metadata(&path) {
+                Ok(md) if md.is_file() => files.push(super::ssh::compare::UploadFile {
+                    rel: name.clone(),
+                    size: md.len(),
+                    mtime: md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs()),
+                }),
+                _ => missing.push(name.clone()),
+            }
+        }
+        if files.is_empty() {
+            if let Modal::RemotePick(st) = &mut self.modal {
+                st.busy = false;
+                st.status = format!("Nothing to upload ({})", missing.join(", "));
+            }
+            return;
+        }
+        if let Some(f) = self.flow.as_mut() {
+            f.remote_target = remote_root.clone();
+            f.remote_root = remote_root.clone();
+        }
+        let plan = UploadPlan {
+            local_root: flow.local_root,
+            remote_root: remote_root.clone(),
+            files,
+            dirs: Vec::new(),
+            warnings: Vec::new(),
+        };
+        self.modal = Modal::None;
+        self.status = format!("Uploading to {}", plan.remote_root);
+        self.task = Some(spawn_upload(auth, plan));
     }
 
     /// 원격 폴더를 목표로 compare 를 시작한다(Alt-N 흐름).
