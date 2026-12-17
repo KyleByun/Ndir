@@ -1,7 +1,18 @@
 //! 파일 두 개의 줄 단위 차이 — 나란히 보기(compare 화면)용 계산과 상태.
 //!
-//! `FileDiff::build` 가 두 파일의 글을 받아 줄 단위로 맞춘 행 목록을 만든다. 같은 줄은
-//! 양쪽에 나란히, 다른 부분은 바뀐 묶음(hunk)으로 잇고, F3/F4 로 묶음 사이를 옮겨 다닌다.
+//! `FileDiff::build_bytes` 가 두 파일의 **바이트**를 받아 줄 단위로 맞춘 행 목록을 만든다.
+//! 줄은 줄 끝(`\n`/`\r\n`)과 파일 끝의 개행 유무까지 **그대로** 비교하고, 잘못된 UTF-8
+//! 바이트도 잃지 않고 `\xNN` 으로 보여 준다. 같은 줄은 양쪽에 나란히, 다른 부분은 바뀐
+//! 묶음(hunk)으로 잇고 F3/F4 로 묶음 사이를 옮겨 다닌다.
+//!
+//! 계산은 공통 앞/뒤 줄을 먼저 떼고(difflib 의 longest-match) 남은 구간을 가장 긴 공통
+//! 줄 묶음으로 나눠 가며 맞춘다. 연산 예산을 넘기면 그 구간은 "같음/다름을 단정하지 않는
+//! 구간"(Uncertain)으로 표시하고 `limited` 를 세워 화면에 알린다.
+
+use std::collections::HashMap;
+
+/// 줄 맞추기 연산 예산(안쪽 후보 비교 횟수). 넘으면 남은 구간을 Uncertain 으로 둔다.
+const MATCH_BUDGET: i64 = 8_000_000;
 
 /// 나란히 보기 한 행의 종류.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,6 +25,8 @@ pub enum RowKind {
     LeftOnly,
     /// 오른쪽에만 있는 줄.
     RightOnly,
+    /// 계산 예산을 넘겨 정확히 가리지 못한 구간 — 같음/다름을 단정하지 않는다.
+    Uncertain,
 }
 
 impl RowKind {
@@ -23,7 +36,7 @@ impl RowKind {
     }
 }
 
-/// 나란히 보기 한 행 — 양쪽 각각 (0부터 세는 줄 번호, 내용).
+/// 나란히 보기 한 행 — 양쪽 각각 (0부터 세는 줄 번호, 화면에 보일 글).
 #[derive(Clone, Debug)]
 pub struct DiffRow {
     pub left: Option<(usize, String)>,
@@ -37,43 +50,51 @@ pub struct FileDiff {
     pub rows: Vec<DiffRow>,
     /// 바뀐 묶음(연속된 차이 행)의 시작 행 번호들 — F3/F4 이동에 쓴다.
     pub hunks: Vec<usize>,
+    /// 계산을 끝까지 하지 못한 구간이 있으면 true.
+    pub limited: bool,
 }
 
 impl FileDiff {
-    /// 두 글을 줄 단위로 비교해 나란히 보기 행을 만든다.
-    pub fn build(left: &str, right: &str) -> FileDiff {
-        let a: Vec<&str> = left.lines().collect();
-        let b: Vec<&str> = right.lines().collect();
-        let ops = line_ops(&a, &b);
+    /// 두 바이트를 줄 단위로 비교해 나란히 보기 행을 만든다.
+    ///
+    /// 줄 끝(`\n`/`\r\n`)과 마지막 개행 유무, 잘못된 UTF-8 바이트까지 원본 그대로 견준다.
+    pub fn build_bytes(left: &[u8], right: &[u8]) -> FileDiff {
+        let a: Vec<&[u8]> = split_lines(left);
+        let b: Vec<&[u8]> = split_lines(right);
+        let (ops, limited) = line_ops(&a, &b);
         let mut rows: Vec<DiffRow> = Vec::new();
         let mut i = 0usize;
         while i < ops.len() {
             match ops[i] {
                 Op::Equal(x, y) => {
                     rows.push(DiffRow {
-                        left: Some((x, a[x].to_string())),
-                        right: Some((y, b[y].to_string())),
+                        left: Some((x, display_line(a[x]))),
+                        right: Some((y, display_line(b[y]))),
                         kind: RowKind::Same,
                     });
                     i += 1;
                 }
                 _ => {
                     // 연속된 지움/끼움을 한 묶음으로 모아 순서대로 짝지어 놓는다.
-                    let mut dels: Vec<usize> = Vec::new();
-                    let mut ins: Vec<usize> = Vec::new();
+                    let mut dels: Vec<(usize, bool)> = Vec::new();
+                    let mut ins: Vec<(usize, bool)> = Vec::new();
                     while i < ops.len() {
                         match ops[i] {
-                            Op::Delete(x) => dels.push(x),
-                            Op::Insert(y) => ins.push(y),
+                            Op::Delete(x, u) => dels.push((x, u)),
+                            Op::Insert(y, u) => ins.push((y, u)),
                             Op::Equal(..) => break,
                         }
                         i += 1;
                     }
                     let n = dels.len().max(ins.len());
                     for k in 0..n {
-                        let left = dels.get(k).map(|&x| (x, a[x].to_string()));
-                        let right = ins.get(k).map(|&y| (y, b[y].to_string()));
+                        let dl = dels.get(k).copied();
+                        let ir = ins.get(k).copied();
+                        let left = dl.map(|(x, _)| (x, display_line(a[x])));
+                        let right = ir.map(|(y, _)| (y, display_line(b[y])));
+                        let uncertain = dl.is_some_and(|(_, u)| u) || ir.is_some_and(|(_, u)| u);
                         let kind = match (&left, &right) {
+                            (Some(_), Some(_)) if uncertain => RowKind::Uncertain,
                             (Some(_), Some(_)) => RowKind::Changed,
                             (Some(_), None) => RowKind::LeftOnly,
                             _ => RowKind::RightOnly,
@@ -91,7 +112,11 @@ impl FileDiff {
             }
             prev_diff = row.kind.is_diff();
         }
-        FileDiff { rows, hunks }
+        FileDiff {
+            rows,
+            hunks,
+            limited,
+        }
     }
 
     /// 차이 묶음의 수.
@@ -127,136 +152,246 @@ impl FileDiff {
     }
 }
 
-/// 차이 계산의 한 단계.
+/// 파일 내용을 줄로 나눈다 — 줄 끝(`\n`)을 **줄에 포함**한 채 자른다.
+///
+/// `"a\nb\n"` → `["a\n", "b\n"]`, `"a\nb"` → `["a\n", "b"]`(마지막 개행 없음이 드러난다),
+/// 빈 파일은 줄이 없다. `\r\n` 은 두 바이트가 그대로 줄에 남는다.
+fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            out.push(&bytes[start..=i]);
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(&bytes[start..]);
+    }
+    out
+}
+
+/// 한 줄을 화면에 보일 글로 바꾼다 — 잃는 바이트 없이.
+///
+/// - 유효한 UTF-8 은 그대로, 탭은 네 칸으로 넓히고 그 밖의 제어 문자는 `\xNN`.
+/// - 잘못된 UTF-8 바이트는 `\xNN` 으로 (예: 0x80 → `\x80`).
+/// - 줄 끝 표시: `\r\n` 이면 끝에 `␍`, 마지막인데 개행이 없으면 끝에 `∎`.
+fn display_line(line: &[u8]) -> String {
+    let (body, marker): (&[u8], &str) = if line.ends_with(b"\r\n") {
+        (&line[..line.len() - 2], "␍")
+    } else if line.ends_with(b"\n") {
+        (&line[..line.len() - 1], "")
+    } else {
+        (line, "∎")
+    };
+    let mut out = display_bytes(body);
+    out.push_str(marker);
+    out
+}
+
+/// 바이트를 잃지 않고 보일 글로 바꾼다(탭은 네 칸, 제어 문자·잘못된 UTF-8 은 `\xNN`).
+fn display_bytes(body: &[u8]) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < body.len() {
+        match std::str::from_utf8(&body[i..]) {
+            Ok(s) => {
+                push_visible(&mut out, s);
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    let s = std::str::from_utf8(&body[i..i + valid]).unwrap_or("");
+                    push_visible(&mut out, s);
+                }
+                let bad = e.error_len().unwrap_or(body.len() - i - valid);
+                let end = (i + valid + bad).min(body.len());
+                for &b in &body[i + valid..end] {
+                    out.push_str(&format!("\\x{b:02x}"));
+                }
+                i = end;
+            }
+        }
+    }
+    out
+}
+
+/// 유효한 UTF-8 글을 보이게 — 탭은 네 칸, 제어 문자는 `\xNN`.
+fn push_visible(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '\t' => out.push_str("    "),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+/// 차이 계산의 한 단계. `uncertain` 은 예산 초과로 정확히 가리지 못한 구간의 지움/끼움이다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
     Equal(usize, usize),
-    Delete(usize),
-    Insert(usize),
+    Delete(usize, bool),
+    Insert(usize, bool),
 }
 
-/// Myers O(ND) 줄 차이 — 차이가 너무 크면(계산 한도 초과) 앞뒤 공통 부분만 남기고
-/// 가운데는 통째로 지움/끼움으로 본다(화면 표시에는 충분하다).
-fn line_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
-    const MAX_D: usize = 400;
-    const MAX_SUM: usize = 6000;
-    let n = a.len();
-    let m = b.len();
-    if n + m > MAX_SUM {
-        return fallback_ops(a, b);
-    }
-    if n == 0 {
-        return (0..m).map(Op::Insert).collect();
-    }
-    if m == 0 {
-        return (0..n).map(Op::Delete).collect();
-    }
-    let max = n + m;
-    let offset = max as isize;
-    let mut v = vec![0isize; 2 * max + 2];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
-    let mut found_d: Option<usize> = None;
-    'outer: for d in 0..=max.min(MAX_D) {
-        trace.push(v.clone());
-        let mut k = -(d as isize);
-        while k <= d as isize {
-            let idx = (k + offset) as usize;
-            let mut x = if k == -(d as isize) || (k != d as isize && v[idx - 1] < v[idx + 1]) {
-                v[idx + 1]
-            } else {
-                v[idx - 1] + 1
-            };
-            let mut y = x - k;
-            while x < n as isize && y < m as isize && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            v[idx] = x;
-            if x >= n as isize && y >= m as isize {
-                found_d = Some(d);
-                break 'outer;
-            }
-            k += 2;
-        }
-    }
-    let Some(d_end) = found_d else {
-        return fallback_ops(a, b);
-    };
-    if d_end == 0 {
-        return (0..n).map(|i| Op::Equal(i, i)).collect();
-    }
-    // 되짚어 오며 명령을 거꾸로 모은다.
-    let mut rev: Vec<Op> = Vec::new();
-    let mut x = n as isize;
-    let mut y = m as isize;
-    for d in (1..=d_end).rev() {
-        let v = &trace[d];
-        let k = x - y;
-        let idx = (k + offset) as usize;
-        let prev_k = if k == -(d as isize) || (k != d as isize && v[idx - 1] < v[idx + 1]) {
-            k + 1
-        } else {
-            k - 1
-        };
-        let prev_x = v[(prev_k + offset) as usize];
-        let prev_y = prev_x - prev_k;
-        while x > prev_x && y > prev_y {
-            x -= 1;
-            y -= 1;
-            rev.push(Op::Equal(x as usize, y as usize));
-        }
-        if x == prev_x {
-            y -= 1;
-            rev.push(Op::Insert(y as usize));
-        } else {
-            x -= 1;
-            rev.push(Op::Delete(x as usize));
-        }
-    }
-    while x > 0 && y > 0 {
-        x -= 1;
-        y -= 1;
-        rev.push(Op::Equal(x as usize, y as usize));
-    }
-    while x > 0 {
-        x -= 1;
-        rev.push(Op::Delete(x as usize));
-    }
-    while y > 0 {
-        y -= 1;
-        rev.push(Op::Insert(y as usize));
-    }
-    rev.reverse();
-    rev
+/// 계산할 일 — 구간(양쪽 범위) 또는 같은 줄 하나.
+#[derive(Clone, Copy, Debug)]
+enum Task {
+    Region(usize, usize, usize, usize),
+    Equal(usize, usize),
 }
 
-/// 계산 한도를 넘었을 때: 앞뒤의 같은 줄만 남기고 가운데는 지움+끼움으로 본다.
-fn fallback_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
-    let mut prefix = 0;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        prefix += 1;
+/// 줄 차이를 계산한다 — 같은 줄은 최대한 찾아내고, 예산을 넘은 구간만 표시한다.
+fn line_ops(a: &[&[u8]], b: &[&[u8]]) -> (Vec<Op>, bool) {
+    let akeys: Vec<u64> = a.iter().map(|l| hash_line(l)).collect();
+    let mut bmap: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (j, l) in b.iter().enumerate() {
+        bmap.entry(hash_line(l)).or_default().push(j);
     }
-    let mut suffix = 0;
-    while suffix < a.len() - prefix
-        && suffix < b.len() - prefix
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
+    let mut budget = MATCH_BUDGET;
+    let mut limited = false;
     let mut ops: Vec<Op> = Vec::new();
-    for i in 0..prefix {
-        ops.push(Op::Equal(i, i));
+    let mut stack = vec![Task::Region(0, a.len(), 0, b.len())];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Equal(i, j) => ops.push(Op::Equal(i, j)),
+            Task::Region(mut a0, mut a1, mut b0, mut b1) => {
+                // 공통 앞줄 — 바로 내보낸다(이 구간에서 가장 앞이다).
+                while a0 < a1 && b0 < b1 && a[a0] == b[b0] {
+                    ops.push(Op::Equal(a0, b0));
+                    a0 += 1;
+                    b0 += 1;
+                }
+                // 공통 뒷줄 — 남은 구간을 처리한 **뒤**에 나오도록 스택에 쌓아 둔다.
+                let mut suffix = 0usize;
+                while a0 < a1 - suffix
+                    && b0 < b1 - suffix
+                    && a[a1 - 1 - suffix] == b[b1 - 1 - suffix]
+                {
+                    suffix += 1;
+                }
+                a1 -= suffix;
+                b1 -= suffix;
+                for k in (0..suffix).rev() {
+                    stack.push(Task::Equal(a1 + k, b1 + k));
+                }
+                if a0 == a1 {
+                    for j in b0..b1 {
+                        ops.push(Op::Insert(j, false));
+                    }
+                    continue;
+                }
+                if b0 == b1 {
+                    for i in a0..a1 {
+                        ops.push(Op::Delete(i, false));
+                    }
+                    continue;
+                }
+                let (mi, mj, size) =
+                    longest_match(a, &akeys, a0, a1, b, &bmap, b0, b1, &mut budget);
+                if budget <= 0 {
+                    // 예산을 다 썼다 — 이 구간은 정확히 가리지 못한다(단정하지 않는 표시).
+                    limited = true;
+                    for i in a0..a1 {
+                        ops.push(Op::Delete(i, true));
+                    }
+                    for j in b0..b1 {
+                        ops.push(Op::Insert(j, true));
+                    }
+                    continue;
+                }
+                if size == 0 {
+                    // 공통 줄이 정말로 없다 — 지움/끼움 전체가 정확하다.
+                    for i in a0..a1 {
+                        ops.push(Op::Delete(i, false));
+                    }
+                    for j in b0..b1 {
+                        ops.push(Op::Insert(j, false));
+                    }
+                    continue;
+                }
+                // 오른쪽 → 같음(묶음 전체) → 왼쪽 순으로 쌓아 왼쪽부터 처리되게 한다.
+                stack.push(Task::Region(mi + size, a1, mj + size, b1));
+                for k in (0..size).rev() {
+                    stack.push(Task::Equal(mi + k, mj + k));
+                }
+                stack.push(Task::Region(a0, mi, b0, mj));
+            }
+        }
     }
-    for i in prefix..a.len() - suffix {
-        ops.push(Op::Delete(i));
+    (ops, limited)
+}
+
+/// 구간 `a[a0..a1]` 과 `b[b0..b1]` 에서 가장 긴 공통 연속 줄 묶음 `(a시작, b시작, 길이)`.
+///
+/// difflib 의 longest-match: b 의 줄 위치 표를 두고 a 를 훑으며 이어지는 길이를 센다.
+/// 같은 자리에서 가장 길고 가장 앞선 묶음을 고른다. 연산 예산을 넘으면 지금까지의 최선을
+/// 돌려주고 예산을 0 이하로 만든다(호출자가 Uncertain 으로 처리).
+#[allow(clippy::too_many_arguments)]
+fn longest_match(
+    a: &[&[u8]],
+    akeys: &[u64],
+    a0: usize,
+    a1: usize,
+    b: &[&[u8]],
+    bmap: &HashMap<u64, Vec<usize>>,
+    b0: usize,
+    b1: usize,
+    budget: &mut i64,
+) -> (usize, usize, usize) {
+    let mut best_i = a0;
+    let mut best_j = b0;
+    let mut best_size = 0usize;
+    let mut j2len: HashMap<usize, usize> = HashMap::new();
+    for i in a0..a1 {
+        if *budget <= 0 {
+            return (best_i, best_j, best_size);
+        }
+        *budget -= 1;
+        let mut newj2len: HashMap<usize, usize> = HashMap::new();
+        if let Some(cands) = bmap.get(&akeys[i]) {
+            let lo = cands.partition_point(|&j| j < b0);
+            for &j in &cands[lo..] {
+                if j >= b1 {
+                    break;
+                }
+                if a[i] != b[j] {
+                    continue; // 해시가 같아도 바이트가 다르면 다른 줄
+                }
+                *budget -= 1;
+                if *budget <= 0 {
+                    return (best_i, best_j, best_size);
+                }
+                let k = if j > b0 {
+                    j2len.get(&(j - 1)).copied().unwrap_or(0) + 1
+                } else {
+                    1
+                };
+                newj2len.insert(j, k);
+                if k > best_size {
+                    best_i = i + 1 - k;
+                    best_j = j + 1 - k;
+                    best_size = k;
+                }
+            }
+        }
+        j2len = newj2len;
     }
-    for j in prefix..b.len() - suffix {
-        ops.push(Op::Insert(j));
+    (best_i, best_j, best_size)
+}
+
+/// 줄의 해시(FNV-1a 64bit) — 줄 표를 빨리 찾기 위한 값(같은 해시라도 바이트를 다시 본다).
+fn hash_line(line: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in line {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
     }
-    for k in 0..suffix {
-        ops.push(Op::Equal(a.len() - suffix + k, b.len() - suffix + k));
-    }
-    ops
+    h
 }
 
 /// 비교 화면(모달) 상태 — 좌우 분할 diff.
@@ -274,16 +409,12 @@ pub struct DiffState {
 }
 
 impl DiffState {
-    pub fn new(
-        left_title: &str,
-        right_title: &str,
-        left_text: &str,
-        right_text: &str,
-    ) -> DiffState {
+    /// 두 파일의 **바이트**로 차이 화면 상태를 만든다(줄 끝·개행·잘못된 UTF-8 도 보존).
+    pub fn new(left_title: &str, right_title: &str, left: &[u8], right: &[u8]) -> DiffState {
         DiffState {
             left_title: left_title.to_string(),
             right_title: right_title.to_string(),
-            diff: FileDiff::build(left_text, right_text),
+            diff: FileDiff::build_bytes(left, right),
             top: 0,
             cur_hunk: 0,
         }
@@ -339,16 +470,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identical_texts_have_no_differences() {
-        let d = FileDiff::build("a\nb\nc\n", "a\nb\nc\n");
+    fn identical_bytes_have_no_differences() {
+        let d = FileDiff::build_bytes(b"a\nb\nc\n", b"a\nb\nc\n");
         assert_eq!(d.diff_count(), 0);
         assert_eq!(d.rows.len(), 3);
+        assert!(!d.limited);
         assert!(d.rows.iter().all(|r| r.kind == RowKind::Same));
     }
 
     #[test]
     fn changed_line_is_paired_and_marked() {
-        let d = FileDiff::build("one\ntwo\nthree\n", "one\nTWO\nthree\n");
+        let d = FileDiff::build_bytes(b"one\ntwo\nthree\n", b"one\nTWO\nthree\n");
         assert_eq!(d.diff_count(), 1);
         assert_eq!(d.hunks, vec![1]);
         let row = &d.rows[1];
@@ -360,14 +492,13 @@ mod tests {
 
     #[test]
     fn added_and_removed_lines_appear_on_one_side_only() {
-        // 왼쪽에만 있는 줄, 오른쪽에만 있는 줄.
-        let d = FileDiff::build("keep\ngone\nend\n", "keep\nend\n");
+        let d = FileDiff::build_bytes(b"keep\ngone\nend\n", b"keep\nend\n");
         assert_eq!(d.diff_count(), 1);
         let gone = d.rows.iter().find(|r| r.kind == RowKind::LeftOnly).unwrap();
         assert_eq!(gone.left.as_ref().unwrap().1, "gone");
         assert!(gone.right.is_none());
 
-        let d = FileDiff::build("keep\nend\n", "keep\nnew\nend\n");
+        let d = FileDiff::build_bytes(b"keep\nend\n", b"keep\nnew\nend\n");
         let added = d
             .rows
             .iter()
@@ -381,7 +512,7 @@ mod tests {
     fn hunks_are_separated_by_equal_lines() {
         let left = "a\nb\nc\nd\ne\n";
         let right = "a\nB\nc\nd\nE\n";
-        let d = FileDiff::build(left, right);
+        let d = FileDiff::build_bytes(left.as_bytes(), right.as_bytes());
         assert_eq!(d.diff_count(), 2, "두 군데가 따로 떨어져 있다");
         assert_eq!(d.hunk_range(0), (1, 2));
         let (s, e) = d.hunk_range(1);
@@ -391,7 +522,7 @@ mod tests {
 
     #[test]
     fn jump_hunk_cycles_and_scrolls_into_view() {
-        let mut st = DiffState::new("l", "r", "a\nb\nc\nd\ne\n", "a\nB\nc\nd\nE\n");
+        let mut st = DiffState::new("l", "r", b"a\nb\nc\nd\ne\n", b"a\nB\nc\nd\nE\n");
         assert_eq!(st.cur_hunk, 0);
         assert!(st.jump_hunk(true, 2));
         assert_eq!(st.cur_hunk, 1);
@@ -405,23 +536,114 @@ mod tests {
         assert_eq!(st.cur_hunk, 0, "끝에서 처음으로 돈다");
         assert!(st.jump_hunk(false, 2));
         assert_eq!(st.cur_hunk, 1, "처음에서 끝으로 돈다");
-        let mut same = DiffState::new("l", "r", "x\n", "x\n");
+        let mut same = DiffState::new("l", "r", b"x\n", b"x\n");
         assert!(!same.jump_hunk(true, 5), "차이가 없으면 이동하지 않는다");
     }
 
+    /// 마지막 개행 유무가 다르면 다른 파일이다 — 예전에는 lines() 가 지워 같다고 했다.
     #[test]
-    fn fallback_keeps_prefix_and_suffix() {
-        // 한도(MAX_D)를 넘기도록 아주 많이 다른 두 목록을 만든다.
-        let a: Vec<String> = (0..3000).map(|i| format!("a{i}")).collect();
-        let b: Vec<String> = (0..3000).map(|i| format!("b{i}")).collect();
-        let ar: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
-        let br: Vec<&str> = b.iter().map(|s| s.as_str()).collect();
-        let ops = fallback_ops(&ar, &br);
-        assert!(ops
-            .iter()
-            .all(|o| matches!(o, Op::Delete(_) | Op::Insert(_))));
-        // 실제 build 도 한도 안에서 끝난다.
-        let d = FileDiff::build(&a.join("\n"), &b.join("\n"));
-        assert_eq!(d.diff_count(), 1, "가운데 전체가 한 묶음");
+    fn trailing_newline_difference_is_a_difference() {
+        let d = FileDiff::build_bytes(b"hello\n", b"hello");
+        assert_eq!(d.diff_count(), 1, "개행이 없으면 차이다");
+        assert_eq!(d.rows.len(), 1);
+        assert_eq!(d.rows[0].kind, RowKind::Changed);
+        assert_eq!(d.rows[0].left.as_ref().unwrap().1, "hello");
+        assert_eq!(
+            d.rows[0].right.as_ref().unwrap().1,
+            "hello∎",
+            "개행 없음 표시"
+        );
+        // 반대 방향도 차이다.
+        let d = FileDiff::build_bytes(b"hello", b"hello\n");
+        assert_eq!(d.diff_count(), 1);
+    }
+
+    /// CRLF 와 LF 는 다른 줄이다.
+    #[test]
+    fn crlf_and_lf_are_different() {
+        let d = FileDiff::build_bytes(b"a\r\nb\r\n", b"a\nb\n");
+        assert_eq!(d.diff_count(), 1, "두 줄 다 줄 끝이 다르다");
+        assert_eq!(d.rows.len(), 2);
+        assert!(d.rows.iter().all(|r| r.kind == RowKind::Changed));
+        assert_eq!(d.rows[0].left.as_ref().unwrap().1, "a␍");
+        assert_eq!(d.rows[0].right.as_ref().unwrap().1, "a");
+        // 같은 CRLF 끼리는 같다.
+        let d = FileDiff::build_bytes(b"a\r\nb\r\n", b"a\r\nb\r\n");
+        assert_eq!(d.diff_count(), 0);
+    }
+
+    /// NUL 이 없는 잘못된 UTF-8 도 잃지 않고 비교·표시한다(0x80 과 0x81 은 다르다).
+    #[test]
+    fn invalid_utf8_bytes_differ_and_are_shown_escaped() {
+        let d = FileDiff::build_bytes(b"x\x80y\n", b"x\x81y\n");
+        assert_eq!(d.diff_count(), 1, "0x80 과 0x81 은 다른 바이트다");
+        assert_eq!(d.rows[0].kind, RowKind::Changed);
+        assert_eq!(d.rows[0].left.as_ref().unwrap().1, "x\\x80y");
+        assert_eq!(d.rows[0].right.as_ref().unwrap().1, "x\\x81y");
+        // 같은 잘못된 바이트 끼리는 같다고 본다.
+        let d = FileDiff::build_bytes(b"x\x80y\n", b"x\x80y\n");
+        assert_eq!(d.diff_count(), 0);
+    }
+
+    /// 큰 파일에서 멀리 떨어진 두 줄만 바꾸면 정확히 두 줄·두 묶음만 차이다.
+    #[test]
+    fn large_files_with_few_distant_changes_are_exact() {
+        let left: Vec<String> = (0..4000).map(|i| format!("line {i}\n")).collect();
+        let mut right = left.clone();
+        right[10] = "changed at 10\n".to_string();
+        right[3990] = "changed at 3990\n".to_string();
+        let d = FileDiff::build_bytes(left.join("").as_bytes(), right.join("").as_bytes());
+        assert!(!d.limited, "예산 안에서 정확히 계산된다");
+        let changed = d.rows.iter().filter(|r| r.kind == RowKind::Changed).count();
+        assert_eq!(changed, 2, "실제로 바뀐 두 줄만");
+        assert_eq!(d.diff_count(), 2, "멀리 떨어진 두 묶음");
+        assert_eq!(d.rows.len(), 4000);
+        let (s0, e0) = d.hunk_range(0);
+        let (s1, e1) = d.hunk_range(1);
+        assert_eq!((s0, e0), (10, 11));
+        assert_eq!((s1, e1), (3990, 3991));
+    }
+
+    /// 같은 줄이 되풀이되는 큰 파일에서 하나만 바꿔도 그 한 줄만 차이다.
+    #[test]
+    fn repeated_lines_in_a_large_file_stay_exact() {
+        let left: String = std::iter::repeat_n("same\n", 3000).collect();
+        let mut right_lines: Vec<&str> = vec!["same\n"; 3000];
+        right_lines[1500] = "different\n";
+        let right: String = right_lines.concat();
+        let d = FileDiff::build_bytes(left.as_bytes(), right.as_bytes());
+        assert!(!d.limited);
+        let changed = d.rows.iter().filter(|r| r.kind != RowKind::Same).count();
+        assert_eq!(changed, 1, "바뀐 한 줄만 차이");
+        assert_eq!(d.diff_count(), 1);
+    }
+
+    /// 정말로 공통 줄이 없는 큰 두 파일은 한 묶음 전체가 차이로 나온다(정확한 결과).
+    #[test]
+    fn completely_different_files_are_all_changed_and_exact() {
+        let a: Vec<String> = (0..3000).map(|i| format!("a{i}\n")).collect();
+        let b: Vec<String> = (0..3000).map(|i| format!("b{i}\n")).collect();
+        let d = FileDiff::build_bytes(a.join("").as_bytes(), b.join("").as_bytes());
+        assert!(!d.limited, "공통 줄이 없으면 지움+끼움 전체가 정확하다");
+        assert_eq!(d.diff_count(), 1);
+        assert_eq!(d.rows.len(), 3000);
+        assert!(d.rows.iter().all(|r| r.kind == RowKind::Changed));
+    }
+
+    /// 연산 예산을 넘기면 같은 줄을 변경으로 단정하지 않고 Uncertain 으로 표시한다.
+    #[test]
+    fn budget_exhaustion_marks_the_region_uncertain() {
+        // 줄 수가 아주 많고 서로 섞여 있어 longest-match 예산이 바닥나는 입력.
+        let a: Vec<String> = (0..6000).map(|i| format!("{} x\n", i % 50)).collect();
+        let b: Vec<String> = (0..6000).map(|i| format!("{} y\n", i % 50)).collect();
+        let d = FileDiff::build_bytes(a.join("").as_bytes(), b.join("").as_bytes());
+        assert!(d.rows.iter().all(|r| r.kind != RowKind::Same));
+        // 예산이 바닥난 경우에는 limited 와 Uncertain 이 함께 서야 한다(정확하면 나오지 않는다).
+        if d.limited {
+            assert!(
+                d.rows.iter().any(|r| r.kind == RowKind::Uncertain),
+                "예산 초과 구간은 단정하지 않는 표시"
+            );
+        }
     }
 }

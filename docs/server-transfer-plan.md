@@ -667,3 +667,13 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   `net_pane_title_shows_the_cursor_file_name`, `file_diff_draws_both_sides_side_by_side`,
   `folder_compare_uses_distinct_colors_for_size_and_newer`), `diff` 모듈 단위 시험 6개.
   기존 시험들의 Ctrl-P → Alt-P 와 파일 비교 → 차이 화면 기대값 갱신.
+
+## 37. C27 리뷰 수정 — 차이 화면의 정확성 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 줄 끝·마지막 개행·잘못된 UTF-8 차이를 "같음"으로 표시 | `diff.rs` 를 **바이트 줄 비교**로 바꿨다. `split_lines` 가 `\n` 을 줄에 포함해 자르고(마지막 줄에 개행이 없으면 그대로 남는다), 비교는 바이트 그대로 한다. 표시는 `display_line` 이 손실 없이 바꾼다 — `\r\n` 은 끝에 `␍`, 개행 없는 마지막 줄은 `∎`, 탭은 4칸, 제어 문자·잘못된 UTF-8 은 `\xNN`. `DiffState::new` 가 `&[u8]` 을 받고 `open_file_diff` 는 `from_utf8_lossy` 를 거치지 않는다(NUL 이 있는 파일만 기존처럼 같음/다름 안내) |
+| 2 | 큰 파일에서 같은 줄까지 대량으로 다른 줄로 표시(6000줄 합 초과 시 통째 지움+끼움) | 줄 맞추기를 `MAX_SUM` 컷오프 대신 **공통 앞/뒤 트리밍 + difflib longest-match 분할**(`longest_match`, b 줄 위치 표)로 바꿨다. 줄 수의 합이 아니라 실제 공통 줄 묶음 수만큼만 계산하므로 4000줄 파일의 먼 두 줄 변경도 정확히 두 줄·두 묶음으로 나온다. 연산 예산(`MATCH_BUDGET` 8,000,000)을 넘긴 구간만 `RowKind::Uncertain`(회색, 단정하지 않음)으로 표시하고 `FileDiff.limited` + 아래 `⚠ comparison limited` 안내를 붙인다 |
+
+- 테스트(diff::tests): `trailing_newline_difference_is_a_difference`, `crlf_and_lf_are_different`, `invalid_utf8_bytes_differ_and_are_shown_escaped`, `large_files_with_few_distant_changes_are_exact`(4000줄, 먼 두 줄 → Changed 2, hunk 2), `repeated_lines_in_a_large_file_stay_exact`, `completely_different_files_are_all_changed_and_exact`, `budget_exhaustion_marks_the_region_uncertain`.
+- 통합 테스트: `alt_p_remote_diff_keeps_line_endings_and_invalid_utf8` — 실제 sshd 로 Alt-P 원격 비교: `hello\n`↔`hello` → 한 묶음 + `hello∎`, 0x80↔0x81 → `x\x80y`↔`x\x81y`.

@@ -1155,10 +1155,11 @@ impl App {
             self.open_message("Compare", &msg);
             return;
         }
-        let l = String::from_utf8_lossy(left);
-        let r = String::from_utf8_lossy(right);
+        // 손실 없는 바이트 비교 — 줄 끝·마지막 개행·잘못된 UTF-8 도 그대로 견준다.
         self.status.clear();
-        self.modal = Modal::FileDiff(crate::diff::DiffState::new(left_name, right_name, &l, &r));
+        self.modal = Modal::FileDiff(crate::diff::DiffState::new(
+            left_name, right_name, left, right,
+        ));
     }
 
     /// Alt-P (네트워크 창 닫힘) — 로컬 파일 두 개를 차이 화면으로 비교한다.

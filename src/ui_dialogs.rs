@@ -1546,20 +1546,27 @@ fn draw_remote_tree_pick(
 const DIFF_CHANGED_BG: Color = Color::Indexed(52);
 const DIFF_CURRENT_BG: Color = Color::Indexed(94);
 const DIFF_MISSING_BG: Color = Color::Indexed(236);
+/// 계산 예산을 넘겨 같음/다름을 단정하지 못한 구간의 배경(중립 회색).
+const DIFF_UNCERTAIN_BG: Color = Color::Indexed(238);
 
 /// 차이 화면 한쪽(왼쪽 또는 오른쪽)의 한 줄 스팬 — 줄 번호와 내용, 폭을 꼭 채운다.
 fn diff_side_spans(
     cell: &Option<(usize, String)>,
     width: usize,
     gutter: usize,
-    changed: bool,
+    kind: crate::diff::RowKind,
     current: bool,
 ) -> Vec<Span<'static>> {
+    use crate::diff::RowKind;
     if width == 0 {
         return Vec::new();
     }
+    let uncertain = kind == RowKind::Uncertain;
+    let changed = kind.is_diff();
     let (bg, fg) = if current {
         (Some(DIFF_CURRENT_BG), Color::White)
+    } else if uncertain {
+        (Some(DIFF_UNCERTAIN_BG), Color::White)
     } else if changed && cell.is_some() {
         (Some(DIFF_CHANGED_BG), Color::White)
     } else if changed {
@@ -1649,9 +1656,11 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
     {
         let changed = row.kind.is_diff();
         let current = changed && i >= cur_start && i < cur_end;
-        let mut spans = diff_side_spans(&row.left, left_w, lgut, changed, current);
+        let mut spans = diff_side_spans(&row.left, left_w, lgut, row.kind, current);
         spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
-        spans.extend(diff_side_spans(&row.right, right_w, rgut, changed, current));
+        spans.extend(diff_side_spans(
+            &row.right, right_w, rgut, row.kind, current,
+        ));
         lines.push(Line::from(spans));
     }
     frame.render_widget(
@@ -1659,11 +1668,16 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
         Rect::new(inner.x, inner.y, inner.width, body_h as u16),
     );
     let diffs = st.diff.diff_count();
+    let limit_note = if st.diff.limited {
+        "   ⚠ comparison limited (too many differences) — shaded block may contain equal lines"
+    } else {
+        ""
+    };
     let foot = if diffs == 0 {
         format!(" identical — no differences   ({total} lines)   Up/Down PgUp/PgDn  Esc close")
     } else {
         format!(
-            " {diffs} difference(s)   hunk {}/{}   rows {}-{} of {total}   F3 next  F4 prev  Up/Down PgUp/PgDn  Esc close",
+            " {diffs} difference(s)   hunk {}/{}   rows {}-{} of {total}   F3 next  F4 prev  Up/Down PgUp/PgDn  Esc close{limit_note}",
             st.cur_hunk + 1,
             diffs,
             st.top + 1,
@@ -2254,7 +2268,7 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-C copies the focused pane's selection to the other pane (upload / download)"
             .to_string(),
         "  Alt-P compare (net window open: pick the other side; closed: pick another local file/folder)".to_string(),
-        "  File compare: side-by-side diff, different lines highlighted, F3 next  F4 prev".to_string(),
+        "  File compare: side-by-side diff (line endings/bytes exact), F3 next  F4 prev".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
         "  Alt-F  Find history: last 10 finds - Enter runs one again".to_string(),
         "  Ctrl-N new folder   Ctrl-T new file   Ctrl-V view   Ctrl-X quit".to_string(),
@@ -4486,8 +4500,8 @@ mod c26_ui_tests {
         app.modal = Modal::FileDiff(DiffState::new(
             "a.txt",
             "b.txt",
-            "alpha\nbeta\ngamma\n",
-            "alpha\nBETA\ngamma\n",
+            b"alpha\nbeta\ngamma\n",
+            b"alpha\nBETA\ngamma\n",
         ));
         let rows = draw_to_rows(&mut app, 120, 30);
         let text = rows.join("\n");

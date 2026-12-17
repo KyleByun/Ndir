@@ -3563,8 +3563,8 @@ fn file_diff_navigates_between_hunks_with_f3_f4() {
     app.modal = Modal::FileDiff(crate::diff::DiffState::new(
         "a.txt",
         "b.txt",
-        "alpha\nbeta\ngamma\ndelta\nepsilon\n",
-        "alpha\nBETA\ngamma\ndelta\nEPSILON\n",
+        b"alpha\nbeta\ngamma\ndelta\nepsilon\n",
+        b"alpha\nBETA\ngamma\ndelta\nEPSILON\n",
     ));
     app.hits.diff_h = 10;
     assert!(
@@ -3706,6 +3706,103 @@ fn alt_p_without_the_network_window_compares_local_files_and_folders() {
             );
         }
         other => panic!("폴더 비교 창이어야 한다: {}", modal_name(other)),
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// Alt-P 원격 파일 비교 — 마지막 개행 유무와 잘못된 UTF-8 바이트 차이도 실제로 드러난다.
+#[test]
+fn alt_p_remote_diff_keeps_line_endings_and_invalid_utf8() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_diffedge_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    // 마지막 개행만 다른 파일, NUL 없이 잘못된 UTF-8 바이트만 다른 파일.
+    std::fs::write(local.join("note.txt"), b"hello\n").unwrap();
+    std::fs::write(sshd.dir.join("note.txt"), b"hello").unwrap();
+    std::fs::write(local.join("bad.dat"), b"x\x80y\n").unwrap();
+    std::fs::write(sshd.dir.join("bad.dat"), b"x\x81y\n").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // 1) note.txt — 개행 유무 차이.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    select(&mut app, "note.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    assert!(app.compare_pick.is_some(), "고르기 모드");
+    select_remote(&mut app, "note.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::FileDiff(_)),
+        "diff for trailing newline",
+    );
+    match &app.modal {
+        Modal::FileDiff(st) => {
+            assert_eq!(st.diff.hunks.len(), 1, "개행 차이는 차이다");
+            let row = &st.diff.rows[0];
+            assert_eq!(row.left.as_ref().unwrap().1, "hello");
+            assert_eq!(row.right.as_ref().unwrap().1, "hello∎", "개행 없음 표시");
+        }
+        _ => unreachable!(),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None));
+
+    // 2) bad.dat — 0x80 과 0x81 은 다른 바이트다(손실 없이 표시).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    select(&mut app, "bad.dat");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    select_remote(&mut app, "bad.dat");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::FileDiff(_)),
+        "diff for invalid utf8",
+    );
+    match &app.modal {
+        Modal::FileDiff(st) => {
+            assert_eq!(st.diff.hunks.len(), 1, "0x80 과 0x81 은 다른 줄이다");
+            let row = &st.diff.rows[0];
+            assert_eq!(row.left.as_ref().unwrap().1, "x\\x80y");
+            assert_eq!(row.right.as_ref().unwrap().1, "x\\x81y");
+        }
+        _ => unreachable!(),
     }
     drop(app);
     std::fs::remove_dir_all(&local).ok();
