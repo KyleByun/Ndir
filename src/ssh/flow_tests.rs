@@ -2355,3 +2355,182 @@ fn remote_pane_deletes_marked_items_not_the_cursor_item() {
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
+
+/// 여러 항목 삭제가 도는 동안 새로고침(Alt-R)이나 다른 명령(Ctrl-C 등)은 막힌다 —
+/// 목록 요청도 보내지 않고 잠금(deleting)도 유지된다.
+#[test]
+fn multi_delete_blocks_refresh_and_other_remote_commands() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_dellock_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(sshd.dir.join(name), b"x").unwrap();
+    }
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // 세 항목을 표시하고 Ctrl-D → y (삭제 큐가 서버 응답을 기다리는 중).
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        select_remote(&mut app, name);
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char(' '),
+            crossterm::event::KeyModifiers::NONE,
+        );
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    {
+        let st = app.net.as_ref().unwrap();
+        assert!(st.deleting, "삭제 큐가 돌고 있다");
+        assert!(st.busy, "삭제 중 잠금");
+    }
+
+    // 삭제 중 Alt-R — 목록 요청을 보내지 않는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('r'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    {
+        let st = app.net.as_ref().unwrap();
+        assert!(
+            st.pending.is_none(),
+            "삭제 중에는 새로 고침 요청을 보내지 않는다"
+        );
+        assert!(st.busy && st.deleting, "잠금 유지");
+    }
+    // 삭제 중 Ctrl-C — 내려받기를 시작하지 않는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('c'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(
+        app.task.is_none(),
+        "삭제 중에는 다른 작업을 시작하지 않는다"
+    );
+    assert!(app.net.as_ref().unwrap().deleting);
+
+    // 삭제 중 목록 응답이 와도 잠금은 유지된다(apply_list 는 deleting 을 본다).
+    {
+        let st = app.net.as_mut().unwrap();
+        st.pending = Some((99, st.path.clone()));
+        let path = st.path.clone();
+        st.apply_list(99, &path, Ok(Vec::new()));
+        assert!(st.deleting, "삭제는 계속 진행 중");
+        assert!(st.busy, "목록 응답이 와도 삭제가 끝날 때까지 잠금 유지");
+    }
+
+    // 큐가 끝나면 잠금이 풀리고 목록이 갱신된다.
+    wait_for(&mut app, net_ready, "delete done");
+    assert!(!app.net.as_ref().unwrap().deleting);
+    wait_for(
+        &mut app,
+        |a| {
+            a.net
+                .as_ref()
+                .is_some_and(|st| st.entries.iter().all(|e| !e.name.ends_with(".txt")))
+        },
+        "refreshed remote list",
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 삭제 실패는 항목별 경로와 이유를 보존하고, 목록을 다시 읽은 뒤에도 창으로 보여 준다.
+#[cfg(unix)]
+#[test]
+fn multi_delete_failures_are_reported_after_the_list_refreshes() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_delfail_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    // 읽기 전용 폴더 안의 파일은 지울 수 없다 — 그 폴더 권한 때문에 remove 가 실패한다.
+    let ro = sshd.dir.join("ro");
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::write(ro.join("locked.txt"), b"x").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // ro 폴더로 들어가 locked.txt 를 지운다(권한 때문에 실패한다).
+    enter_remote_dir(&mut app, "ro");
+    select_remote(&mut app, "locked.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    // 목록을 다시 읽은 뒤 실패 목록이 창으로 뜬다.
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::Message(_)),
+        "delete failed report",
+    );
+    match &app.modal {
+        Modal::Message(st) => {
+            let body = st.lines.join("\n");
+            assert!(
+                body.contains("locked.txt"),
+                "실패한 항목 경로가 보인다: {body}"
+            );
+            assert!(body.contains(": "), "실패 이유가 함께 보인다: {body}");
+        }
+        _ => unreachable!(),
+    }
+    assert!(
+        app.net
+            .as_ref()
+            .is_some_and(|st| st.status.contains("could not be deleted")),
+        "상태줄 요약: {}",
+        net_status(&app)
+    );
+    assert!(
+        sshd.dir.join("ro/locked.txt").is_file(),
+        "지우지 못한 파일은 그대로"
+    );
+
+    // 창을 닫으면 목록으로 돌아온다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}

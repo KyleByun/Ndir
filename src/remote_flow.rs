@@ -245,6 +245,7 @@ impl App {
                 }
             }
             RemoteEvent::Listed { id, result } => {
+                let mut report: Option<Vec<String>> = None;
                 if let Some(st) = self.net.as_mut() {
                     let path = st
                         .pending
@@ -252,7 +253,16 @@ impl App {
                         .filter(|(pid, _)| *pid == id)
                         .map(|(_, p)| p.clone())
                         .unwrap_or_default();
-                    st.apply_list(id, &path, result.map_err(|e| e.to_string()));
+                    if st.apply_list(id, &path, result.map_err(|e| e.to_string())) {
+                        // 삭제 실패는 목록을 다시 읽은 뒤에 창으로 보여 준다(상태줄은 지워지므로).
+                        if let Some(lines) = st.delete_report.take() {
+                            st.status = format!("{} item(s) could not be deleted", lines.len());
+                            report = Some(lines);
+                        }
+                    }
+                }
+                if let Some(lines) = report {
+                    self.open_message("Delete failed", &lines.join("\n"));
                 }
             }
             RemoteEvent::Read(result) => {
@@ -277,12 +287,10 @@ impl App {
                     self.modal = Modal::View(crate::viewer::ViewState::from_bytes(&name, &bytes));
                 }
             }
+            RemoteEvent::Deleted(result) => {
+                self.finish_one_remote_delete(result);
+            }
             RemoteEvent::Op(result) => {
-                // 삭제는 여러 항목을 차례로 보내므로 큐로 처리한다.
-                if self.net.as_ref().is_some_and(|st| st.deleting) {
-                    self.finish_one_remote_delete(result);
-                    return;
-                }
                 let mut refresh: Option<String> = None;
                 if let Some(st) = self.net.as_mut() {
                     st.busy = false;
@@ -873,10 +881,12 @@ impl App {
         st.deleting = true;
         st.delete_total = paths.len();
         st.delete_failed.clear();
+        st.delete_report = None;
         st.delete_queue = paths;
         st.status = format!("Deleting {} item(s)…", st.delete_total);
         st.busy = true;
         let first = st.delete_queue.remove(0);
+        st.delete_current = Some(first.clone());
         if let Some(session) = self.remote.as_ref() {
             session.delete(&first);
         }
@@ -888,8 +898,11 @@ impl App {
         let mut refresh: Option<String> = None;
         if let Some(st) = self.net.as_mut() {
             if let Err(e) = result {
-                st.delete_failed.push(e.to_string());
+                // 어느 항목이 왜 실패했는지 남긴다(끝나면 창으로 보여 준다).
+                let path = st.delete_current.clone().unwrap_or_default();
+                st.delete_failed.push(format!("{path}: {e}"));
             }
+            st.delete_current = None;
             if st.delete_queue.is_empty() {
                 st.deleting = false;
                 st.busy = false;
@@ -898,19 +911,21 @@ impl App {
                 st.status = if failed == 0 {
                     format!("Deleted {total} item(s)")
                 } else {
-                    let last = st.delete_failed.last().cloned().unwrap_or_default();
                     format!(
-                        "Deleted {} item(s), {} failed: {}",
+                        "Deleted {} item(s), {} failed",
                         total.saturating_sub(failed),
-                        failed,
-                        last
+                        failed
                     )
                 };
+                if failed > 0 {
+                    st.delete_report = Some(st.delete_failed.clone());
+                }
                 refresh = Some(st.path.clone());
             } else {
                 let path = st.delete_queue.remove(0);
                 let left = st.delete_queue.len() + 1;
                 st.status = format!("Deleting… {left} left");
+                st.delete_current = Some(path.clone());
                 next = Some(path);
             }
         }

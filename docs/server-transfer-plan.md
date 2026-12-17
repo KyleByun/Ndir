@@ -548,3 +548,14 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 - 테스트: `ssh::local` 3개(`loopback_names_and_addresses_are_local`, `this_machines_name_is_local`, `foreign_addresses_and_unknown_names_are_not_local`), `local_server_is_refused_without_connecting`, `remote_pane_deletes_marked_items_not_the_cursor_item`, `move_upload_keeps_a_source_that_is_the_destination`, `move_download_keeps_a_source_that_is_the_destination`, `move_upload_keeps_the_source_folder_when_the_destination_cannot_be_created`, `move_download_keeps_the_remote_folder_when_the_local_destination_cannot_be_created`, `move_upload_cancel_keeps_the_source_folders`, `move_download_cancel_keeps_the_remote_folders`, `move_upload_keeps_a_source_through_a_symlink_alias`, `move_download_keeps_a_source_through_a_symlink_alias`(경로 별칭, unix).
 
 검증: `cargo test --locked` 283 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.
+
+## 32. C22 리뷰 지적 반영 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 다중 삭제 도중 새로고침하면 삭제 중 잠금이 풀림 | `key_net_pane` 에서 `st.deleting` 이면 Tab·비교 취소(Esc) 말고는 모든 원격 명령을 막는다(Alt-R 포함 — 목록 요청을 보내지 않는다). `apply_list` 는 `busy = deleting \|\| refresh_path.is_some() \|\| read_pending.is_some()` 로 계산해 삭제 중 목록 응답이 와도 잠금을 유지한다. 삭제 응답을 `RemoteEvent::Deleted` 로 분리해 `Op`(생성·이름 변경·새 파일)와 섞이지 않게 했다 |
+| 2 | 다중 삭제 실패 결과가 사라지고 실패 경로를 알 수 없음 | `delete_current` 로 지금 응답을 기다리는 경로를 기억해 실패를 `"경로: 이유"` 로 남기고, 큐가 끝나면 `delete_report` 에 보관한다. 목록 응답(`apply_list`) 뒤에 `delete_report` 를 꺼내 `Modal::Message("Delete failed")` 창으로 전부 보여 주고, 상태줄에는 `N item(s) could not be deleted` 를 남긴다 |
+
+- 테스트: `multi_delete_blocks_refresh_and_other_remote_commands`(삭제 중 Alt-R·Ctrl-C 무시, `apply_list` 뒤에도 busy 유지, 끝나면 잠금 해제·목록 갱신), `multi_delete_failures_are_reported_after_the_list_refreshes`(읽기 전용 폴더의 파일 삭제 실패 → 목록 갱신 뒤 `Delete failed` 창에 경로·이유, 상태줄 요약, Esc 로 목록 복귀, 파일은 그대로).
+
+검증: `cargo test --locked` 285 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.

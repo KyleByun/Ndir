@@ -1497,6 +1497,26 @@ impl App {
                 }
             }
         }
+        // Tab = 로컬 목록으로(원격 작업이 진행 중이어도 포커스만 옮긴다).
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.net = Some(st);
+            self.net_focus = false;
+            return;
+        }
+        // 여러 항목 삭제가 도는 동안은 다른 원격 명령을 모두 막는다 — 삭제 응답이 섞이지
+        // 않게. (비교 중이었다면 Esc 로 그것만 취소한다.)
+        if st.deleting {
+            if key.code == KeyCode::Esc && self.compare_job.is_some() {
+                self.net = Some(st);
+                self.cancel_compare_job();
+                if let Some(p) = self.net.as_mut() {
+                    p.status = "Deleting…".to_string();
+                }
+                return;
+            }
+            self.net = Some(st);
+            return;
+        }
         // Alt — Alt-R 다시 읽기(원격), Alt-N 로컬 목록으로. 다른 Alt 조합은 무시한다.
         if alt {
             if let KeyCode::Char(c) = key.code {
@@ -1513,12 +1533,6 @@ impl App {
                 }
             }
             self.net = Some(st);
-            return;
-        }
-        // Tab = 로컬 목록으로.
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.net = Some(st);
-            self.net_focus = false;
             return;
         }
         // 삭제 확인(y/n) — 표시한 항목이 있으면 그것들을 차례로 지운다.

@@ -46,8 +46,10 @@ pub enum RemoteEvent {
         id: u64,
         result: Result<Vec<RemoteEntry>, SshError>,
     },
-    /// 생성·이름 변경·삭제 결과(성공 시 한 줄 설명).
+    /// 생성·이름 변경·새 파일 결과(성공 시 한 줄 설명).
     Op(Result<String, SshError>),
+    /// Delete 명령 결과 — 다른 작업(Op)과 구분한다(여러 항목 삭제 큐가 섞이지 않게).
+    Deleted(Result<String, SshError>),
     /// ReadFile 결과 — 보기 상한을 넘으면 오류.
     Read(Result<Vec<u8>, SshError>),
 }
@@ -177,7 +179,7 @@ fn worker(auth: UploadAuth, crx: Receiver<RemoteCmd>, etx: Sender<RemoteEvent>) 
                 let result = conn
                     .block_on(delete_tree(&sftp, &path))
                     .map(|_| format!("Deleted {}", super::remote_name(&path)));
-                let _ = etx.send(RemoteEvent::Op(result));
+                let _ = etx.send(RemoteEvent::Deleted(result));
             }
             RemoteCmd::CreateFile { path } => {
                 let result = conn

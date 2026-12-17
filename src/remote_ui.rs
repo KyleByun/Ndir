@@ -940,9 +940,13 @@ pub struct RemotePaneState {
     pub deleting: bool,
     /// 아직 서버로 보내지 않은 삭제 경로들(앞이 다음 차례).
     pub delete_queue: Vec<String>,
-    /// 이번 삭제의 전체 수와 실패 이유들(끝나면 상태줄 요약에 쓴다).
+    /// 지금 서버 응답을 기다리는 삭제 경로.
+    pub delete_current: Option<String>,
+    /// 이번 삭제의 전체 수와 실패 항목("경로: 이유").
     pub delete_total: usize,
     pub delete_failed: Vec<String>,
+    /// 삭제 실패 목록 — 목록을 다시 읽은 뒤 창으로 보여 준다(한 번 보여 주면 비운다).
+    pub delete_report: Option<Vec<String>>,
     /// 목록 응답을 기다리는 요청(요청 번호, 경로).
     pub pending: Option<(u64, String)>,
     /// 작업이 끝나면 다시 읽을 폴더.
@@ -976,8 +980,10 @@ impl RemotePaneState {
             confirm: None,
             deleting: false,
             delete_queue: Vec::new(),
+            delete_current: None,
             delete_total: 0,
             delete_failed: Vec::new(),
+            delete_report: None,
             pending: None,
             refresh_path: None,
             read_pending: None,
@@ -1209,7 +1215,8 @@ impl RemotePaneState {
             return false;
         }
         self.pending = None;
-        self.busy = false;
+        // 다른 작업(삭제 큐·읽기·새로 고침)이 남아 있으면 잠금을 유지한다.
+        self.busy = self.deleting || self.refresh_path.is_some() || self.read_pending.is_some();
         match result {
             Ok(entries) => {
                 let new_path = crate::ssh::normalize_remote(path);
