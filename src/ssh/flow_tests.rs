@@ -3891,3 +3891,194 @@ fn alt_p_file_compare_can_pick_a_file_in_another_folder() {
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
+
+/// 파일 고르기 창 — 이름(알파벳) 순으로 정렬되고, 첫 글자를 누르면 그 글자로 점프하며
+/// 같은 글자를 또 누르면 다음 파일로 넘어간다. `.` 로 숨김 파일을 보이거나 숨긴다.
+#[test]
+fn file_pick_lists_in_name_order_and_jumps_by_letter() {
+    let local = std::env::temp_dir().join(format!("ndir_picksort_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(local.join("sub")).unwrap();
+    std::fs::write(local.join("zebra.txt"), b"z").unwrap();
+    std::fs::write(local.join("Apple.txt"), b"a").unwrap();
+    std::fs::write(local.join("middle.txt"), b"m").unwrap();
+    std::fs::write(local.join("alpha.txt"), b"a2").unwrap();
+    std::fs::write(local.join(".env"), b"e").unwrap();
+    std::fs::write(local.join("source.txt"), b"s").unwrap();
+    std::fs::write(local.join("sub/inner.txt"), b"i").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(local.clone()));
+    app.refresh();
+    // 숨김 표시를 켠 상태(메인 목록과 같은 설정을 따른다).
+    app.cfg.show_hidden = true;
+
+    select(&mut app, "source.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    // NCD 에서 현재 폴더를 Enter 로 고른다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    let names = |app: &App| -> Vec<String> {
+        match &app.modal {
+            Modal::LocalFilePick(st) => st.visible().iter().map(|(n, _, _)| n.clone()).collect(),
+            other => panic!("파일 고르기 창이어야 한다: {}", modal_name(other)),
+        }
+    };
+    assert_eq!(
+        names(&app),
+        vec![".env", "alpha.txt", "Apple.txt", "middle.txt", "zebra.txt"],
+        "이름 순(대소문자 무시: alpha < Apple) — 자기 자신(source.txt)·폴더는 빠진다"
+    );
+
+    // 첫 글자 `m` → middle.txt 로 점프.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('m'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    let sel_name = |app: &App| -> String {
+        match &app.modal {
+            Modal::LocalFilePick(st) => st.visible()[st.sel].0.clone(),
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(sel_name(&app), "middle.txt", "m 으로 점프");
+    // `a` → alpha.txt (정렬 순 첫 a).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('a'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(sel_name(&app), "alpha.txt", "a 로 점프");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('a'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(
+        sel_name(&app),
+        "Apple.txt",
+        "같은 글자를 또 누르면 다음 파일"
+    );
+    // `A`(대문자)도 같은 글자로 본다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('A'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(sel_name(&app), "alpha.txt", "대문자도 같은 글자로 점프");
+
+    // `.` — 숨김 파일 숨기기/보이기.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('.'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(
+        names(&app),
+        vec!["alpha.txt", "Apple.txt", "middle.txt", "zebra.txt"],
+        "숨김 파일 숨김"
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('.'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(names(&app).contains(&".env".to_string()), "다시 보임");
+
+    // 숨김 표시를 끈 상태로 열면 처음부터 숨김 파일이 빠진다.
+    app.cfg.show_hidden = false;
+    app.modal = Modal::None;
+    select(&mut app, "source.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(
+        names(&app),
+        vec!["alpha.txt", "Apple.txt", "middle.txt", "zebra.txt"],
+        "숨김 표시 꺼짐 → 숨김 파일은 처음부터 빠진다"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 숨김 파일만 있는 폴더에서도 `.` 로 숨김 파일을 보이게 해 고를 수 있다.
+#[test]
+fn file_pick_can_show_hidden_files_in_a_hidden_only_folder() {
+    let local = std::env::temp_dir().join(format!("ndir_pickhidden_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(local.join("hid")).unwrap();
+    std::fs::write(local.join("source.txt"), b"s").unwrap();
+    std::fs::write(local.join("hid/.env"), b"env").unwrap();
+    std::fs::write(local.join("hid/.secret"), b"sec").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(local.clone()));
+    app.cfg.show_hidden = false;
+    app.refresh();
+    select(&mut app, "source.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    // NCD 트리에서 hid 폴더를 골라 Enter.
+    if let Modal::ChooseDir(st) = &mut app.modal {
+        let rows = st.tree.visible();
+        if let Some(pos) = rows.iter().position(|r| r.path.ends_with("hid")) {
+            st.tree.sel = pos;
+        }
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::LocalFilePick(st) => {
+            assert!(st.visible().is_empty(), "처음엔 숨김 파일이 안 보인다");
+            assert!(st.items.len() == 2, "숨김 파일은 목록에 있다");
+        }
+        other => panic!("파일 고르기 창: {}", modal_name(other)),
+    }
+    // `.` 로 보이게 하면 고를 수 있다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('.'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(
+        match &app.modal {
+            Modal::LocalFilePick(st) => st.visible().len(),
+            _ => 0,
+        },
+        2,
+        "숨김 파일 둘이 보인다"
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::FileDiff(st) => {
+            assert_eq!(st.left_title, "source.txt");
+            assert_eq!(st.right_title, ".env");
+        }
+        other => panic!("차이 화면: {}", modal_name(other)),
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}

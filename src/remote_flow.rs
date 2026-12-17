@@ -1119,7 +1119,9 @@ impl App {
 
     /// Alt-P 파일 비교 — 고른 폴더의 파일 목록에서 비교할 파일을 고르게 한다.
     pub fn open_file_compare_pick(&mut self, source: &std::path::Path, folder: &std::path::Path) {
-        let items: Vec<(String, PathBuf, u64)> = match crate::fsutil::scan_dir(folder, false) {
+        // 숨김 파일도 받아 두고, 보일지는 목록의 숨김 표시 설정을 따르며 창에서 `.` 로
+        // 뒤집을 수 있다(숨김 파일만 있는 폴더에서도 고를 수 있게).
+        let items: Vec<(String, PathBuf, u64)> = match crate::fsutil::scan_dir(folder, true) {
             Ok(list) => list
                 .into_iter()
                 .filter(|ent| !ent.is_parent && !ent.is_dir && ent.path != source)
@@ -1134,6 +1136,13 @@ impl App {
             self.status = format!("No files to compare in {}", folder.display());
             return;
         }
+        // 파일 고르기 창은 늘 **이름(알파벳) 순** — 정렬·표시 설정과 무관하게 찾기 쉽게.
+        let mut items = items;
+        items.sort_by(|a, b| {
+            a.0.to_lowercase()
+                .cmp(&b.0.to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
         let source_name = source
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -1144,6 +1153,11 @@ impl App {
             items,
             folder: folder.to_path_buf(),
             sel: 0,
+            show_hidden: self.cfg.show_hidden,
+            // 원본 파일이 왼쪽 절반에 있으면 창을 오른쪽에, 오른쪽 절반이면 왼쪽에 띄운다.
+            on_right: self.cursor_in_left_half(),
+            page: 10,
+            last_jump: None,
         });
     }
 

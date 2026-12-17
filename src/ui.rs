@@ -719,6 +719,37 @@ fn mnemonic_pos(label: &str, key: &str) -> Option<(usize, char)> {
         .find(|(_, c)| c.eq_ignore_ascii_case(&k))
 }
 
+/// 왼쪽 액션 목록을 위해 오른쪽 힌트가 남겨 둘 최소 폭(글자 수).
+const MIN_ACTION_W: u16 = 16;
+
+/// 화면 폭에 맞는 오른쪽 힌트 목록 — **첫 힌트(`Alt-P Compare`)를 우선**하고,
+/// 왼쪽 액션 목록 몫(`MIN_ACTION_W`)을 남긴 채 들어가는 만큼만 고른다.
+///
+/// 아주 좁은 화면에서도 `Alt-P Compare` 는 (그것 하나라도 들어가면) 보인다.
+fn action_hints_fitting(
+    width: u16,
+    hints: &[(ActionHit, &'static str, &'static str)],
+) -> Vec<(ActionHit, &'static str, &'static str)> {
+    let mut out: Vec<(ActionHit, &'static str, &'static str)> = Vec::new();
+    let mut used = 0u16;
+    for &(hit, key, label) in hints {
+        let w = format!(" {key} {label} ").width() as u16;
+        if out.is_empty() {
+            if w <= width {
+                out.push((hit, key, label));
+                used = w;
+            }
+            continue;
+        }
+        if used + w + MIN_ACTION_W > width {
+            break;
+        }
+        out.push((hit, key, label));
+        used += w;
+    }
+    out
+}
+
 fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     let t = &app.cfg.theme;
     let bg = color(t.action_bg);
@@ -767,13 +798,14 @@ fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         (ActionHit::Qcd, qcd.0, qcd.1),
         (ActionHit::Menu, menu.0, menu.1),
     ];
-    let hint_text = hints
+    // 화면이 좁으면 모든 힌트를 넣을 수 없다 — `Alt-P Compare` 가 언제나 첫째로 들어가고,
+    // 왼쪽 액션 목록 몫(최소 `MIN_ACTION_W`)을 남긴 채 들어가는 힌트만 그린다.
+    let hints = action_hints_fitting(area.width, &hints);
+    let hint_w: u16 = hints
         .iter()
-        .map(|(_, key, label)| format!(" {key} {label} "))
-        .collect::<String>();
-    let hint_w = hint_text.width() as u16;
-    let show_hints = area.width >= 70;
-    let limit = if show_hints {
+        .map(|(_, key, label)| format!(" {key} {label} ").width() as u16)
+        .sum();
+    let limit = if hint_w > 0 {
         end.saturating_sub(hint_w)
     } else {
         end
@@ -808,7 +840,7 @@ fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         app.hits.actions.push((Rect::new(x, area.y, w, 1), *hit));
         x += w;
     }
-    if show_hints {
+    if hint_w > 0 {
         // 오른쪽 힌트도 키 부분만 강조한다(F10/F11/F12 등 — Ctrl 과 무관하므로 항상 노란색).
         let hint_key_style = Style::default()
             .bg(bg)
@@ -904,6 +936,34 @@ mod tests {
         (0..width)
             .map(|x| (buf[(x, y)].symbol().to_string(), buf[(x, y)].fg))
             .collect()
+    }
+
+    /// 좁은 화면(70열 미만)에서도 `Alt-P Compare` 가 하단 바에 보이고 클릭할 수 있다.
+    #[test]
+    fn alt_p_compare_hint_survives_narrow_terminals() {
+        for width in [69u16, 60, 50, 40, 30, 20, 16] {
+            let row = action_bar(width, 12, false);
+            let text: String = row.iter().map(|(s, _)| s.as_str()).collect();
+            assert!(
+                text.contains("Alt-P Compare"),
+                "{width}열에서도 Alt-P Compare 가 보인다: {text:?}"
+            );
+        }
+        // 클릭 영역도 남아 있다.
+        let dir = std::env::temp_dir().join("ndir_action_hits_narrow");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = App::new(Config::default(), Some(dir));
+        let backend = TestBackend::new(69, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        assert!(
+            app.hits
+                .actions
+                .iter()
+                .any(|(_, h)| *h == ActionHit::Compare),
+            "69열에서도 Compare 클릭 영역: {:?}",
+            app.hits.actions
+        );
     }
 
     /// 마퀴: 0.3초마다 한 칸, 끝에서 잠깐 멈췄다가 되돌아온다.

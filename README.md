@@ -483,8 +483,14 @@ Register a server once, then copy files or folders to it over SFTP.
   **both cases start with the NCD folder picker**: on a folder, pick the folder to compare
   with and press `Enter` (`Compare Folder`) — the two folders are compared; on a file, the
   picker opens as `Compare <name> — pick folder` — move into a folder, press `Enter` to
-  open it, its files are listed (`Compare <name> with — <folder>`), pick a file and press
-  `Enter` to compare (the source file itself is not listed). A file–file compare opens
+  open it, and the file list opens as a **tall window against one side of the screen**:
+  the **right** half when the source file sits in the left half of the list (left half when
+  it sits in the right half), so the list you came from is not covered. The file list is
+  sorted **by name (alphabetical, case-insensitive)**, shows the size, jumps to the matching
+  file when you type its first letter (typing the same letter again moves on to the next
+  match), and `.` toggles hidden files (it starts with the main list's hidden setting, so
+  even a folder with only dot-files can be used). The source file itself is not listed.
+  `Enter` compares the picked file. A file–file compare opens
   a **side-by-side diff view** (left = local, right = the other file; different lines are
   highlighted in red, the current hunk in orange, lines present on one side only are
   hatched; `F3` jumps to the next difference, `F4` to the previous one, `Up/Down/PgUp/PgDn`
@@ -1052,7 +1058,12 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   `Enter` 를 누르면(`Compare Folder`) 두 폴더를 바로 비교하고, 파일이면 `Compare <이름> —
   pick folder` 창에서 폴더로 들어가 `Enter` 로 열면 그 폴더의 파일 목록(`Compare <이름>
   with — <폴더>`)이 나오고 파일을 골라 `Enter` 를 누르면 비교합니다(원래 파일 자신은 목록에
-  없음). 파일 비교는 **좌우 분할 차이 화면**으로 열립니다(왼쪽 = 로컬, 오른쪽 = 비교 대상; 다른 줄은 빨간 배경, 지금
+  없음). 그 파일 목록 창은 **화면 한쪽에 세로로 크게** 뜹니다 — 원본 파일이 목록의 왼쪽
+  절반(앞쪽 열)에 있으면 **오른쪽**에, 오른쪽 절반에 있으면 **왼쪽**에 붙어 원래 목록을 가리지
+  않습니다. 목록은 **이름(알파벳, 대소문자 무시) 순**으로 정렬하고 크기를 함께 보여 주며, 첫
+  글자를 누르면 그 글자로 시작하는 파일로 점프하고(같은 글자를 또 누르면 다음 파일), `.` 로
+  숨김 파일을 보이거나 숨길 수 있습니다(처음엔 메인 목록의 숨김 설정을 따르므로 숨김 파일만
+  있는 폴더도 고를 수 있음). 파일 비교는 **좌우 분할 차이 화면**으로 열립니다(왼쪽 = 로컬, 오른쪽 = 비교 대상; 다른 줄은 빨간 배경, 지금
   묶음은 주황 배경, 한쪽에만 있는 줄은 빗금; `F3` 다음 차이, `F4` 이전 차이,
   `Up/Down/PgUp/PgDn` 스크롤, `Esc` 닫기). 줄은 줄 끝까지 바이트 그대로 견줍니다 — 마지막
   개행이 없으면 `∎`, CRLF 줄은 `␍`, 잘못된 UTF-8 바이트는 `\xNN` 으로 보여 주므로

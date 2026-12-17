@@ -1274,31 +1274,28 @@ impl App {
         mut st: crate::app::LocalFilePickState,
         key: KeyEvent,
     ) -> Option<Modal> {
-        let last = st.items.len().saturating_sub(1);
+        let last = st.visible().len().saturating_sub(1);
+        let page = st.page.max(1);
         match key.code {
             KeyCode::Esc => return None,
-            KeyCode::Up => st.sel = if st.sel == 0 { last } else { st.sel - 1 },
-            KeyCode::Down => st.sel = if st.sel >= last { 0 } else { st.sel + 1 },
+            KeyCode::Up => st.move_sel(-1),
+            KeyCode::Down => st.move_sel(1),
             KeyCode::Home => st.sel = 0,
             KeyCode::End => st.sel = last,
-            KeyCode::PageUp => st.sel = st.sel.saturating_sub(10),
-            KeyCode::PageDown => st.sel = (st.sel + 10).min(last),
+            KeyCode::PageUp => st.sel = st.sel.saturating_sub(page),
+            KeyCode::PageDown => st.sel = (st.sel + page).min(last),
+            // `.` 숨김 파일 보기 토글(메인 목록과 같은 규칙).
+            KeyCode::Char('.') => st.toggle_hidden(),
             KeyCode::Enter => {
-                if let Some((_, path, _)) = st.items.get(st.sel).cloned() {
+                let chosen = st.visible().get(st.sel).map(|(_, p, _)| p.clone());
+                if let Some(path) = chosen {
                     self.begin_local_file_diff(&st.source_path, &path);
                     return None;
                 }
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 // 글자를 누르면 그 글자로 시작하는 파일로 커서를 옮긴다.
-                let lower = c.to_lowercase().next().unwrap_or(c);
-                if let Some(pos) = st
-                    .items
-                    .iter()
-                    .position(|(n, _, _)| n.to_lowercase().starts_with(lower))
-                {
-                    st.sel = pos;
-                }
+                st.jump_letter(c);
             }
             _ => {}
         }

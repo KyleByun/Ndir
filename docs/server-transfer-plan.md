@@ -706,3 +706,30 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   현재 폴더 Enter → 파일 목록 → b.txt → 차이 화면; 폴더 → NCD → dirB → 폴더 비교),
   `alt_p_file_compare_can_pick_a_file_in_another_folder`(NCD 에서 sub 폴더를 열어 그 폴더의
   other.txt 와 비교).
+
+## 40. C30 리뷰 수정 + 파일 고르기 창 크기·위치·정렬 (2026-12-17)
+
+- **C30 리뷰 #1 (숨김 파일을 고를 수 없음)** — `open_file_compare_pick` 이
+  `fsutil::scan_dir(folder, true)` 로 숨김 파일까지 담고, `LocalFilePickState.show_hidden`
+  (처음엔 `cfg.show_hidden` 을 따름)으로 보일지 정한다. 창에서 `.` 로 뒤집고, 보이는 파일이
+  없으면 `(no visible files — press . to show hidden files)` 안내. 숨김 파일만 있는 폴더에서도
+  고를 수 있다.
+- **C30 리뷰 #2 (70열 미만에서 `Alt-P Compare` 사라짐)** — `ui.rs::action_hints_fitting`:
+  첫 힌트(`Alt-P Compare`)를 우선으로, 왼쪽 액션 목록 몫(`MIN_ACTION_W = 16`)을 남긴 채
+  들어가는 힌트만 그린다. 아주 좁은 화면에서도 `Alt-P Compare` 와 클릭 영역이 남는다.
+- **파일 고르기 창 크기·위치** — `draw_local_file_pick` 이 `side_popup_rect` 로 화면 한쪽에
+  세로로 크게(폭 45%, 높이는 화면 − 2줄) 띄운다. **원본 파일이 왼쪽 절반이면 오른쪽, 오른쪽
+  절반이면 왼쪽**(`App::cursor_in_left_half()` — 열 번호로 판단, 2열은 첫 열, 3열은 첫 열만,
+  4열은 앞 두 열). 목록은 이름·크기 두 칸, 선택 행 강조, 숨김 파일은 흐린 색, 안내 줄에
+  `N/M  Up/Down Enter compare  . hidden  Esc cancel`.
+- **이름 순 정렬 + 첫 글자 점프** — `open_file_compare_pick` 이 이름(소문자) 순으로 정렬.
+  `LocalFilePickState::jump_letter` 는 같은 글자를 또 누르면 다음 파일로 넘어간다(대소문자 무시,
+  순환). PageUp/PageDown 은 `page`(그린 본문 높이)만큼, Home/End 는 처음/끝.
+- 테스트: `ui::tests::alt_p_compare_hint_survives_narrow_terminals`(69·60·50·40·30·20·16열에서
+  힌트 텍스트·69열 클릭 영역), `ui_dialogs::c26_ui_tests::
+  file_pick_window_opens_on_the_opposite_side_and_is_tall`(좌→우/우→좌, 제목 줄 위쪽·안내 줄
+  아래쪽, 60열에서 이름·크기 보임), `app::tests::cursor_in_left_half_follows_the_column`
+  (2/3/4열), `ssh::flow_tests::file_pick_lists_in_name_order_and_jumps_by_letter`(정렬·m/a
+  점프·같은 글자 다음 파일·대소문자·`.` 토글·숨김 설정 반영),
+  `file_pick_can_show_hidden_files_in_a_hidden_only_folder`(숨김 파일만 있는 폴더에서 `.` 로
+  보이게 해 비교).

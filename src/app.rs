@@ -322,11 +322,79 @@ pub struct LocalFilePickState {
     /// 비교를 시작한 파일(왼쪽).
     pub source_name: String,
     pub source_path: PathBuf,
-    /// 고른 폴더의 파일들(이름, 경로, 크기).
+    /// 고른 폴더의 파일들(이름, 경로, 크기 — 숨김 파일 포함).
     pub items: Vec<(String, PathBuf, u64)>,
     /// 목록을 보여 주는 폴더(제목에 쓴다).
     pub folder: PathBuf,
+    /// 보이는 목록에서의 선택 위치.
     pub sel: usize,
+    /// 숨김 파일도 보여 줄지(처음엔 메인 목록의 숨김 표시 설정을 따른다).
+    pub show_hidden: bool,
+    /// 원본 파일이 목록 왼쪽 절반에 있었는지 — 그렇다면 창을 오른쪽에 띄운다.
+    pub on_right: bool,
+    /// 마지막으로 그린 목록 높이(PageUp/PageDown 이동에 쓴다).
+    pub page: usize,
+    /// 마지막 글자 점프(글자, 위치) — 같은 글자를 또 누르면 다음 파일로 넘어간다.
+    pub last_jump: Option<(char, usize)>,
+}
+
+impl LocalFilePickState {
+    /// 지금 보이는 항목(숨김 설정에 따라).
+    pub fn visible(&self) -> Vec<&(String, PathBuf, u64)> {
+        self.items
+            .iter()
+            .filter(|(name, _, _)| self.show_hidden || !name.starts_with('.'))
+            .collect()
+    }
+
+    /// 선택을 보이는 항목 범위 안으로 맞춘다.
+    pub fn clamp_sel(&mut self) {
+        let n = self.visible().len();
+        self.sel = self.sel.min(n.saturating_sub(1));
+    }
+
+    /// 위/아래 이동(끝에서 반대 끝으로 돈다).
+    pub fn move_sel(&mut self, delta: i32) {
+        let n = self.visible().len();
+        if n == 0 {
+            self.sel = 0;
+            return;
+        }
+        let next = self.sel as i32 + delta;
+        self.sel = next.rem_euclid(n as i32) as usize;
+    }
+
+    /// 숨김 표시를 뒤집고 선택을 범위 안으로 맞춘다.
+    pub fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.clamp_sel();
+    }
+
+    /// 그 글자로 시작하는 파일로 커서를 옮긴다 — 같은 글자를 또 누르면 다음 파일로 간다.
+    pub fn jump_letter(&mut self, c: char) {
+        let lower = c.to_lowercase().next().unwrap_or(c);
+        let visible = self.visible();
+        let n = visible.len();
+        if n == 0 {
+            return;
+        }
+        let start = match self.last_jump {
+            Some((prev, idx)) if prev == lower => (idx + 1) % n,
+            _ => self.sel,
+        };
+        let mut found = None;
+        for k in 0..n {
+            let idx = (start + k) % n;
+            if visible[idx].0.to_lowercase().starts_with(lower) {
+                found = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = found {
+            self.sel = idx;
+            self.last_jump = Some((lower, idx));
+        }
+    }
 }
 
 pub struct HelpState {
@@ -673,6 +741,17 @@ impl App {
 
     pub fn capacity(&self) -> usize {
         self.rows() * self.cols()
+    }
+
+    /// 지금 커서가 목록의 왼쪽 절반(앞쪽 열)에 있는지 — 고르기 창을 반대쪽에 띄우는 데 쓴다.
+    ///
+    /// 열 가운데가 화면 중앙보다 왼쪽이면 왼쪽 절반이다(2열이면 첫 열, 3열이면 첫 열만).
+    pub fn cursor_in_left_half(&self) -> bool {
+        let cols = self.cols().max(1);
+        let rows = self.rows().max(1);
+        let cap = rows * cols;
+        let col = (self.sel % cap) / rows;
+        col * 2 + 1 < cols
     }
 
     pub fn move_sel(&mut self, delta: i32) {
@@ -1670,6 +1749,45 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 커서가 왼쪽 절반(앞쪽 열)에 있는지 — 고르기 창을 반대쪽에 띄우는 판단.
+    #[test]
+    fn cursor_in_left_half_follows_the_column() {
+        let dir = std::env::temp_dir().join(format!("ndir_lefthalf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.cfg.columns = 2;
+        app.refresh();
+        app.hits.list_height = 7; // 한 열에 7행
+        app.sel = 0;
+        assert!(app.cursor_in_left_half(), "2열 첫 열은 왼쪽 절반");
+        app.sel = 6;
+        assert!(app.cursor_in_left_half());
+        app.sel = 7;
+        assert!(!app.cursor_in_left_half(), "2열 둘째 열은 오른쪽 절반");
+        // 3열: 첫 열만 왼쪽 절반(가운데 열은 화면 중앙부터 시작).
+        app.cfg.columns = 3;
+        app.sel = 0;
+        assert!(app.cursor_in_left_half());
+        app.sel = 7;
+        assert!(
+            !app.cursor_in_left_half(),
+            "3열 가운데 열은 왼쪽 절반이 아니다"
+        );
+        // 4열: 앞 두 열이 왼쪽 절반.
+        app.cfg.columns = 4;
+        app.sel = 0;
+        assert!(app.cursor_in_left_half());
+        app.sel = 7;
+        assert!(app.cursor_in_left_half(), "4열 둘째 열은 왼쪽 절반");
+        app.sel = 14;
+        assert!(!app.cursor_in_left_half(), "4열 셋째 열은 오른쪽 절반");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn demo_app(tag: &str) -> App {
         let dir = std::env::temp_dir().join(format!("ndir_app_{tag}_{}", std::process::id()));

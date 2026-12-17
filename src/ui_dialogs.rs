@@ -293,8 +293,8 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_filediff(app, frame, area, &st);
             app.modal = Modal::FileDiff(st);
         }
-        Modal::LocalFilePick(st) => {
-            draw_local_file_pick(app, frame, area, &st);
+        Modal::LocalFilePick(mut st) => {
+            draw_local_file_pick(app, frame, area, &mut st);
             app.modal = Modal::LocalFilePick(st);
         }
         Modal::Menu(st) => {
@@ -1735,14 +1735,34 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
 }
 
 /// Alt-P(네트워크 창 닫힘) 파일 비교 — 비교할 다른 파일을 고르는 창.
+/// 화면 한쪽에 붙는 고르기 창 — 세로는 가운데, 가로는 왼쪽 또는 오른쪽 가장자리에 붙인다.
+fn side_popup_rect(area: Rect, w: u16, h: u16, on_right: bool) -> Rect {
+    let w = w.max(2).min(area.width);
+    let h = h.max(2).min(area.height);
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let x = if on_right {
+        area.x + area.width.saturating_sub(w)
+    } else {
+        area.x
+    };
+    Rect::new(x, y, w, h)
+}
+
+/// Alt-P(네트워크 창 닫힘) 파일 비교 — 고른 폴더의 파일에서 비교 대상을 고른다.
+///
+/// 창은 **원본 파일의 반대쪽 절반**에 세로로 크게 띄운다(원본이 왼쪽 열에 있으면 오른쪽,
+/// 오른쪽 열에 있으면 왼쪽) — 비교할 파일을 고르는 동안 목록이 가리지 않는다.
 fn draw_local_file_pick(
     app: &App,
     frame: &mut Frame,
     area: Rect,
-    st: &crate::app::LocalFilePickState,
+    st: &mut crate::app::LocalFilePickState,
 ) {
-    let rows = st.items.len().clamp(3, 16) as u16;
-    let rect = popup_rect(area, 66.min(area.width), (rows + 3).min(area.height));
+    let w = (area.width as usize * 45 / 100)
+        .max(44)
+        .min(area.width as usize) as u16;
+    let h = area.height.saturating_sub(2).max(8).min(area.height);
+    let rect = side_popup_rect(area, w, h, st.on_right);
     clear_padded(frame, app, rect);
     let title = format!(
         "Compare {} with — {}",
@@ -1766,34 +1786,56 @@ fn draw_local_file_pick(
         return;
     }
     let body_h = (inner.height as usize).saturating_sub(1).max(1);
+    st.page = body_h;
+    st.clamp_sel();
+    let visible = st.visible();
+    // 선택이 화면 밖으로 나가지 않게 스크롤을 맞춘다.
     let off = st.sel.saturating_sub(body_h.saturating_sub(1));
     let mut lines = Vec::new();
-    for (i, (name, _, size)) in st.items.iter().enumerate().skip(off).take(body_h) {
+    if visible.is_empty() {
+        // 보이는 파일이 없다 — 숨김 파일만 있는 폴더면 `.` 로 보이게 할 수 있다.
+        let text = if st.show_hidden {
+            " (no files)".to_string()
+        } else {
+            " (no visible files — press . to show hidden files)".to_string()
+        };
+        lines.push(Line::from(Span::styled(
+            trunc(&text, inner.width as usize),
+            Style::default().fg(Color::Gray),
+        )));
+    }
+    let width = inner.width as usize;
+    for (i, (name, _, size)) in visible.iter().enumerate().skip(off).take(body_h) {
         let selected = i == st.sel;
         let size_text = crate::fsutil::size_with_unit(*size);
-        let w = inner.width as usize;
-        let tail_w = size_text.width();
-        let name_w = w.saturating_sub(tail_w + 4);
-        let text = format!(
-            " {} {}{} ",
-            pad_name(&trunc(name, name_w), name_w),
-            " ".repeat(4),
-            size_text
+        let tail = format!(" {} ", size_text);
+        let tail_w = tail.width();
+        let name_w = width.saturating_sub(tail_w + 1).max(1);
+        let line_text = pad_name(
+            &format!(" {}{}", pad_name(&trunc(name, name_w), name_w), tail),
+            width,
         );
         let style = if selected {
             sel_style(app)
+        } else if name.starts_with('.') {
+            Style::default().fg(color(app.cfg.theme.hidden))
         } else {
             popup_style(app)
         };
-        lines.push(Line::from(Span::styled(text, style)));
+        lines.push(Line::from(Span::styled(line_text, style)));
     }
-    frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+    );
+    let hint = format!(
+        " {}/{}   Up/Down Enter compare  . hidden  Esc cancel",
+        if visible.is_empty() { 0 } else { st.sel + 1 },
+        visible.len()
+    );
     frame.render_widget(
         Paragraph::new(Span::styled(
-            trunc(
-                "Up/Down Enter compare  Esc cancel  (another folder: Esc then Alt-P again)",
-                inner.width as usize,
-            ),
+            trunc(&hint, width),
             Style::default().fg(Color::Gray),
         ))
         .style(popup_style(app)),
@@ -2313,7 +2355,8 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-C copies the focused pane's selection to the other pane (upload / download)"
             .to_string(),
         "  Alt-P compare (bottom bar: Alt-P Compare): net window open -> pick the other side;".to_string(),
-        "  net window closed -> NCD opens: pick a folder (folder: compare it; file: open it, then pick a file)".to_string(),
+        "  net window closed -> NCD opens: pick a folder (folder: compare it; file: open it)".to_string(),
+        "  File pick: one-side tall window (opposite half), name order, first letter jumps, . hidden".to_string(),
         "  File compare: side-by-side diff (line endings/bytes exact; tab=\\t, backslash=\\\\), F3/F4".to_string(),
         "  Limited compare: grey ? rows are uncertain, yellow \"comparison limited\" line above the footer".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
@@ -4595,6 +4638,76 @@ mod c26_ui_tests {
             "다른 줄은 배경으로 강조된다: {:?}",
             cell.bg
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 파일 고르기 창 — 원본 파일이 왼쪽 절반에 있으면 **오른쪽**에, 오른쪽 절반에 있으면
+    /// **왼쪽**에 열리고, 세로로는 화면 끝까지 크게 쓴다(작은 팝업이 아니다).
+    #[test]
+    fn file_pick_window_opens_on_the_opposite_side_and_is_tall() {
+        let dir = std::env::temp_dir().join(format!("ndir_pickpos_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let make = |on_right: bool| crate::app::LocalFilePickState {
+            source_name: "a.txt".to_string(),
+            source_path: dir.join("a.txt"),
+            items: vec![
+                ("b.txt".to_string(), dir.join("b.txt"), 1),
+                ("c.txt".to_string(), dir.join("c.txt"), 2048),
+            ],
+            folder: dir.clone(),
+            sel: 0,
+            show_hidden: false,
+            on_right,
+            page: 10,
+            last_jump: None,
+        };
+
+        // 원본이 왼쪽 절반 → 창은 오른쪽 절반에.
+        app.modal = Modal::LocalFilePick(make(true));
+        let rows = draw_to_rows(&mut app, 120, 30);
+        let title_row = rows
+            .iter()
+            .position(|r| r.contains("Compare a.txt with"))
+            .expect("제목 줄");
+        let col = rows[title_row].find("Compare a.txt with").unwrap();
+        assert!(col >= 60, "오른쪽 절반에서 시작해야 한다: col={col}");
+        assert!(title_row <= 3, "위쪽에서 시작(세로로 큼): y={title_row}");
+        let footer_row = rows
+            .iter()
+            .position(|r| r.contains("Esc cancel"))
+            .expect("안내 줄");
+        assert!(
+            footer_row >= rows.len() - 4,
+            "아래쪽까지 크게 쓴다: y={footer_row} / {}",
+            rows.len()
+        );
+        let text = rows.join("\n");
+        assert!(
+            text.contains("b.txt") && text.contains("2.0K"),
+            "파일과 크기: {text}"
+        );
+
+        // 원본이 오른쪽 절반 → 창은 왼쪽 절반에.
+        app.modal = Modal::LocalFilePick(make(false));
+        let rows = draw_to_rows(&mut app, 120, 30);
+        let title_row = rows
+            .iter()
+            .position(|r| r.contains("Compare a.txt with"))
+            .expect("제목 줄");
+        let col = rows[title_row].find("Compare a.txt with").unwrap();
+        assert!(col < 60, "왼쪽 절반에서 시작해야 한다: col={col}");
+
+        // 좁은 화면(60열)에서도 창이 화면을 넘지 않고 파일 이름·크기가 다 보인다.
+        app.modal = Modal::LocalFilePick(make(true));
+        let rows = draw_to_rows(&mut app, 60, 20);
+        let text = rows.join("\n");
+        assert!(text.contains("b.txt"), "파일 이름: {text}");
+        assert!(text.contains("2.0K"), "크기 칸(잘리지 않음): {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
