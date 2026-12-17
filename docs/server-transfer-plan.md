@@ -491,3 +491,12 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 | 1 | Ctrl-P 로 짝을 고르는 도중 이전 폴더 비교 결과가 창을 열 수 있음 | `start_compare_pick` 이 **유효한 고르기를 시작하는 순간** `cancel_compare_job()` 으로 진행 중 비교를 취소·폐기한다(선택·종류 확인 전에는 취소하지 않는다). `poll_compare` 도 `compare_pick` 이 있으면 결과를 버리고 창을 열지 않는다(이중 방어). 테스트: `ctrl_p_pick_cancels_the_running_compare_immediately`(고르기 시작 → 취소 플래그·job/ctx 제거·원격 창 재입력 가능 → 늦게 온 결과가 창을 열지 않고 고르기 모드 유지 → 반대쪽 선택 뒤 파일 비교 창) |
 
 검증: `cargo test --locked` 260 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.
+
+## 29. C19 리뷰 지적 반영 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | Ctrl-P(새 비교) 가 진행 중인 원격 작업의 잠금을 풀어 버림 | `cancel_compare_job` 은 **비교가 소유한 잠금만** 푼다 — `compare_owns_busy(pane)`(busy && pending 없음 && refresh_path 없음)일 때만 `busy=false`. 폴더 생성·이름 변경·삭제(`refresh_path`)·목록 요청(`pending`)의 잠금은 유지. `poll_compare` 도 완료 시 `busy = pending.is_some() \|\| refresh_path.is_some()` 로 계산. 테스트: `ctrl_p_during_a_pending_remote_op_keeps_its_busy_lock`(F7 대기 중 Ctrl-P → 고르기 모드, Esc 로 취소해도 busy 유지, 잠금 중 Enter 무시) |
+| 2 | 새 테스트의 clippy `field_reassign_with_default` 경고 | `CompareResult { changed: N, ..Default::default() }` 구조체 리터럴로 교체 |
+
+검증: `cargo test --locked` 261 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.

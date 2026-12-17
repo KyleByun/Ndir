@@ -1680,8 +1680,10 @@ fn new_file_compare_cancels_a_running_folder_compare() {
     assert!(title.contains("a.txt"), "제목: {title}");
 
     // 이전 폴더 비교 결과가 늦게 도착해도 새 창을 덮지 않는다.
-    let mut stale = crate::ssh::compare::CompareResult::default();
-    stale.changed = 5;
+    let stale = crate::ssh::compare::CompareResult {
+        changed: 5,
+        ..Default::default()
+    };
     let _ = tx.send(Ok(stale));
     assert!(!app.poll_compare(), "버린 작업의 결과는 무시한다");
     match &app.modal {
@@ -1772,8 +1774,10 @@ fn ctrl_p_pick_cancels_the_running_compare_immediately() {
     );
 
     // 이전 비교 결과가 늦게 도착해도 비교 창이 열리지 않고 고르기 모드가 남는다.
-    let mut stale = crate::ssh::compare::CompareResult::default();
-    stale.changed = 4;
+    let stale = crate::ssh::compare::CompareResult {
+        changed: 4,
+        ..Default::default()
+    };
     let _ = tx.send(Ok(stale));
     assert!(!app.poll_compare(), "버린 작업은 무시된다");
     assert!(matches!(app.modal, Modal::None), "비교 창이 열리지 않는다");
@@ -1795,6 +1799,80 @@ fn ctrl_p_pick_cancels_the_running_compare_immediately() {
         }
         other => panic!("파일 비교 창이어야 한다: {}", modal_name(other)),
     }
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 원격 창의 폴더 작업(F7 등)이 응답을 기다리는 동안 Ctrl-P 와 고르기 취소(Esc)를 해도
+/// 그 작업의 잠금(busy)은 그대로 유지된다 — 비교 취소는 비교가 소유한 잠금만 푼다.
+#[test]
+fn ctrl_p_during_a_pending_remote_op_keeps_its_busy_lock() {
+    use crate::remote_ui::{NetConn, RemotePaneState};
+    let dir = std::env::temp_dir().join(format!("ndir_busyop_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"aaa").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    let mut def = servers::ServerDef::blank();
+    def.name = "nas".to_string();
+    def.host = "127.0.0.1".to_string();
+    def.user = "kyle".to_string();
+    app.net_conn = Some(NetConn {
+        server: def,
+        password: String::new(),
+    });
+    let mut st = RemotePaneState::new("nas", "/data", "/data", &["/".to_string()]);
+    st.pending = Some((1, "/data".to_string()));
+    st.apply_list(
+        1,
+        "/data",
+        Ok(vec![crate::ssh::sftp::RemoteEntry {
+            name: "a.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 3,
+            mtime: Some(1_700_000_000),
+        }]),
+    );
+    // F7 로 새 폴더를 만드는 중 — 응답을 기다리며 busy + refresh_path 가 걸려 있다.
+    st.busy = true;
+    st.refresh_path = Some("/data".to_string());
+    app.net = Some(st);
+    app.net_focus = true;
+
+    // 원격 창에서 Ctrl-P — 고르기 시작이 이전 비교를 취소하지만 이 작업 잠금은 유지.
+    select_remote(&mut app, "a.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(app.compare_pick.is_some(), "고르기 모드로 들어간다");
+    assert!(
+        app.net.as_ref().unwrap().busy,
+        "대기 중인 원격 작업의 잠금은 유지된다"
+    );
+
+    // 짝 고르기를 Esc 로 취소하고 돌아와도 잠금은 그대로다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.compare_pick.is_none(), "Esc 는 고르기 모드를 취소한다");
+    assert!(
+        app.net.as_ref().unwrap().busy,
+        "고르기 취소 뒤에도 작업 잠금 유지"
+    );
+    // 잠금 중에는 다른 원격 조작 키(Enter 등)가 먹히지 않는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(app.net.as_ref().unwrap().path, "/data", "목록 이동 없음");
     drop(app);
     std::fs::remove_dir_all(&dir).ok();
 }

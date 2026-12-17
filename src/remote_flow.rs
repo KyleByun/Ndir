@@ -595,8 +595,10 @@ impl App {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.compare_ctx = None;
+        // 비교가 소유한 잠금만 푼다 — 폴더 생성·이름 변경·삭제(refresh_path)나 목록 요청
+        // (pending)의 잠금은 그 응답이 올 때까지 유지한다.
         if let Some(pane) = self.net.as_mut() {
-            if pane.busy && pane.pending.is_none() {
+            if compare_owns_busy(pane) {
                 pane.busy = false;
             }
         }
@@ -619,7 +621,7 @@ impl App {
                     return true;
                 };
                 if let Some(pane) = self.net.as_mut() {
-                    pane.busy = pane.pending.is_some();
+                    pane.busy = pane.pending.is_some() || pane.refresh_path.is_some();
                     pane.status.clear();
                 }
                 self.status.clear();
@@ -640,7 +642,7 @@ impl App {
                 self.compare_ctx = None;
                 let msg = e.to_string();
                 if let Some(pane) = self.net.as_mut() {
-                    pane.busy = pane.pending.is_some();
+                    pane.busy = pane.pending.is_some() || pane.refresh_path.is_some();
                     pane.status = msg.clone();
                 }
                 self.status = msg;
@@ -748,4 +750,10 @@ pub fn parent_of(path: &str) -> String {
 /// 원격 마지막 이름(창 밖에서도 쓰도록).
 pub fn name_of(path: &str) -> String {
     remote_name(path)
+}
+
+/// 지금 원격 창의 잠금(`busy`)이 비교만의 것인지 — 목록 요청(`pending`)이나 폴더 작업
+/// (`refresh_path`)이 걸려 있으면 그 응답이 올 때까지 잠금을 유지해야 한다.
+pub fn compare_owns_busy(pane: &RemotePaneState) -> bool {
+    pane.busy && pane.pending.is_none() && pane.refresh_path.is_none()
 }
