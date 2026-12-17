@@ -1695,3 +1695,106 @@ fn new_file_compare_cancels_a_running_folder_compare() {
     drop(app);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Ctrl-P 로 짝을 고르기 시작하는 순간 이전 폴더 비교를 취소한다 —
+/// 반대쪽 항목을 아직 고르는 중에 이전 결과가 와도 비교 창이 열리지 않는다.
+#[test]
+fn ctrl_p_pick_cancels_the_running_compare_immediately() {
+    use crate::remote_ui::{CompareCtx, NetConn, RemotePaneState};
+    use crate::ssh::sftp::RemoteEntry;
+    use crate::ssh::transfer::CompareJob;
+    let dir = std::env::temp_dir().join(format!("ndir_pickcmp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"aaa").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    let mut def = servers::ServerDef::blank();
+    def.name = "nas".to_string();
+    def.host = "127.0.0.1".to_string();
+    def.user = "kyle".to_string();
+    app.net_conn = Some(NetConn {
+        server: def,
+        password: String::new(),
+    });
+    let mut st = RemotePaneState::new("nas", "/data", "/data", &["/".to_string()]);
+    st.pending = Some((1, "/data".to_string()));
+    st.apply_list(
+        1,
+        "/data",
+        Ok(vec![RemoteEntry {
+            name: "a.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 3,
+            mtime: Some(1_700_000_000),
+        }]),
+    );
+    app.net = Some(st);
+    app.net_focus = false; // 로컬 목록에 포커스.
+
+    // 이전 폴더 비교가 아직 돌고 있다.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    app.compare_job = Some(CompareJob {
+        rx,
+        cancel: cancel.clone(),
+    });
+    app.compare_ctx = Some(CompareCtx {
+        local_root: dir.clone(),
+        remote_root: "/data".to_string(),
+        title: "Compare folder".to_string(),
+    });
+    if let Some(p) = app.net.as_mut() {
+        p.busy = true;
+        p.status = "Comparing…".to_string();
+    }
+
+    // 로컬 a.txt 에서 Ctrl-P — 고르기 시작과 동시에 이전 비교가 취소된다.
+    select(&mut app, "a.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(app.compare_pick.is_some(), "고르기 모드");
+    assert!(
+        cancel.load(std::sync::atomic::Ordering::Relaxed),
+        "고르기 시작과 동시에 이전 비교를 취소한다"
+    );
+    assert!(app.compare_job.is_none());
+    assert!(app.compare_ctx.is_none());
+    assert!(
+        net_ready(&app),
+        "원격 창이 다시 입력을 받는다: {}",
+        net_status(&app)
+    );
+
+    // 이전 비교 결과가 늦게 도착해도 비교 창이 열리지 않고 고르기 모드가 남는다.
+    let mut stale = crate::ssh::compare::CompareResult::default();
+    stale.changed = 4;
+    let _ = tx.send(Ok(stale));
+    assert!(!app.poll_compare(), "버린 작업은 무시된다");
+    assert!(matches!(app.modal, Modal::None), "비교 창이 열리지 않는다");
+    let pick = app.compare_pick.clone().expect("고르기 모드 유지");
+    assert!(pick.from_local && !pick.want_dir);
+
+    // 그대로 반대쪽(원격)에서 a.txt 를 고르고 Enter 하면 파일 비교 창이 뜬다.
+    select_remote(&mut app, "a.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.compare_pick.is_none());
+    match &app.modal {
+        Modal::Compare(st) => {
+            assert!(!st.choose_scope, "파일 비교는 보기 전용");
+            assert_eq!(st.result.rows.len(), 1);
+        }
+        other => panic!("파일 비교 창이어야 한다: {}", modal_name(other)),
+    }
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
+}

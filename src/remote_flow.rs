@@ -366,32 +366,32 @@ impl App {
     }
 
     /// Ctrl-P — 지금 포커스가 있는 쪽의 선택 항목과 짝을 **반대쪽에서 고르게** 한다.
+    ///
+    /// 고르기를 시작하는 순간 진행 중이던 비교는 취소·폐기한다 — 반대쪽 항목을 고르는 동안
+    /// 이전 비교 결과 창이 끼어들어 선택을 방해하지 않게.
     pub fn start_compare_pick(&mut self) {
         if self.net.is_none() {
             self.status = "Open the network window with Alt-N first".to_string();
             return;
         }
-        if self.net_focus {
+        let (pick, picker_is_local) = if self.net_focus {
             // 원격 창의 선택 → 로컬 목록에서 고르게 한다.
-            let pick = {
-                let Some(pane) = self.net.as_ref() else {
-                    return;
-                };
-                let Some(e) = pane.selected() else {
-                    if let Some(pane) = self.net.as_mut() {
-                        pane.status = "Select a file or folder to compare".to_string();
-                    }
-                    return;
-                };
-                ComparePick {
-                    want_dir: e.is_dir,
-                    source_name: e.name.clone(),
-                    source_path: pane.selected_path().unwrap_or_default(),
-                    from_local: false,
-                }
+            let Some(pane) = self.net.as_ref() else {
+                return;
             };
-            self.net_focus = false;
-            self.compare_pick = Some(pick);
+            let Some(e) = pane.selected() else {
+                if let Some(pane) = self.net.as_mut() {
+                    pane.status = "Select a file or folder to compare".to_string();
+                }
+                return;
+            };
+            let pick = ComparePick {
+                want_dir: e.is_dir,
+                source_name: e.name.clone(),
+                source_path: pane.selected_path().unwrap_or_default(),
+                from_local: false,
+            };
+            (pick, true)
         } else {
             // 로컬 목록의 선택 → 원격 창에서 고르게 한다.
             let Some(e) = self.current_entry().cloned() else {
@@ -408,13 +408,15 @@ impl App {
                 source_path: e.path.to_string_lossy().to_string(),
                 from_local: true,
             };
-            self.net_focus = true;
-            self.compare_pick = Some(pick);
-        }
-        let pick = self.compare_pick.as_ref().unwrap();
+            (pick, false)
+        };
+        // 새 비교 대상 고르기 — 이전 비교는 여기서 접는다(결과가 와도 창을 열지 않는다).
+        self.cancel_compare_job();
+        self.net_focus = !picker_is_local;
         let what = if pick.want_dir { "folder" } else { "file" };
         let msg = format!("Select the {what} to compare with {}", pick.source_name);
-        if pick.picker_is_local() {
+        self.compare_pick = Some(pick);
+        if picker_is_local {
             // 고르는 쪽(로컬 목록)에는 아래 상태 줄로 안내한다.
             self.status = msg;
             if let Some(pane) = self.net.as_mut() {
@@ -608,6 +610,11 @@ impl App {
         match job.rx.try_recv() {
             Ok(Ok(result)) => {
                 self.compare_job = None;
+                // 짝을 고르는 중이거나 이전 비교가 취소됐으면(ctx 없음) 결과를 버린다.
+                if self.compare_pick.is_some() {
+                    self.compare_ctx = None;
+                    return true;
+                }
                 let Some(ctx) = self.compare_ctx.take() else {
                     return true;
                 };

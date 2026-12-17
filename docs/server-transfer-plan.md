@@ -483,3 +483,11 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 | 4 | `cargo fmt --all -- --check` 실패 | `cargo fmt --all` 적용(기존 파일 포함 전체 포맷). 다운로드 part 파일 열기의 clippy 경고(`truncate` 미지정)도 `.truncate(false)` 로 명시 |
 
 검증: `cargo test --locked` 259 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.
+
+## 28. C18 리뷰 지적 반영 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | Ctrl-P 로 짝을 고르는 도중 이전 폴더 비교 결과가 창을 열 수 있음 | `start_compare_pick` 이 **유효한 고르기를 시작하는 순간** `cancel_compare_job()` 으로 진행 중 비교를 취소·폐기한다(선택·종류 확인 전에는 취소하지 않는다). `poll_compare` 도 `compare_pick` 이 있으면 결과를 버리고 창을 열지 않는다(이중 방어). 테스트: `ctrl_p_pick_cancels_the_running_compare_immediately`(고르기 시작 → 취소 플래그·job/ctx 제거·원격 창 재입력 가능 → 늦게 온 결과가 창을 열지 않고 고르기 모드 유지 → 반대쪽 선택 뒤 파일 비교 창) |
+
+검증: `cargo test --locked` 260 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.
