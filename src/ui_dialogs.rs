@@ -1922,12 +1922,16 @@ fn help_lines() -> Vec<String> {
         "[Server (SFTP)]".to_string(),
         "  F12 > Tools > Network servers: register servers (Settings > Network tab)".to_string(),
         "  Alt-N: network window (right/bottom pane) - server -> login (password auth)".to_string(),
+        "  A server that is this machine (localhost/own name/own address) is refused: same place"
+            .to_string(),
         "  Tab switches local list <-> remote file list (same look; Enter opens a folder)"
             .to_string(),
         "  Remote list: same keys as the local list, applied to the remote folder".to_string(),
         "  Enter open (file: view)  Backspace parent  Left/Right column  t path  . hidden"
             .to_string(),
         "  F2/Ctrl-V view  F6/Ctrl-R rename  F7/Ctrl-N/Ctrl-K mkdir  F8/Ctrl-D delete".to_string(),
+        "  Delete: marked items first (one after another), else the item under the cursor"
+            .to_string(),
         "  Ctrl-T new file  Ctrl-S sort  Ctrl-A mark all  Ctrl-O menu  Ctrl-Q QCD  Ctrl-X quit"
             .to_string(),
         "  Same 2-4 column layout as the local list (Ctrl-Left/Right)".to_string(),
@@ -3535,10 +3539,19 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
             (format!(" {} : {}", label, text), input_field_style(app))
         }
         None => match &st.confirm {
-            Some(path) => (
-                format!(" Delete {} … (y/n)", path),
-                Style::default().fg(Color::LightRed),
-            ),
+            Some(paths) if !paths.is_empty() => {
+                let label = if paths.len() == 1 {
+                    format!(" Delete {} … (y/n)", paths[0])
+                } else {
+                    format!(
+                        " Delete {} items ({}, …) … (y/n)",
+                        paths.len(),
+                        crate::ssh::remote_name(&paths[0])
+                    )
+                };
+                (label, Style::default().fg(Color::LightRed))
+            }
+            Some(_) => (String::new(), Style::default().fg(Color::Gray)),
             None => {
                 let text = if st.busy {
                     if st.status.is_empty() {

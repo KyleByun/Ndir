@@ -2240,3 +2240,118 @@ fn ctrl_m_moves_files_between_the_panes() {
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
+
+/// 같은 장비(테스트 sshd 는 127.0.0.1)에 접속하려 하면 연결하지 않고 같은 곳이라고 알린다.
+#[test]
+fn local_server_is_refused_without_connecting() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_samehost_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.allow_local_connect = false;
+    app.open_net_window();
+    assert!(matches!(app.modal, Modal::ServerPick(_)), "서버 선택 창");
+    app.server_pick_accept();
+    assert!(app.remote.is_none(), "연결하지 않는다");
+    assert!(app.net.is_none(), "네트워크 창을 열지 않는다");
+    match &app.modal {
+        Modal::ServerPick(st) => {
+            assert!(st.status.contains("Same machine"), "안내: {}", st.status);
+            assert!(!st.busy, "연결하는 중으로 바뀌지 않는다");
+        }
+        other => panic!("서버 선택 창이 유지돼야 한다: {}", modal_name(other)),
+    }
+
+    // 이름이 localhost 여도 같다.
+    let mut def = sshd.trusted_def();
+    def.host = "localhost".to_string();
+    servers::save(&[def]).unwrap();
+    if let Modal::ServerPick(st) = &mut app.modal {
+        st.reload();
+    }
+    app.server_pick_accept();
+    assert!(app.remote.is_none(), "localhost 도 연결하지 않는다");
+    assert!(
+        matches!(&app.modal, Modal::ServerPick(st) if st.status.contains("Same machine")),
+        "같은 곳 안내"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 원격 삭제도 표시한 항목이 대상이다 — 커서 항목이 아니다.
+#[test]
+fn remote_pane_deletes_marked_items_not_the_cursor_item() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_netdelmark_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(sshd.dir.join(name), b"x").unwrap();
+    }
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // a.txt, b.txt 를 표시하고 커서는 c.txt 에 둔다.
+    for name in ["a.txt", "b.txt"] {
+        select_remote(&mut app, name);
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char(' '),
+            crossterm::event::KeyModifiers::NONE,
+        );
+    }
+    select_remote(&mut app, "c.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    let confirm = app
+        .net
+        .as_ref()
+        .unwrap()
+        .confirm
+        .clone()
+        .expect("삭제 확인 창");
+    assert_eq!(confirm.len(), 2, "표시한 두 항목만 대상: {confirm:?}");
+    assert!(confirm.iter().all(|p| !p.ends_with("/c.txt")));
+
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(
+        &mut app,
+        |_| !sshd.dir.join("a.txt").exists() && !sshd.dir.join("b.txt").exists(),
+        "marked delete",
+    );
+    wait_for(&mut app, net_ready, "delete refresh");
+    assert!(
+        sshd.dir.join("c.txt").is_file(),
+        "커서 항목(표시하지 않은 것)은 지워지지 않는다"
+    );
+    wait_for(
+        &mut app,
+        |a| {
+            a.net.as_ref().is_some_and(|st| {
+                st.entries.iter().any(|e| e.name == "c.txt")
+                    && !st.entries.iter().any(|e| e.name == "a.txt")
+            })
+        },
+        "refreshed remote list",
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}

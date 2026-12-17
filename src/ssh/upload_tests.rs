@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use super::compare::{compare_trees, walk_local, UploadFile};
 use super::connect::{Credentials, Target, DEFAULT_TIMEOUT_MS};
 use super::test_sshd::TestSshd;
-use super::transfer::{spawn_compare, spawn_download, spawn_upload, UploadAuth, UploadPlan};
+use super::transfer::{
+    spawn_compare, spawn_download, spawn_upload, spawn_upload_selection, UploadAuth, UploadPlan,
+};
 use crate::task::{ConflictChoice, TaskHandle, TaskMsg};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -942,7 +944,10 @@ fn move_upload_deletes_only_the_sources_it_uploaded() {
 
     let plan = UploadPlan {
         move_source: true,
-        move_top: vec![local.path().join("dir"), local.path().join("skip.txt")],
+        move_top: vec![
+            (local.path().join("dir"), "dir".to_string()),
+            (local.path().join("skip.txt"), "skip.txt".to_string()),
+        ],
         local_root: local.path().to_path_buf(),
         remote_root: remote.to_string_lossy().to_string(),
         files: vec![file("dir/a.txt", 3, None), file("skip.txt", 10, None)],
@@ -1029,5 +1034,233 @@ fn move_download_deletes_only_the_remote_sources_it_downloaded() {
         std::fs::read(local.path().join("kept.txt")).unwrap(),
         b"local old",
         "로컬 파일도 그대로"
+    );
+}
+
+/// 이동에서 목적지가 원본과 같은 파일이면(같은 장비에서 양쪽에 같은 폴더를 연 경우)
+/// 원본을 지우지 않는다 — 마지막 사본이 사라지지 않는다.
+#[test]
+fn move_upload_keeps_a_source_that_is_the_destination() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    std::fs::write(sshd.dir.join("same.txt"), b"same content").unwrap();
+    let plan = UploadPlan {
+        move_source: true,
+        move_top: vec![(sshd.dir.join("same.txt"), "same.txt".to_string())],
+        local_root: sshd.dir.clone(),
+        remote_root: sshd.dir.to_string_lossy().to_string(),
+        files: vec![file("same.txt", 12, None)],
+        dirs: Vec::new(),
+        warnings: Vec::new(),
+        missing: Vec::new(),
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 uploaded"), "요약: {summary}");
+    assert!(summary.contains("1 source(s) kept"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(sshd.dir.join("same.txt")).unwrap(),
+        b"same content",
+        "목적지가 같은 파일이면 원본을 지우지 않는다"
+    );
+}
+
+/// 원격→로컬 이동에서도 로컬 목적지가 원격 원본과 같은 파일이면 원격 원본을 지우지 않는다.
+#[test]
+fn move_download_keeps_a_source_that_is_the_destination() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    std::fs::write(sshd.dir.join("same.txt"), b"keep me").unwrap();
+    let mut handle = spawn_download(
+        auth(&sshd),
+        sshd.dir.to_string_lossy().to_string(),
+        Some(vec!["same.txt".to_string()]),
+        sshd.dir.clone(),
+        true,
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 downloaded"), "요약: {summary}");
+    assert!(summary.contains("1 source(s) kept"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(sshd.dir.join("same.txt")).unwrap(),
+        b"keep me",
+        "같은 파일이면 원격 원본을 지우지 않는다"
+    );
+}
+
+/// 목적지 폴더를 만들지 못하면(여기서는 목적지 자리에 파일이 있음) 빈 원본 폴더도 남긴다.
+#[test]
+fn move_upload_keeps_the_source_folder_when_the_destination_cannot_be_created() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("movefailup");
+    std::fs::create_dir_all(local.path().join("empty")).unwrap();
+    let blocker = sshd.dir.join("blocker");
+    std::fs::write(&blocker, b"file").unwrap();
+    let plan = UploadPlan {
+        move_source: true,
+        move_top: vec![(local.path().join("empty"), "empty".to_string())],
+        local_root: local.path().to_path_buf(),
+        remote_root: blocker.to_string_lossy().to_string(),
+        files: Vec::new(),
+        dirs: vec!["empty".to_string()],
+        warnings: Vec::new(),
+        missing: Vec::new(),
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("0 uploaded"), "요약: {summary}");
+    assert!(
+        local.path().join("empty").is_dir(),
+        "목적지에 만들지 못한 폴더는 원본을 남긴다"
+    );
+}
+
+/// 로컬 목적지 폴더를 만들지 못하면 빈 원격 폴더도 남긴다.
+#[test]
+fn move_download_keeps_the_remote_folder_when_the_local_destination_cannot_be_created() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    std::fs::create_dir_all(sshd.dir.join("pack/sub")).unwrap();
+    let local = TempDir::new("movefaildown");
+    let blocker = local.path().join("blocker");
+    std::fs::write(&blocker, b"file").unwrap();
+    let mut handle = spawn_download(
+        auth(&sshd),
+        sshd.dir.to_string_lossy().to_string(),
+        Some(vec!["pack".to_string()]),
+        blocker.clone(),
+        true,
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("0 downloaded"), "요약: {summary}");
+    assert!(
+        sshd.dir.join("pack/sub").is_dir(),
+        "로컬에 만들지 못한 폴더는 원격 원본을 남긴다"
+    );
+}
+
+/// 취소하면(충돌에서 취소) 아직 옮기지 못한 빈 폴더도 지우지 않는다 — 올리기.
+#[test]
+fn move_upload_cancel_keeps_the_source_folders() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("movecancelup");
+    std::fs::create_dir_all(local.path().join("pack/sub")).unwrap();
+    std::fs::write(local.path().join("pack/a.txt"), b"local new").unwrap();
+    let remote = sshd.remote_dir("movecancelup");
+    std::fs::create_dir_all(remote.join("pack")).unwrap();
+    std::fs::write(remote.join("pack/a.txt"), b"remote old").unwrap();
+    let mut handle = spawn_upload_selection(
+        auth(&sshd),
+        local.path().to_path_buf(),
+        Some(vec!["pack".to_string()]),
+        remote.to_string_lossy().to_string(),
+        true,
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Cancel);
+    assert!(summary.contains("cancelled"), "요약: {summary}");
+    assert!(
+        local.path().join("pack/sub").is_dir(),
+        "취소하면 빈 원본 폴더를 남긴다"
+    );
+    assert!(
+        local.path().join("pack/a.txt").is_file(),
+        "원본 파일도 남는다"
+    );
+}
+
+/// 취소하면(충돌에서 취소) 아직 옮기지 못한 빈 폴더도 지우지 않는다 — 내려받기.
+#[test]
+fn move_download_cancel_keeps_the_remote_folders() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    std::fs::create_dir_all(sshd.dir.join("pack/sub")).unwrap();
+    std::fs::write(sshd.dir.join("pack/a.txt"), b"remote new").unwrap();
+    let local = TempDir::new("movecanceldown");
+    std::fs::create_dir_all(local.path().join("pack")).unwrap();
+    std::fs::write(local.path().join("pack/a.txt"), b"local old").unwrap();
+    let mut handle = spawn_download(
+        auth(&sshd),
+        sshd.dir.to_string_lossy().to_string(),
+        Some(vec!["pack".to_string()]),
+        local.path().to_path_buf(),
+        true,
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Cancel);
+    assert!(summary.contains("cancelled"), "요약: {summary}");
+    assert!(
+        sshd.dir.join("pack/sub").is_dir(),
+        "취소하면 빈 원격 폴더를 남긴다"
+    );
+    assert!(
+        sshd.dir.join("pack/a.txt").is_file(),
+        "원격 원본 파일도 남는다"
+    );
+}
+
+/// 경로 별칭(디렉터리 심볼릭 링크)으로 같은 파일을 가리키는 경우에도 원본을 지우지 않는다.
+#[cfg(unix)]
+#[test]
+fn move_upload_keeps_a_source_through_a_symlink_alias() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let real = sshd.remote_dir("real");
+    std::fs::write(real.join("alias.txt"), b"alias content").unwrap();
+    let alias = sshd.dir.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let plan = UploadPlan {
+        move_source: true,
+        move_top: vec![(alias.join("alias.txt"), "alias.txt".to_string())],
+        local_root: alias.clone(),
+        remote_root: real.to_string_lossy().to_string(),
+        files: vec![file("alias.txt", 13, None)],
+        dirs: Vec::new(),
+        warnings: Vec::new(),
+        missing: Vec::new(),
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 uploaded"), "요약: {summary}");
+    assert!(summary.contains("1 source(s) kept"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(real.join("alias.txt")).unwrap(),
+        b"alias content",
+        "별칭으로 가리킨 같은 파일은 지우지 않는다"
+    );
+}
+
+/// 심볼릭 링크 별칭으로 가리킨 원격 파일을 실제 로컬 폴더로 이동해도 원본을 지우지 않는다.
+#[cfg(unix)]
+#[test]
+fn move_download_keeps_a_source_through_a_symlink_alias() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let real = sshd.remote_dir("dreal");
+    std::fs::write(real.join("alias.txt"), b"alias content").unwrap();
+    let alias = sshd.dir.join("dalias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let mut handle = spawn_download(
+        auth(&sshd),
+        alias.to_string_lossy().to_string(),
+        Some(vec!["alias.txt".to_string()]),
+        real.clone(),
+        true,
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 downloaded"), "요약: {summary}");
+    assert!(summary.contains("1 source(s) kept"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(real.join("alias.txt")).unwrap(),
+        b"alias content",
+        "별칭으로 가리킨 같은 파일은 지우지 않는다"
     );
 }

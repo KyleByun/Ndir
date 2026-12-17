@@ -1521,17 +1521,11 @@ impl App {
             self.net_focus = false;
             return;
         }
-        // 삭제 확인(y/n)
-        if let Some(path) = st.confirm.clone() {
+        // 삭제 확인(y/n) — 표시한 항목이 있으면 그것들을 차례로 지운다.
+        if st.confirm.is_some() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    st.confirm = None;
-                    st.refresh_path = Some(crate::remote_flow::parent_of(&path));
-                    st.status = format!("Deleting {}…", crate::remote_flow::name_of(&path));
-                    st.busy = true;
-                    if let Some(session) = self.remote.as_ref() {
-                        session.delete(&path);
-                    }
+                    self.remote_delete_confirmed(&mut st);
                 }
                 _ => st.confirm = None,
             }

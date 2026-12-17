@@ -535,3 +535,16 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   `remote_pane_unsupported_keys_show_a_local_only_notice`, `ctrl_m_moves_files_between_the_panes`,
   `move_upload_deletes_only_the_sources_it_uploaded`,
   `move_download_deletes_only_the_remote_sources_it_downloaded`.
+
+## 31. C21 리뷰 수정 + 같은 장비 접속 거부 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 원본과 목적지가 같은 실제 파일이면 이동 후 파일이 사라짐 | 올리기: 파일마다 올리기 전 원본의 정체성(`path_identity` — 유닉스 `(dev, ino)`, Windows 정규 경로)을 잡아 두고, 올린 뒤 원본의 정체성이 바뀌었으면(목적지가 원본 자신을 덮어쓴 것) 삭제하지 않고 `Stats.kept_sources` 에 남긴다. 내려받기: 지우기 전에 `same_local_file(원격 경로를 로컬 경로로 본 것, 로컬 목적지)` 로 같은 실제 파일인지 보고 같으면 지우지 않는다. 요약에 `N source(s) kept (same file as the destination)` + 상세 목록 |
+| 2 | 목적지 폴더 생성 실패·취소 후에도 원본의 빈 폴더를 삭제 | 빈 폴더 정리를 **목적지에 같은 폴더가 실제로 있을 때만** 하고(올리기 `prune_local_dirs_after_move` + `remote_dir_exists`, 내려받기 `prune_remote_dirs_after_move` + `local_dir.is_dir()`), **취소했으면 정리 자체를 건너뛴다**(`!cancelled`) |
+| 3 | 원격 삭제가 표시한 항목을 무시하고 커서 항목을 삭제 | `RemotePaneState.confirm: Option<Vec<String>>` — `remote_begin_delete` 가 `copy_names()`(표시한 항목 우선, 없으면 커서)를 대상으로 확인 창을 연다. `delete_queue` 로 한 항목씩 차례로 보내고(진행 중 `deleting` 플래그로 잠금 유지, `compare_owns_busy` 에서 제외), 실패는 모아 끝나면 `Deleted N item(s)[, F failed: 이유]` 로 알리고 목록을 다시 읽는다. 확인 줄은 `Delete N items (first, …) … (y/n)` |
+
+- **같은 장비 접속 거부** (사용자 요청) — `src/ssh/local.rs::is_local_host(host, port)`: 루프백 이름(`localhost` 등)·루프백/미지정 주소·이 컴퓨터의 이름·이 컴퓨터의 주소(UDP 소켓으로 출발지 주소가 같은지) 또는 그렇게 풀리는 이름(DNS 는 300ms 제한)이면 true. `remote_flow::local_host_refusal` 이 `server_pick_accept`·`server_auth_accept`·`retry_remote_connect`·`begin_remote_connect` 에서 `Same machine — <name> is this computer (already in the local list, not connected)` 를 띄우고 연결하지 않는다. 테스트 sshd 가 127.0.0.1 에 뜨므로 `App` 에 `#[cfg(test)] allow_local_connect`(기본 true) 훅을 둔다.
+- 테스트: `ssh::local` 3개(`loopback_names_and_addresses_are_local`, `this_machines_name_is_local`, `foreign_addresses_and_unknown_names_are_not_local`), `local_server_is_refused_without_connecting`, `remote_pane_deletes_marked_items_not_the_cursor_item`, `move_upload_keeps_a_source_that_is_the_destination`, `move_download_keeps_a_source_that_is_the_destination`, `move_upload_keeps_the_source_folder_when_the_destination_cannot_be_created`, `move_download_keeps_the_remote_folder_when_the_local_destination_cannot_be_created`, `move_upload_cancel_keeps_the_source_folders`, `move_download_cancel_keeps_the_remote_folders`, `move_upload_keeps_a_source_through_a_symlink_alias`, `move_download_keeps_a_source_through_a_symlink_alias`(경로 별칭, unix).
+
+검증: `cargo test --locked` 283 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.

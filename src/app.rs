@@ -410,6 +410,10 @@ pub struct App {
     pub compare_pick: Option<crate::remote_ui::ComparePick>,
     /// 네트워크 창 흐름의 전송이 끝나면 원격 목록을 다시 읽어야 하는지(작업 시작 때 세운다).
     pub net_refresh: bool,
+    /// 테스트용 — 같은 장비(localhost)로의 접속 거부를 건너뛴다(테스트 sshd 가 127.0.0.1 에
+    /// 뜨므로 기본 true, 거부 흐름을 검증할 때만 false 로 둔다). 배포 빌드에는 없다.
+    #[cfg(test)]
+    pub allow_local_connect: bool,
     /// 진행 중인 폴더 비교의 입력(끝나면 비교 창을 만들 때 쓴다).
     pub compare_ctx: Option<crate::remote_ui::CompareCtx>,
     /// 마지막으로 그린 화면 크기(폭, 높이). 아직 그리기 전이면 (0, 0).
@@ -484,6 +488,8 @@ impl App {
             net_conn: None,
             compare_pick: None,
             net_refresh: false,
+            #[cfg(test)]
+            allow_local_connect: true,
             compare_ctx: None,
             screen: (0, 0),
             measure: None,

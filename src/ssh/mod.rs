@@ -7,6 +7,7 @@ pub mod compare;
 pub mod connect;
 #[cfg(test)]
 mod flow_tests;
+pub mod local;
 pub mod probe;
 pub mod session;
 pub mod sftp;

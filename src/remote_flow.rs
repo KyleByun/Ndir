@@ -17,7 +17,7 @@ use crate::ssh::session::{RemoteEvent, RemoteSession};
 use crate::ssh::transfer::{
     spawn_compare, spawn_download, spawn_upload, spawn_upload_selection, UploadAuth, UploadPlan,
 };
-use crate::ssh::{normalize_remote, remote_join, remote_name, remote_parent};
+use crate::ssh::{normalize_remote, remote_join, remote_parent};
 
 impl App {
     /// Alt-N — 네트워크 창을 연다(오른쪽/하단 패널).
@@ -51,6 +51,25 @@ impl App {
         })
     }
 
+    /// 같은 장비(이 컴퓨터)에 접속하려 하면 안내를 돌려준다 — 연결하지 않는다.
+    ///
+    /// 같은 장비에 붙으면 로컬 목록과 같은 파일을 양쪽에 보게 되어 위험하므로, 접속하는
+    /// 대신 "같은 곳"이라고 알려 주고 멈춘다.
+    fn local_host_refusal(&self, def: &ServerDef) -> Option<String> {
+        #[cfg(test)]
+        if self.allow_local_connect {
+            return None;
+        }
+        let port = if def.port == 0 { 22 } else { def.port };
+        if crate::ssh::local::is_local_host(&def.host, port) {
+            return Some(format!(
+                "Same machine — {} is this computer (already in the local list, not connected)",
+                def.display_name()
+            ));
+        }
+        None
+    }
+
     /// 서버 선택 창에서 Enter — 비밀번호 인증이면 입력 창을, 아니면 바로 연결한다.
     pub fn server_pick_accept(&mut self) {
         let def = match &mut self.modal {
@@ -63,6 +82,12 @@ impl App {
             },
             _ => return,
         };
+        if let Some(msg) = self.local_host_refusal(&def) {
+            if let Modal::ServerPick(st) = &mut self.modal {
+                st.status = msg;
+            }
+            return;
+        }
         if def.auth == AuthKind::Password {
             // 볼트에 저장된 비밀번호가 있으면 묻지 않고 바로 연결한다.
             if let Some(password) = crate::secret::load_password(&def.name) {
@@ -77,6 +102,11 @@ impl App {
 
     /// 비밀번호 입력 창에서 Enter.
     pub fn server_auth_accept(&mut self, mut st: ServerAuthState) {
+        if let Some(msg) = self.local_host_refusal(&st.def) {
+            st.status = msg;
+            self.modal = Modal::ServerAuth(st);
+            return;
+        }
         let user = st.user.trim().to_string();
         if user.is_empty() {
             st.status = "User is required".to_string();
@@ -95,6 +125,10 @@ impl App {
 
     /// 원격 세션을 백그라운드에서 연다.
     fn begin_remote_connect(&mut self, def: ServerDef, password: String) {
+        if let Some(msg) = self.local_host_refusal(&def) {
+            self.status = msg;
+            return;
+        }
         self.net_conn = Some(NetConn {
             server: def,
             password,
@@ -110,6 +144,10 @@ impl App {
         let Some(conn) = self.net_conn.clone() else {
             return;
         };
+        if let Some(msg) = self.local_host_refusal(&conn.server) {
+            self.status = msg;
+            return;
+        }
         self.remote = None;
         self.begin_remote_connect(conn.server, conn.password);
     }
@@ -240,6 +278,11 @@ impl App {
                 }
             }
             RemoteEvent::Op(result) => {
+                // 삭제는 여러 항목을 차례로 보내므로 큐로 처리한다.
+                if self.net.as_ref().is_some_and(|st| st.deleting) {
+                    self.finish_one_remote_delete(result);
+                    return;
+                }
                 let mut refresh: Option<String> = None;
                 if let Some(st) = self.net.as_mut() {
                     st.busy = false;
@@ -798,18 +841,87 @@ impl App {
         });
     }
 
-    /// Ctrl-D / Del / F8 — 선택한 원격 항목의 삭제 확인(y/n)을 연다.
+    /// Ctrl-D / Del / F8 — 삭제 확인(y/n)을 연다.
+    ///
+    /// 로컬 목록과 같은 규칙 — 표시한 항목이 있으면 표시한 것이 대상이고(커서 항목이 아니다),
+    /// 없으면 커서 항목 하나다.
     pub fn remote_begin_delete(&mut self, st: &mut RemotePaneState) {
-        let Some(e) = st.selected().cloned() else {
+        let names = st.copy_names();
+        if names.is_empty() {
             st.status = "Select a file or folder to delete".to_string();
             return;
-        };
-        let path = remote_join(&st.path, &e.name);
-        if path == st.home {
+        }
+        let mut paths: Vec<String> = names.iter().map(|n| remote_join(&st.path, n)).collect();
+        if paths.contains(&st.home) {
             st.status = "Cannot delete the home folder".to_string();
             return;
         }
-        st.confirm = Some(path);
+        paths.sort();
+        st.confirm = Some(paths);
+    }
+
+    /// 삭제 확인(y) — 대상들을 차례로 서버로 보낸다(한 항목이 끝나면 다음 항목).
+    pub fn remote_delete_confirmed(&mut self, st: &mut RemotePaneState) {
+        let paths = st.confirm.take().unwrap_or_default();
+        if paths.is_empty() {
+            return;
+        }
+        if self.remote.is_none() {
+            st.status = "Not connected".to_string();
+            return;
+        }
+        st.deleting = true;
+        st.delete_total = paths.len();
+        st.delete_failed.clear();
+        st.delete_queue = paths;
+        st.status = format!("Deleting {} item(s)…", st.delete_total);
+        st.busy = true;
+        let first = st.delete_queue.remove(0);
+        if let Some(session) = self.remote.as_ref() {
+            session.delete(&first);
+        }
+    }
+
+    /// 삭제 응답 하나를 받았을 때 — 다음 항목을 보내거나, 다 끝났으면 목록을 다시 읽는다.
+    fn finish_one_remote_delete(&mut self, result: Result<String, crate::ssh::SshError>) {
+        let mut next: Option<String> = None;
+        let mut refresh: Option<String> = None;
+        if let Some(st) = self.net.as_mut() {
+            if let Err(e) = result {
+                st.delete_failed.push(e.to_string());
+            }
+            if st.delete_queue.is_empty() {
+                st.deleting = false;
+                st.busy = false;
+                let total = st.delete_total;
+                let failed = st.delete_failed.len();
+                st.status = if failed == 0 {
+                    format!("Deleted {total} item(s)")
+                } else {
+                    let last = st.delete_failed.last().cloned().unwrap_or_default();
+                    format!(
+                        "Deleted {} item(s), {} failed: {}",
+                        total.saturating_sub(failed),
+                        failed,
+                        last
+                    )
+                };
+                refresh = Some(st.path.clone());
+            } else {
+                let path = st.delete_queue.remove(0);
+                let left = st.delete_queue.len() + 1;
+                st.status = format!("Deleting… {left} left");
+                next = Some(path);
+            }
+        }
+        if let Some(path) = next {
+            if let Some(session) = self.remote.as_ref() {
+                session.delete(&path);
+            }
+        }
+        if let Some(path) = refresh {
+            self.remote_list(&path);
+        }
     }
 
     /// 네트워크 창을 닫는다(세션·비교 작업·연결 정보 정리).
@@ -863,11 +975,6 @@ pub fn parent_of(path: &str) -> String {
     remote_parent(path)
 }
 
-/// 원격 마지막 이름(창 밖에서도 쓰도록).
-pub fn name_of(path: &str) -> String {
-    remote_name(path)
-}
-
 /// 원격 창에서 지원하지 않는 명령을 눌렀을 때의 상태줄 안내(로컬 목록에서 하라고 알린다).
 pub fn remote_unsupported(pane: &mut RemotePaneState, what: &str) {
     pane.status = format!("{what} — local list only (Tab to local)");
@@ -880,4 +987,5 @@ pub fn compare_owns_busy(pane: &RemotePaneState) -> bool {
         && pane.pending.is_none()
         && pane.refresh_path.is_none()
         && pane.read_pending.is_none()
+        && !pane.deleting
 }

@@ -46,8 +46,9 @@ pub struct UploadPlan {
     pub missing: Vec<String>,
     /// 이동이면 **성공한 파일만** 로컬 원본을 지우고 빈 폴더를 정리한다(건너뜀·실패는 남긴다).
     pub move_source: bool,
-    /// 이동할 때 마지막에 빈 폴더를 정리할 최상위 원본 경로들.
-    pub move_top: Vec<PathBuf>,
+    /// 이동할 때 마지막에 빈 폴더를 정리할 최상위 원본:
+    /// (로컬 원본 경로, `remote_root` 기준 상대 경로 — 빈 문자열이면 `remote_root` 자신).
+    pub move_top: Vec<(PathBuf, String)>,
 }
 
 /// 업로드에 쓸 연결 정보(비밀 포함).
@@ -96,6 +97,8 @@ struct Stats {
     uploaded: usize,
     skipped: usize,
     uploaded_bytes: u64,
+    /// 이동에서 원본을 지우지 않은 파일의 설명(목적지가 같은 파일이라 보존).
+    kept_sources: Vec<String>,
 }
 
 /// 충돌 창에서 받은 "모두" 결정을 기억한다.
@@ -224,6 +227,12 @@ fn summarize(
             warnings.len()
         ));
     }
+    if !stats.kept_sources.is_empty() {
+        summary.push_str(&format!(
+            ", {} source(s) kept (same file as the destination)",
+            stats.kept_sources.len()
+        ));
+    }
     // 상세 화면은 스크롤되므로 자르지 않고 전부 넘긴다(어떤 파일을 다시 보낼지 알 수 있게).
     let mut lines: Vec<String> = Vec::new();
     if !errors.is_empty() {
@@ -233,6 +242,10 @@ fn summarize(
     if !warnings.is_empty() {
         lines.push(format!("Not compared ({} unreadable):", warnings.len()));
         lines.extend(warnings.iter().cloned());
+    }
+    if !stats.kept_sources.is_empty() {
+        lines.push(format!("Sources kept ({}):", stats.kept_sources.len()));
+        lines.extend(stats.kept_sources.iter().cloned());
     }
     if !lines.is_empty() {
         let _ = tx.send(TaskMsg::Info(lines.join("\n")));
@@ -253,6 +266,7 @@ async fn upload_all(
         uploaded: 0,
         skipped: 0,
         uploaded_bytes: 0,
+        kept_sources: Vec::new(),
     };
     // 선택했지만 로컬에서 읽지 못한 파일도 실패로 센다(조용히 빼면 0 failed 로 보인다).
     let mut errors: Vec<String> = plan.missing.clone();
@@ -291,6 +305,15 @@ async fn upload_all(
             &file.rel,
             false,
         );
+        // 이동 — 올리기 전 원본의 정체성(장치·아이노드). 올리는 동안 목적지가 원본과 같은
+        // 파일을 덮어쓰면(같은 장비에서 양쪽에 같은 폴더를 연 경우·마운트 별칭) 정체성이
+        // 바뀌므로 그때는 원본을 지우지 않는다.
+        let src = local_path_of(&plan.local_root, &file.rel);
+        let src_id = if plan.move_source {
+            path_identity(&src)
+        } else {
+            None
+        };
         match upload_file(
             sftp,
             plan,
@@ -309,9 +332,20 @@ async fn upload_all(
             Ok(FileOutcome::Uploaded) => {
                 stats.uploaded += 1;
                 // 이동 — 올리기가 확인된 파일만 원본을 지운다(건너뜀·실패·취소는 남긴다).
+                // 정체성이 바뀌었으면 목적지가 원본 자신을 덮어쓴 것이므로 지우지 않는다.
                 if plan.move_source {
-                    let src = local_path_of(&plan.local_root, &file.rel);
-                    if let Err(e) = std::fs::remove_file(&src) {
+                    // 올리기 전 정체성을 못 읽었으면 이름으로라도 견준다.
+                    let dest_local = remote_join(&plan.remote_root, &file.rel);
+                    let same = match src_id {
+                        Some(before) => path_identity(&src) != Some(before),
+                        None => same_local_file(&src, Path::new(&dest_local)),
+                    };
+                    if same {
+                        stats.kept_sources.push(format!(
+                            "{}: source kept (destination is the same file)",
+                            file.rel
+                        ));
+                    } else if let Err(e) = std::fs::remove_file(&src) {
                         errors.push(format!("{}: source not removed: {e}", file.rel));
                     }
                 }
@@ -339,25 +373,67 @@ async fn upload_all(
             true,
         );
     }
-    if plan.move_source {
-        // 옮긴 뒤 비어 버린 원본 폴더를 정리한다(비어 있지 않으면 그대로 — 실패는 무시).
-        for top in &plan.move_top {
-            prune_empty_local_dirs(top);
+    if plan.move_source && !cancelled {
+        // 옮긴 뒤 비어 버린 원본 폴더만 정리한다 — 목적지에 같은 폴더가 실제로 있을 때만
+        // 지운다(만들기 실패·오류로 옮기지 못한 폴더는 남긴다). 취소했으면 아무것도 지우지 않는다.
+        for (local_top, rel) in &plan.move_top {
+            prune_local_dirs_after_move(sftp, local_top, &plan.remote_root, rel).await;
         }
     }
     Ok((stats, errors, cancelled))
 }
 
-/// 빈 폴더만 골라 지운다(비어 있지 않으면 남는다 — 되돌릴 수 없는 삭제는 없다).
-fn prune_empty_local_dirs(root: &Path) {
-    if let Ok(rd) = std::fs::read_dir(root) {
-        for entry in rd.flatten() {
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                prune_empty_local_dirs(&entry.path());
-            }
+/// 이동 뒤 비어 버린 로컬 폴더를 지운다 — 목적지(원격)에 같은 폴더가 있을 때만.
+async fn prune_local_dirs_after_move(
+    sftp: &SftpSession,
+    local_dir: &Path,
+    remote_root: &str,
+    rel: &str,
+) {
+    let Ok(rd) = std::fs::read_dir(local_dir) else {
+        return;
+    };
+    let mut children: Vec<(PathBuf, String)> = Vec::new();
+    for entry in rd.flatten() {
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            children.push((entry.path(), child_rel));
         }
     }
-    let _ = std::fs::remove_dir(root);
+    for (path, child_rel) in children {
+        Box::pin(prune_local_dirs_after_move(
+            sftp,
+            &path,
+            remote_root,
+            &child_rel,
+        ))
+        .await;
+    }
+    // 비어 있어야 지워진다(안 비면 그대로 둔다).
+    let empty = std::fs::read_dir(local_dir)
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false);
+    if !empty {
+        return;
+    }
+    let counterpart = if rel.is_empty() {
+        remote_root.to_string()
+    } else {
+        remote_join(remote_root, rel)
+    };
+    if remote_dir_exists(sftp, &counterpart).await {
+        let _ = std::fs::remove_dir(local_dir);
+    }
+}
+
+/// 원격에 그 폴더가 실제로 있는지.
+async fn remote_dir_exists(sftp: &SftpSession, path: &str) -> bool {
+    matches!(sftp::metadata(sftp, path).await, Ok(Some(meta)) if meta.is_dir)
 }
 
 /// 진행 상황을 보낸다(자주 보내지 않도록 간격을 둔다 — `force` 면 항상 보낸다).
@@ -792,11 +868,14 @@ pub fn spawn_upload_selection(
         }
         dirs.sort();
         dirs.dedup();
-        // 이동이면 마지막에 빈 폴더를 정리할 최상위 원본 경로들.
-        let move_top: Vec<PathBuf> = if move_mode {
+        // 이동이면 마지막에 빈 폴더를 정리할 최상위 원본(로컬 경로, 목적지 기준 상대 경로).
+        let move_top: Vec<(PathBuf, String)> = if move_mode {
             match &names {
-                Some(list) => list.iter().map(|n| local_root.join(n)).collect(),
-                None => vec![local_root.clone()],
+                Some(list) => list
+                    .iter()
+                    .map(|n| (local_root.join(n), n.clone()))
+                    .collect(),
+                None => vec![(local_root.clone(), String::new())],
             }
         } else {
             Vec::new()
@@ -838,8 +917,8 @@ struct DownloadPlan {
     missing: Vec<String>,
     /// 이동이면 **성공한 파일만** 원격 원본을 지우고 빈 폴더를 정리한다.
     move_source: bool,
-    /// 이동할 때 마지막에 빈 폴더를 정리할 최상위 원격 경로들.
-    move_top: Vec<String>,
+    /// 이동할 때 마지막에 빈 폴더를 정리할 최상위 원본: (원격 원본 경로, 로컬 목적지 경로).
+    move_top: Vec<(String, PathBuf)>,
 }
 
 /// 원격 선택(파일·폴더)을 로컬 폴더로 내려받는다(워커가 원격 트리를 훑어 계획을 만든다).
@@ -947,13 +1026,14 @@ fn run_download(
     }
     dirs.sort();
     dirs.dedup();
-    let move_top: Vec<String> = if move_mode {
+    let move_top: Vec<(String, PathBuf)> = if move_mode {
+        let root = super::normalize_remote(remote_root);
         match &names {
             Some(list) => list
                 .iter()
-                .map(|n| remote_join(&super::normalize_remote(remote_root), n))
+                .map(|n| (remote_join(&root, n), local_root.join(n)))
                 .collect(),
-            None => vec![super::normalize_remote(remote_root)],
+            None => vec![(root, local_root.to_path_buf())],
         }
     } else {
         Vec::new()
@@ -1007,6 +1087,7 @@ async fn download_all(
         uploaded: 0,
         skipped: 0,
         uploaded_bytes: 0,
+        kept_sources: Vec::new(),
     };
     let mut errors: Vec<String> = plan.missing.clone();
     let mut rules = ConflictRules::default();
@@ -1059,10 +1140,18 @@ async fn download_all(
         {
             Ok(FileOutcome::Uploaded) => {
                 stats.uploaded += 1;
-                // 이동 — 내려받기가 확인된 파일만 원격 원본을 지운다.
+                // 이동 — 내려받기가 확인된 파일만 원격 원본을 지운다. 로컬 목적지가 원격
+                // 원본과 같은 실제 파일이면(같은 장비에서 같은 폴더를 양쪽에 연 경우·마운트
+                // 별칭) 지우지 않는다 — 방금 내려받은 마지막 사본이 사라지기 때문이다.
                 if plan.move_source {
                     let remote_path = remote_join(&plan.remote_root, &file.rel);
-                    if let Err(e) = sftp::remove_file(sftp, &remote_path).await {
+                    let local_path = local_path_of(&plan.local_root, &file.rel);
+                    if same_local_file(Path::new(&remote_path), &local_path) {
+                        stats.kept_sources.push(format!(
+                            "{}: source kept (destination is the same file)",
+                            file.rel
+                        ));
+                    } else if let Err(e) = sftp::remove_file(sftp, &remote_path).await {
                         errors.push(format!("{}: source not removed: {e}", file.rel));
                     }
                 }
@@ -1089,20 +1178,90 @@ async fn download_all(
             true,
         );
     }
-    if plan.move_source {
-        // 옮긴 뒤 비어 버린 원격 폴더만 정리한다(비어 있지 않으면 remove_dir 가 실패 — 무시).
-        let mut dirs: Vec<String> = plan
-            .dirs
-            .iter()
-            .map(|d| remote_join(&plan.remote_root, d))
-            .collect();
-        dirs.extend(plan.move_top.iter().cloned());
-        dirs.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
-        for d in dirs {
-            let _ = sftp::remove_dir(sftp, &d).await;
+    if plan.move_source && !cancelled {
+        // 옮긴 뒤 비어 버린 원격 폴더만 정리한다 — 로컬에 같은 폴더가 실제로 있을 때만
+        // 지운다(만들기 실패·오류로 옮기지 못한 폴더는 남긴다). 취소했으면 아무것도 지우지 않는다.
+        for (remote_top, local_top) in &plan.move_top {
+            Box::pin(prune_remote_dirs_after_move(sftp, remote_top, local_top)).await;
         }
     }
     Ok((stats, errors, cancelled))
+}
+
+/// 이동 뒤 비어 버린 원격 폴더를 지운다 — 로컬에 같은 폴더가 있을 때만.
+async fn prune_remote_dirs_after_move(sftp: &SftpSession, remote_dir: &str, local_dir: &Path) {
+    if !local_dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = sftp::list_dir(sftp, remote_dir, true).await else {
+        return;
+    };
+    for e in &entries {
+        if e.is_dir && !e.is_symlink {
+            let child_remote = remote_join(remote_dir, &e.name);
+            let child_local = local_dir.join(&e.name);
+            Box::pin(prune_remote_dirs_after_move(
+                sftp,
+                &child_remote,
+                &child_local,
+            ))
+            .await;
+        }
+    }
+    // 비어 있어야 지워진다(안 비면 remove_dir 가 실패한다).
+    let Ok(entries) = sftp::list_dir(sftp, remote_dir, true).await else {
+        return;
+    };
+    if entries.is_empty() {
+        let _ = sftp::remove_dir(sftp, remote_dir).await;
+    }
+}
+
+/// 파일 정체성 판별 값 — 유닉스는 (장치, 아이노드), Windows 는 정규 경로(소문자).
+/// 심볼릭 링크는 따라간다.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(windows)]
+type FileId = String;
+#[cfg(not(any(unix, windows)))]
+type FileId = (u64, u64);
+
+/// 파일의 (장치, 아이노드). 없거나 읽을 수 없으면 None.
+#[cfg(unix)]
+fn path_identity(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.dev(), md.ino()))
+}
+
+/// 파일의 정규 경로(소문자). Windows 표준 라이브러리에는 안정된 아이노드 조회가 없어
+/// 정규 경로로 견준다(하드 링크의 다른 이름은 같은 파일로 보지 못한다).
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Option<FileId> {
+    std::fs::metadata(path).ok()?;
+    let canon = std::fs::canonicalize(path).ok()?;
+    Some(canon.to_string_lossy().to_lowercase())
+}
+
+/// 두 경로가 같은 실제 파일인지 — 장치·아이노드가 같으면 같은 파일이다.
+#[cfg(any(unix, windows))]
+fn same_local_file(a: &Path, b: &Path) -> bool {
+    match (path_identity(a), path_identity(b)) {
+        (Some(ia), Some(ib)) => ia == ib,
+        _ => false,
+    }
+}
+
+/// 파일 정체성을 읽을 수 없는 OS — 판별하지 못한다.
+#[cfg(not(any(unix, windows)))]
+fn path_identity(_path: &Path) -> Option<FileId> {
+    None
+}
+
+/// 파일 정체성을 비교할 수 없는 OS — 같은 파일 판별은 이름이 완전히 같을 때만 참으로 본다.
+#[cfg(not(any(unix, windows)))]
+fn same_local_file(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 /// 파일 하나를 내려받는다(충돌 확인 → 이어받기 → 로컬 part 쓰기 → 크기 확인 → 교체).
@@ -1605,6 +1764,7 @@ mod tests {
             uploaded: 0,
             skipped: 0,
             uploaded_bytes: 0,
+            kept_sources: Vec::new(),
         };
         let mut last = Instant::now();
         let result = conn.block_on(upload_file(
@@ -1836,6 +1996,7 @@ mod tests {
             uploaded: 0,
             skipped: 0,
             uploaded_bytes: 0,
+            kept_sources: Vec::new(),
         };
         let mut last = Instant::now();
         let result = conn.block_on(upload_file(
