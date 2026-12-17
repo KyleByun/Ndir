@@ -158,10 +158,7 @@ pub fn entry_line(app: &App, e: &Entry, width: usize, selected: bool) -> Line<'s
     let fixed = SIZE_COL_W + 1 + time_w + 1;
     if rest >= fixed + 8 {
         let name_w = rest - fixed;
-        spans.push(Span::styled(
-            name_cell(app, &name, name_w, selected),
-            fg,
-        ));
+        spans.push(Span::styled(name_cell(app, &name, name_w, selected), fg));
         spans.push(Span::styled(" ", fg));
         spans.push(Span::styled(pad_left(&size, SIZE_COL_W), fg));
         spans.push(Span::styled(" ", fg));
@@ -350,7 +347,9 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         BarMod::Plain => String::new(),
         BarMod::Shift => " [SHIFT]".to_string(),
         BarMod::Ctrl => " [CTRL]".to_string(),
-        BarMod::Alt => " [ALT] Alt-F find history   Alt-R refresh   Ctrl-F1..F9 hotkeys".to_string(),
+        BarMod::Alt => {
+            " [ALT] Alt-F find history   Alt-R refresh   Ctrl-F1..F9 hotkeys".to_string()
+        }
     };
     if !tag.is_empty() {
         let style = Style::default()
@@ -390,7 +389,11 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         let kw = key.width() as u16;
         let label_w = label.width() as u16;
         // 흰 칸은 글자 양옆을 한 칸씩 띄워 경계선에 붙지 않게 한다.
-        let total = if white { kw + label_w + 3 } else { kw + label_w + 2 };
+        let total = if white {
+            kw + label_w + 3
+        } else {
+            kw + label_w + 2
+        };
         // 첫 항목 앞에는 경계선을 넣지 않는다(바 시작).
         let sep_w = u16::from(i > 0);
         let need = sep_w + total;
@@ -399,12 +402,9 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
             let short = sep_w + kw + 1;
             if x + short <= end {
                 if sep_w > 0 {
-                    frame.buffer_mut().set_string(
-                        x,
-                        area.y,
-                        FKEY_CELL_SEP,
-                        sep_style(white),
-                    );
+                    frame
+                        .buffer_mut()
+                        .set_string(x, area.y, FKEY_CELL_SEP, sep_style(white));
                     x += sep_w;
                 }
                 let style = if white {
@@ -415,9 +415,7 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
                 frame
                     .buffer_mut()
                     .set_string(x, area.y, &format!("{key} "), style);
-                app.hits
-                    .fkeys
-                    .push((Rect::new(x, area.y, kw + 1, 1), hit));
+                app.hits.fkeys.push((Rect::new(x, area.y, kw + 1, 1), hit));
             }
             break;
         }
@@ -434,12 +432,9 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
                 Rect::new(x, area.y, total, 1),
             );
             frame.buffer_mut().set_string(x + 1, area.y, &key, cell_key);
-            frame.buffer_mut().set_string(
-                x + 1 + kw,
-                area.y,
-                &format!(" {label} "),
-                cell_style,
-            );
+            frame
+                .buffer_mut()
+                .set_string(x + 1 + kw, area.y, &format!(" {label} "), cell_style);
         } else {
             frame.buffer_mut().set_string(x, area.y, &key, key_style);
             frame
@@ -606,8 +601,8 @@ fn draw_list(app: &mut App, frame: &mut Frame, area: Rect) {
         let line = entry_line(app, e, w as usize, selected);
         if selected {
             // 이름이 칸보다 길면 다음 프레임에서도 스크롤을 이어 가야 한다.
-            app.marquee_on = line.width() > 0
-                && e.name.width() > name_column_width(app, e, w as usize);
+            app.marquee_on =
+                line.width() > 0 && e.name.width() > name_column_width(app, e, w as usize);
         }
         frame.render_widget(Paragraph::new(line), rect);
     }
@@ -704,7 +699,9 @@ fn mnemonic_pos(label: &str, key: &str) -> Option<(usize, char)> {
     if chars.next().is_some() || !k.is_ascii_alphabetic() {
         return None;
     }
-    label.char_indices().find(|(_, c)| c.eq_ignore_ascii_case(&k))
+    label
+        .char_indices()
+        .find(|(_, c)| c.eq_ignore_ascii_case(&k))
 }
 
 fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
@@ -868,11 +865,19 @@ mod tests {
     }
 
     /// 액션 바(마지막 줄)를 (글자, 전경색) 목록으로 돌려준다.
-    fn action_bar(width: u16, height: u16, ctrl_held: bool) -> Vec<(String, ratatui::style::Color)> {
+    fn action_bar(
+        width: u16,
+        height: u16,
+        ctrl_held: bool,
+    ) -> Vec<(String, ratatui::style::Color)> {
         let dir = std::env::temp_dir().join(format!("ndir_actions_{width}"));
         let _ = std::fs::create_dir_all(&dir);
         let mut app = App::new(Config::default(), Some(dir));
-        app.bar_mod = if ctrl_held { BarMod::Ctrl } else { BarMod::Plain };
+        app.bar_mod = if ctrl_held {
+            BarMod::Ctrl
+        } else {
+            BarMod::Plain
+        };
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
@@ -897,7 +902,9 @@ mod tests {
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
             let buf = terminal.backend().buffer();
-            (0..100u16).map(|x| buf[(x, 1)].symbol().to_string()).collect()
+            (0..100u16)
+                .map(|x| buf[(x, 1)].symbol().to_string())
+                .collect()
         };
         // 첫 줄은 `..`, 그 다음이 폴더, 그 다음이 파일.
         let text = line(&mut app);
@@ -919,7 +926,11 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join("very-long-file-name.txt"), "x").unwrap();
         let mut app = App::new(Config::default(), Some(dir.clone()));
-        let idx = app.view.iter().position(|i| app.all[*i].name == "very-long-file-name.txt").unwrap();
+        let idx = app
+            .view
+            .iter()
+            .position(|i| app.all[*i].name == "very-long-file-name.txt")
+            .unwrap();
         app.sel = idx;
         let e = app.all[app.view[idx]].clone();
         // 폭 14 → 크기 칸도 못 넣는 구간(이름만 표시).
@@ -931,10 +942,12 @@ mod tests {
             );
         let later = entry_line(&app, &e, 14, true);
         let later_text: String = later.spans.iter().map(|s| s.content.to_string()).collect();
-        assert_ne!(first_text, later_text, "좁은 칸에서도 흐른다: {first_text:?}");
+        assert_ne!(
+            first_text, later_text,
+            "좁은 칸에서도 흐른다: {first_text:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn marquee_scrolls_right_then_back() {
@@ -947,17 +960,34 @@ mod tests {
         let hold = crate::app::MARQUEE_HOLD as u128;
         // 시작 시각을 과거로 옮겨 각 단계의 오프셋을 확인한다.
         let offset_at = |app: &mut App, ms: u128| {
-            app.marquee_start = std::time::Instant::now() - std::time::Duration::from_millis(ms as u64);
+            app.marquee_start =
+                std::time::Instant::now() - std::time::Duration::from_millis(ms as u64);
             app.marquee_offset(name_w, text_w)
         };
         assert_eq!(offset_at(&mut app, 0), 0, "처음엔 멈춰 있다");
-        assert_eq!(offset_at(&mut app, step * (hold - 1)), 0, "hold 동안 그대로");
+        assert_eq!(
+            offset_at(&mut app, step * (hold - 1)),
+            0,
+            "hold 동안 그대로"
+        );
         assert_eq!(offset_at(&mut app, step * hold), 0, "hold 끝까지 그대로");
         assert_eq!(offset_at(&mut app, step * (hold + 1)), 1, "그 다음 한 칸씩");
         assert_eq!(offset_at(&mut app, step * (hold + 9)), 9);
-        assert_eq!(offset_at(&mut app, step * (hold + 10)), 10, "오른쪽 끝(확장자까지)");
-        assert_eq!(offset_at(&mut app, step * (hold + 10 + hold)), 10, "끝에서 잠깐 멈춘다");
-        assert_eq!(offset_at(&mut app, step * (hold + 10 + hold + 1)), 9, "되돌아오기 시작");
+        assert_eq!(
+            offset_at(&mut app, step * (hold + 10)),
+            10,
+            "오른쪽 끝(확장자까지)"
+        );
+        assert_eq!(
+            offset_at(&mut app, step * (hold + 10 + hold)),
+            10,
+            "끝에서 잠깐 멈춘다"
+        );
+        assert_eq!(
+            offset_at(&mut app, step * (hold + 10 + hold + 1)),
+            9,
+            "되돌아오기 시작"
+        );
         // 넘치지 않으면 스크롤하지 않는다.
         assert_eq!(app.marquee_offset(30, 20), 0);
         let _ = std::fs::remove_dir_all(&dir);
@@ -970,7 +1000,11 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join("a.txt"), "x").unwrap();
         let app = App::new(Config::default(), Some(dir.clone()));
-        let e = &app.all[app.view.iter().position(|i| app.all[*i].name == "a.txt").unwrap()];
+        let e = &app.all[app
+            .view
+            .iter()
+            .position(|i| app.all[*i].name == "a.txt")
+            .unwrap()];
         let time = e.short_time(&app.date_fmt);
         let line = entry_line(&app, e, 60, false);
         let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();
@@ -980,10 +1014,13 @@ mod tests {
         );
         // 이름 칸 폭 = 전체 - (크기 9 + 구분 2 + 시간 폭)
         let name_w = name_column_width(&app, e, 60);
-        assert_eq!(name_w + SIZE_COL_W + 2 + time.width(), 60, "폭이 정확히 맞는다");
+        assert_eq!(
+            name_w + SIZE_COL_W + 2 + time.width(),
+            60,
+            "폭이 정확히 맞는다"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn modifier_bar_does_not_repeat_the_chord_per_key() {
@@ -1000,7 +1037,10 @@ mod tests {
             let text: String = (0..110u16)
                 .map(|x| buf[(x, 0)].symbol().to_string())
                 .collect();
-            assert!(text.contains(tag), "{tag} 배지가 왼쪽에 있어야 한다: {text:?}");
+            assert!(
+                text.contains(tag),
+                "{tag} 배지가 왼쪽에 있어야 한다: {text:?}"
+            );
             assert!(text.contains("F1"), "{text:?}");
             assert!(!text.contains("C-F1"), "C-F1 로 쓰지 않는다: {text:?}");
             assert!(!text.contains("S-F"), "S-F 로 쓰지 않는다: {text:?}");
@@ -1037,7 +1077,10 @@ mod tests {
             row.iter().filter(|(_, fg)| *fg == c).count()
         };
         let yellow = color(Config::default().theme.action_key);
-        assert!(count(&plain, Color::LightRed) == 0, "Ctrl 을 안 누르면 붉은 글자가 없다");
+        assert!(
+            count(&plain, Color::LightRed) == 0,
+            "Ctrl 을 안 누르면 붉은 글자가 없다"
+        );
         assert!(count(&plain, yellow) >= 5, "노란 핫키 글자들");
         assert!(
             count(&held, Color::LightRed) >= 5,
@@ -1109,9 +1152,8 @@ mod tests {
         };
         // F1·F2(지정된 핫키)는 테마 색 그대로 — 키 블록 뒤 라벨 영역이 바탕색이다.
         // (키 블록 자체는 흰색이므로 라벨 영역으로 구분한다.)
-        let label_bg = |key: &str, span: usize| -> ratatui::style::Color {
-            row[cols(key)[0] + span + 1].1
-        };
+        let label_bg =
+            |key: &str, span: usize| -> ratatui::style::Color { row[cols(key)[0] + span + 1].1 };
         for (key, span) in [("F1", 2), ("F2", 2)] {
             assert_ne!(
                 label_bg(key, span),
@@ -1120,15 +1162,14 @@ mod tests {
             );
         }
         for (key, span) in [("F3", 2), ("F9", 2), ("Setup", 4)] {
-            assert_eq!(
-                label_bg(key, span),
-                FKEY_CELL_BG,
-                "{key} 는 라벨까지 흰 칸"
-            );
+            assert_eq!(label_bg(key, span), FKEY_CELL_BG, "{key} 는 라벨까지 흰 칸");
         }
         // F10/F11/F12 는 하단 액션 바에 있으므로 상단에서 뺐다.
         for key in ["F10", "F11", "F12"] {
-            assert!(cols(key).is_empty(), "{key} 는 상단 바에 없어야 한다: {text:?}");
+            assert!(
+                cols(key).is_empty(),
+                "{key} 는 상단 바에 없어야 한다: {text:?}"
+            );
         }
         // 칸 경계는 얇은 세로줄 글자 한 칸씩.
         let seps: Vec<usize> = cols(FKEY_CELL_SEP);

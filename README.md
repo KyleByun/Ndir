@@ -436,7 +436,10 @@ Register a server once, then copy files or folders to it over SFTP.
   the item under the cursor) to the **other pane's current folder** — local → server uploads
   into the remote folder, and (with the network window focused) remote → local downloads
   into the local folder. A single selected folder is copied under its own name. Overwrite
-  conflicts ask first: Overwrite / Overwrite all / Skip / Skip all / Cancel. A selected file
+  conflicts ask first: Overwrite / Overwrite all / Skip / Skip all / Cancel. Only the selected
+  items are collected (a selected file is copied without scanning the other folders beside
+  it), and the remote list reloads when a transfer finishes so new files and sizes appear at
+  once. A selected file
   that can no longer be read is listed as a failure with its reason instead of being dropped
   silently — every such file is shown, in a scrollable window after the transfer.
 - **`Ctrl-P`** compares the selected file or folder with one you pick on the **other side**:
@@ -956,7 +959,9 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   **포커스가 있는 쪽**의 선택(표시한 항목, 없으면 커서 항목)을 **반대쪽 창의 현재 폴더**로
   복사합니다 — 로컬 → 원격은 업로드, 원격 창에 포커스가 있을 때의 원격 → 로컬은
   다운로드입니다. 폴더 하나만 골랐으면 같은 이름의 폴더로 복사됩니다. 덮어쓰기 충돌은
-  먼저 묻습니다: 덮어쓰기 / 모두 덮어쓰기 / 건너뛰기 / 모두 건너뛰기 / 취소. 고른 파일 중
+  먼저 묻습니다: 덮어쓰기 / 모두 덮어쓰기 / 건너뛰기 / 모두 건너뛰기 / 취소. 고른 항목만
+  수집하므로(고른 파일 하나를 옮길 때 옆의 다른 폴더는 훑지 않는다) 전송이 끝나면 원격
+  목록을 자동으로 다시 읽어 새 파일·바뀐 크기가 바로 보입니다. 고른 파일 중
   읽을 수 없게 된 항목은 조용히 빠지지 않고 이름과 이유를 실패로 보고하며, 몇 개든 전부
   스크롤 가능한 창에 보여 줍니다.
 - **`Ctrl-P`** 는 선택한 파일·폴더를 **반대쪽에서 고른** 항목과 비교합니다: 포커스가 있는

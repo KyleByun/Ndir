@@ -199,7 +199,11 @@ fn hex_lines(bytes: &[u8]) -> Vec<String> {
         }
         line.push(' ');
         for b in chunk {
-            let c = if (0x20..0x7f).contains(b) { *b as char } else { '.' };
+            let c = if (0x20..0x7f).contains(b) {
+                *b as char
+            } else {
+                '.'
+            };
             line.push(c);
         }
         out.push(line);
@@ -224,7 +228,11 @@ fn line_matches(line: &str, needle: &[char], ignore_case: bool) -> Vec<usize> {
     let last = chars.len() - needle.len();
     let mut i = 0;
     while i <= last {
-        if needle.iter().enumerate().all(|(k, nc)| same(chars[i + k], *nc)) {
+        if needle
+            .iter()
+            .enumerate()
+            .all(|(k, nc)| same(chars[i + k], *nc))
+        {
             out.push(i);
             i += needle.len();
         } else {
@@ -278,7 +286,9 @@ impl ZipState {
 
     /// 현재 선택 항목을 지정/해제한다. 디렉토리는 그 하위 전체를 함께 지정한다.
     pub fn toggle_mark(&mut self) {
-        let Some(e) = self.entries.get(self.sel) else { return };
+        let Some(e) = self.entries.get(self.sel) else {
+            return;
+        };
         let name = e.name.clone();
         if self.marked.contains(&name) {
             self.marked.remove(&name);
@@ -331,7 +341,9 @@ impl ZipState {
         let mut written = 0usize;
         for i in 0..ar.len() {
             let Ok(mut f) = ar.by_index(i) else { continue };
-            let Some(rel) = f.enclosed_name() else { continue };
+            let Some(rel) = f.enclosed_name() else {
+                continue;
+            };
             let name = f.name().unwrap_or_default().to_string();
             if !self.marked.is_empty() {
                 let hit = self.marked.contains(&name)
@@ -435,7 +447,11 @@ mod tests {
         fs::write(&p, [0u8, 1, 2, 3]).unwrap();
         let v = ViewState::from_file(&p).unwrap();
         assert!(v.hex, "이진 파일은 hex 로 연다");
-        assert!(v.lines[0].starts_with("00000000  00 01 02 03"), "{}", v.lines[0]);
+        assert!(
+            v.lines[0].starts_with("00000000  00 01 02 03"),
+            "{}",
+            v.lines[0]
+        );
         assert!(v.title.ends_with("(hex)"));
         let _ = fs::remove_file(p);
     }
@@ -468,14 +484,24 @@ mod tests {
         let mut v = search_view(&["first ERROR here", "second error here", "nothing"]);
         v.set_query("error");
         assert_eq!(v.hits.len(), 2, "소문자만 있으면 대소문자를 무시한다");
-        assert_eq!(v.hits[0], Hit { line: 0, start: 6, len: 5 });
+        assert_eq!(
+            v.hits[0],
+            Hit {
+                line: 0,
+                start: 6,
+                len: 5
+            }
+        );
     }
 
     #[test]
     fn search_keeps_case_for_uppercase_query() {
         let mut v = search_view(&["first ERROR here", "second error here"]);
         v.set_query("Error");
-        assert!(v.hits.is_empty(), "대문자가 섞이면 정확히 일치하는 것만 찾는다");
+        assert!(
+            v.hits.is_empty(),
+            "대문자가 섞이면 정확히 일치하는 것만 찾는다"
+        );
     }
 
     #[test]

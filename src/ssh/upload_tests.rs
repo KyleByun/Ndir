@@ -99,7 +99,11 @@ fn upload_creates_folders_and_files_inside_the_target() {
             file("sub/deep/data.txt", 11, None),
             file("top.bin", 1000, None),
         ],
-        dirs: vec!["sub".to_string(), "sub/deep".to_string(), "emptydir".to_string()],
+        dirs: vec![
+            "sub".to_string(),
+            "sub/deep".to_string(),
+            "emptydir".to_string(),
+        ],
         warnings: Vec::new(),
         missing: Vec::new(),
     };
@@ -143,7 +147,10 @@ fn upload_replaces_existing_file_and_keeps_no_partials() {
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
     assert!(summary.contains("1 uploaded"), "요약: {summary}");
-    assert_eq!(std::fs::read(remote.join("a.txt")).unwrap(), b"new contents");
+    assert_eq!(
+        std::fs::read(remote.join("a.txt")).unwrap(),
+        b"new contents"
+    );
     let names: Vec<String> = std::fs::read_dir(&remote)
         .unwrap()
         .flatten()
@@ -194,9 +201,15 @@ fn upload_failure_keeps_the_existing_remote_file() {
             b"original",
             "실패했으면 기존 파일이 그대로여야 한다"
         );
-        assert!(infos.iter().any(|s| s.contains("keep.txt")), "원인: {infos:?}");
+        assert!(
+            infos.iter().any(|s| s.contains("keep.txt")),
+            "원인: {infos:?}"
+        );
     } else {
-        assert_eq!(std::fs::read(remote.join("keep.txt")).unwrap(), b"fresh data");
+        assert_eq!(
+            std::fs::read(remote.join("keep.txt")).unwrap(),
+            b"fresh data"
+        );
     }
     #[cfg(unix)]
     {
@@ -323,12 +336,18 @@ fn upload_cancel_keeps_the_counts_and_earlier_errors() {
         summary.contains("cancelled"),
         "마지막 파일을 쓰다 취소해도 cancelled 로 보고한다: {summary}"
     );
-    assert!(summary.contains("1 failed"), "앞 파일의 실패는 남는다: {summary}");
+    assert!(
+        summary.contains("1 failed"),
+        "앞 파일의 실패는 남는다: {summary}"
+    );
     assert!(
         infos.iter().any(|s| s.contains("missing.txt")),
         "실패 원인도 남는다: {infos:?}"
     );
-    assert!(!remote.join("big.bin").exists(), "취소된 파일은 확정되지 않는다");
+    assert!(
+        !remote.join("big.bin").exists(),
+        "취소된 파일은 확정되지 않는다"
+    );
 }
 
 #[test]
@@ -421,9 +440,15 @@ fn upload_creates_an_empty_file() {
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
-    assert!(summary.contains("1 uploaded"), "요약: {summary} ({infos:?})");
+    assert!(
+        summary.contains("1 uploaded"),
+        "요약: {summary} ({infos:?})"
+    );
     assert!(remote.join("empty.txt").is_file(), "빈 파일이 만들어졌다");
-    assert_eq!(std::fs::metadata(remote.join("empty.txt")).unwrap().len(), 0);
+    assert_eq!(
+        std::fs::metadata(remote.join("empty.txt")).unwrap().len(),
+        0
+    );
     assert!(!remote.join(".empty.txt.ndir-part").exists());
 }
 
@@ -447,7 +472,10 @@ fn upload_overwrites_an_existing_file_with_an_empty_one() {
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
-    assert!(summary.contains("1 uploaded"), "요약: {summary} ({infos:?})");
+    assert!(
+        summary.contains("1 uploaded"),
+        "요약: {summary} ({infos:?})"
+    );
     assert_eq!(std::fs::read(remote.join("data.txt")).unwrap(), b"");
 }
 
@@ -534,7 +562,9 @@ fn upload_reports_missing_local_files_as_failures() {
         "누락을 실패로 센다: {summary}"
     );
     assert!(
-        infos.iter().any(|s| s.contains("gone.txt") && s.contains("No such file")),
+        infos
+            .iter()
+            .any(|s| s.contains("gone.txt") && s.contains("No such file")),
         "실패한 이름과 이유가 결과 창에 남는다: {infos:?}"
     );
     assert_eq!(std::fs::read(remote.join("ok.txt")).unwrap(), b"ok");
@@ -635,15 +665,15 @@ fn compare_reports_local_and_remote_differences() {
         .recv_timeout(WAIT)
         .expect("compare result")
         .expect("compare ok");
-    let state = |rel: &str| {
-        result
-            .rows
-            .iter()
-            .find(|r| r.rel == rel)
-            .map(|r| r.state)
-    };
-    assert_eq!(state("local.txt"), Some(super::compare::CompareState::LocalOnly));
-    assert_eq!(state("remote.txt"), Some(super::compare::CompareState::RemoteOnly));
+    let state = |rel: &str| result.rows.iter().find(|r| r.rel == rel).map(|r| r.state);
+    assert_eq!(
+        state("local.txt"),
+        Some(super::compare::CompareState::LocalOnly)
+    );
+    assert_eq!(
+        state("remote.txt"),
+        Some(super::compare::CompareState::RemoteOnly)
+    );
     assert_eq!(state("same.txt"), Some(super::compare::CompareState::Same));
     let (files, _dirs) = result.upload_plan(super::compare::UploadScope::Changed);
     let names: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
@@ -664,8 +694,11 @@ fn compare_reports_unreadable_remote_folders() {
     let remote = sshd.remote_dir("dest");
     std::fs::create_dir_all(remote.join("secret")).unwrap();
     std::fs::write(remote.join("secret/file.txt"), b"x").unwrap();
-    std::fs::set_permissions(remote.join("secret"), std::fs::Permissions::from_mode(0o000))
-        .unwrap();
+    std::fs::set_permissions(
+        remote.join("secret"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
     let unreadable = std::fs::read_dir(remote.join("secret")).is_err();
 
     let job = spawn_compare(
@@ -679,8 +712,11 @@ fn compare_reports_unreadable_remote_folders() {
         .recv_timeout(WAIT)
         .expect("compare result")
         .expect("compare ok");
-    std::fs::set_permissions(remote.join("secret"), std::fs::Permissions::from_mode(0o755))
-        .unwrap();
+    std::fs::set_permissions(
+        remote.join("secret"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     if !unreadable {
         // root 권한으로 도는 환경에서는 이 시나리오를 만들 수 없다.
         return;
@@ -807,7 +843,10 @@ fn download_conflict_can_skip_or_overwrite() {
         local.path().to_path_buf(),
     );
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
-    assert!(summary.contains("0 downloaded") && summary.contains("1 skipped"), "{summary}");
+    assert!(
+        summary.contains("0 downloaded") && summary.contains("1 skipped"),
+        "{summary}"
+    );
     assert_eq!(std::fs::read(local.path().join("a.txt")).unwrap(), b"keep");
 
     let mut handle = spawn_download(
@@ -818,7 +857,10 @@ fn download_conflict_can_skip_or_overwrite() {
     );
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
     assert!(summary.contains("1 downloaded"), "{summary}");
-    assert_eq!(std::fs::read(local.path().join("a.txt")).unwrap(), b"remote");
+    assert_eq!(
+        std::fs::read(local.path().join("a.txt")).unwrap(),
+        b"remote"
+    );
     // 백업·part 파일이 남지 않는다.
     let left: Vec<String> = std::fs::read_dir(local.path())
         .unwrap()

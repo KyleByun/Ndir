@@ -140,7 +140,6 @@ impl McdNode {
     }
 }
 
-
 /// 드라이브 노드를 펼치고 그 안에서 `cwd` 까지 내려간다.
 fn open_drive(nodes: &mut [McdNode], cwd: &Path, drive: &Path, show_hidden: bool) {
     let Some(node) = nodes.iter_mut().find(|n| n.path == drive) else {
@@ -158,9 +157,8 @@ impl McdState {
     /// 상태 메시지를 띄운다. 몇 초 뒤 자동으로 사라지고 하단 키 안내가 돌아온다.
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
-        self.status_until = Some(
-            std::time::Instant::now() + std::time::Duration::from_secs(STATUS_SECONDS),
-        );
+        self.status_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(STATUS_SECONDS));
     }
 
     /// 지금 보여 줄 상태 메시지. 시간이 지났으면 지우고 None(하단 안내로 복귀).
@@ -295,7 +293,13 @@ impl McdState {
     }
 
     pub fn visible(&self) -> Vec<VisibleRow> {
-        fn walk(node: &McdNode, depth: usize, prefix: String, last: bool, out: &mut Vec<VisibleRow>) {
+        fn walk(
+            node: &McdNode,
+            depth: usize,
+            prefix: String,
+            last: bool,
+            out: &mut Vec<VisibleRow>,
+        ) {
             let connector = if depth == 0 {
                 String::new()
             } else if last {
@@ -373,7 +377,10 @@ impl McdState {
             return;
         }
         // 위쪽으로 훑어 한 단계 얕은 행(부모)을 찾는다.
-        if let Some(idx) = (0..self.sel).rev().find(|&i| rows[i].depth + 1 == row.depth) {
+        if let Some(idx) = (0..self.sel)
+            .rev()
+            .find(|&i| rows[i].depth + 1 == row.depth)
+        {
             self.sel = idx;
         }
     }
@@ -398,12 +405,14 @@ impl McdState {
             self.apply_saved_sizes();
             // 펼친 노드의 첫 자식은 바로 다음 행이다.
             let rows = self.visible();
-            if rows.get(self.sel + 1).is_some_and(|r| r.depth == row.depth + 1) {
+            if rows
+                .get(self.sel + 1)
+                .is_some_and(|r| r.depth == row.depth + 1)
+            {
                 self.sel += 1;
             }
         }
     }
-
 
     /// 숨김 표시를 바꾸고 트리를 다시 읽는다(펼쳐 둔 상태는 유지).
     pub fn set_show_hidden(&mut self, show_hidden: bool) {
@@ -539,11 +548,25 @@ mod tests {
         fs::create_dir_all(base.join("a/b")).unwrap();
         let drives = vec![PathBuf::from("/"), base.clone()];
         let mut st = McdState::with_drives(&base.join("a/b"), drives, true);
-        let before: Vec<String> = st.visible().iter().map(|r| r.path.display().to_string()).collect();
-        assert!(before.iter().any(|p| p.ends_with("a/b")), "처음부터 펼쳐져야: {before:?}");
+        let before: Vec<String> = st
+            .visible()
+            .iter()
+            .map(|r| r.path.display().to_string())
+            .collect();
+        assert!(
+            before.iter().any(|p| p.ends_with("a/b")),
+            "처음부터 펼쳐져야: {before:?}"
+        );
         st.set_show_hidden(false);
-        let after: Vec<String> = st.visible().iter().map(|r| r.path.display().to_string()).collect();
-        assert!(after.iter().any(|p| p.ends_with("a/b")), "토글 뒤에도 펼쳐져야: {after:?}");
+        let after: Vec<String> = st
+            .visible()
+            .iter()
+            .map(|r| r.path.display().to_string())
+            .collect();
+        assert!(
+            after.iter().any(|p| p.ends_with("a/b")),
+            "토글 뒤에도 펼쳐져야: {after:?}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -557,7 +580,11 @@ mod tests {
         let mut st = McdState::with_drives(&base, vec![PathBuf::from("/")], true);
         st.expand_here();
         // ccc 를 고른 뒤 숨김을 끈다(목록 길이가 줄어든다).
-        let idx = st.visible().iter().position(|r| r.path == base.join("ccc")).expect("ccc 행");
+        let idx = st
+            .visible()
+            .iter()
+            .position(|r| r.path == base.join("ccc"))
+            .expect("ccc 행");
         st.sel = idx;
         st.set_show_hidden(false);
         assert_eq!(
@@ -575,7 +602,11 @@ mod tests {
         fs::create_dir_all(base.join("a/b")).unwrap();
         let mut st = McdState::with_drives(&base.join("a/b"), vec![PathBuf::from("/")], true);
         st.set_show_hidden(false);
-        let paths: Vec<String> = st.visible().iter().map(|r| r.path.display().to_string()).collect();
+        let paths: Vec<String> = st
+            .visible()
+            .iter()
+            .map(|r| r.path.display().to_string())
+            .collect();
         assert!(
             paths.iter().any(|p| p.ends_with("a/b")),
             "cwd 까지 펼쳐진 채로 보여야 한다: {paths:?}"
@@ -621,7 +652,9 @@ mod tests {
         let mut st = McdState::new(&base, true);
         st.expand_here();
         let has = |st: &McdState, name: &str| {
-            st.visible().iter().any(|r| r.path.file_name().is_some_and(|n| n == name))
+            st.visible()
+                .iter()
+                .any(|r| r.path.file_name().is_some_and(|n| n == name))
         };
         assert!(has(&st, ".hid"), "기본은 숨김 폴더도 보인다");
         // 끄면 사라지고, 켜면 다시 나온다.
@@ -659,11 +692,21 @@ mod tests {
         let rows = st.visible();
         if st.drives.len() >= 2 {
             let tops: Vec<_> = rows.iter().filter(|r| r.depth == 0).collect();
-            assert_eq!(tops.len(), st.drives.len(), "드라이브마다 최상단 항목이 하나");
+            assert_eq!(
+                tops.len(),
+                st.drives.len(),
+                "드라이브마다 최상단 항목이 하나"
+            );
             let paths: Vec<PathBuf> = tops.iter().map(|r| r.path.clone()).collect();
             assert_eq!(paths, st.drives, "드라이브 목록이 그대로 최상단에 놓인다");
-            assert!(tops.iter().all(|r| r.label.is_some()), "경로 대신 이름을 보여 준다");
-            assert!(tops.iter().any(|r| r.path == st.root && r.expanded), "현재 드라이브만 펼친다");
+            assert!(
+                tops.iter().all(|r| r.label.is_some()),
+                "경로 대신 이름을 보여 준다"
+            );
+            assert!(
+                tops.iter().any(|r| r.path == st.root && r.expanded),
+                "현재 드라이브만 펼친다"
+            );
         } else {
             assert_eq!(rows.iter().filter(|r| r.depth == 0).count(), 1);
         }
@@ -723,14 +766,15 @@ mod tests {
             crate::size_index::store_many(&measured);
             st.apply_saved_sizes();
             // 그 행에 크기가 실린다.
-            let row = st.visible().into_iter().find(|r| r.path == base.join("big")).unwrap();
+            let row = st
+                .visible()
+                .into_iter()
+                .find(|r| r.path == base.join("big"))
+                .unwrap();
             assert_eq!(row.size, Some(4000), "행에 크기가 표시된다");
             // 하위 폴더(nested)의 크기도 함께 저장된다.
             let saved = crate::size_index::load();
-            assert_eq!(
-                saved.get(&base.join("big")).map(|e| e.0),
-                Some(4000)
-            );
+            assert_eq!(saved.get(&base.join("big")).map(|e| e.0), Some(4000));
             assert_eq!(
                 saved.get(&base.join("big/nested")).map(|e| e.0),
                 Some(2500),
@@ -769,7 +813,11 @@ mod tests {
         let dir = std::env::temp_dir();
         let mut st = McdState::new(&dir, true);
         st.set_status("Rescan done: /tmp");
-        assert_eq!(st.active_status(), Some("Rescan done: /tmp"), "처음엔 보인다");
+        assert_eq!(
+            st.active_status(),
+            Some("Rescan done: /tmp"),
+            "처음엔 보인다"
+        );
         // 시간이 지난 상태로 만든다.
         st.status_until = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         assert_eq!(st.active_status(), None, "시간이 지나면 사라진다");
@@ -781,8 +829,15 @@ mod tests {
         let cwd = std::env::temp_dir();
         let st = McdState::with_drives(&cwd, vec![PathBuf::from("/")], true);
         let rows = st.visible();
-        assert_eq!(rows.iter().filter(|r| r.depth == 0).count(), 1, "드라이브 1개면 루트 하나");
-        assert!(rows[0].label.is_none(), "드라이브 목록이 없으면 이름표도 없다");
+        assert_eq!(
+            rows.iter().filter(|r| r.depth == 0).count(),
+            1,
+            "드라이브 1개면 루트 하나"
+        );
+        assert!(
+            rows[0].label.is_none(),
+            "드라이브 목록이 없으면 이름표도 없다"
+        );
         assert_eq!(st.root, PathBuf::from("/"));
     }
 
@@ -797,4 +852,3 @@ mod tests {
         assert!(!st.is_drive_root(&cwd.join("ndir_probe")));
     }
 }
-

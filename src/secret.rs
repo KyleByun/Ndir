@@ -41,10 +41,7 @@ fn load_entries(dir: &std::path::Path) -> BTreeMap<String, String> {
     }
 }
 
-fn save_entries(
-    dir: &std::path::Path,
-    entries: &BTreeMap<String, String>,
-) -> io::Result<()> {
+fn save_entries(dir: &std::path::Path, entries: &BTreeMap<String, String>) -> io::Result<()> {
     let file = VaultFile {
         version: 1,
         entries: entries.clone(),

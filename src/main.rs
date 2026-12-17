@@ -11,8 +11,8 @@ mod secret;
 mod servers;
 mod settings;
 mod size_index;
-mod ssh;
 mod snap;
+mod ssh;
 mod task;
 mod ui;
 mod ui_dialogs;
@@ -58,9 +58,8 @@ fn keylog(msg: &str) {
 }
 
 /// 기본 세트. Ctrl/Shift 단독 입력을 받으려면 REPORT_ALL_KEYS 가 반드시 필요하다.
-const FLAGS_BASE: u8 =
-    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES.bits()
-        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES.bits();
+const FLAGS_BASE: u8 = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES.bits()
+    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES.bits();
 const FLAG_ALL_KEYS: u8 = KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES.bits();
 
 fn init_terminal() -> io::Result<Tui> {
@@ -80,12 +79,7 @@ fn apply_keyboard_flags(terminal: &mut Tui, flags: u8) {
     pop_keyboard_flags(terminal.backend_mut());
     if flags != 0 {
         let f = KeyboardEnhancementFlags::from_bits_truncate(flags);
-        if execute!(
-            terminal.backend_mut(),
-            PushKeyboardEnhancementFlags(f)
-        )
-        .is_ok()
-        {
+        if execute!(terminal.backend_mut(), PushKeyboardEnhancementFlags(f)).is_ok() {
             KEY_FLAGS.store(flags, Ordering::Relaxed);
             keylog(&format!("push flags=0b{flags:04b}"));
         }
@@ -151,10 +145,20 @@ fn poll_modifier_bar(app: &mut App) -> bool {
 /// CSI u 질의가 실패해도 널리 알려진 kitty 호환 터미널이면 지원으로 본다.
 fn env_supports_kitty() -> bool {
     let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
-    let program = std::env::var("TERM_PROGRAM").unwrap_or_default().to_lowercase();
-    if ["kitty", "ghostty", "wezterm", "foot", "alacritty", "rio", "contour"]
-        .iter()
-        .any(|t| term.contains(t) || program.contains(t))
+    let program = std::env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_lowercase();
+    if [
+        "kitty",
+        "ghostty",
+        "wezterm",
+        "foot",
+        "alacritty",
+        "rio",
+        "contour",
+    ]
+    .iter()
+    .any(|t| term.contains(t) || program.contains(t))
     {
         return true;
     }
@@ -165,9 +169,14 @@ fn env_supports_kitty() -> bool {
         return true;
     }
     // 각 터미널이 남기는 고유 환경변수
-    ["KITTY_WINDOW_ID", "WEZTERM_EXECUTABLE", "GHOSTTY_RESOURCES_DIR", "ALACRITTY_LOG"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some())
+    [
+        "KITTY_WINDOW_ID",
+        "WEZTERM_EXECUTABLE",
+        "GHOSTTY_RESOURCES_DIR",
+        "ALACRITTY_LOG",
+    ]
+    .iter()
+    .any(|k| std::env::var_os(k).is_some())
 }
 
 /// 지금 상태에서 필요한 플래그. 텍스트 입력창에서는 IME 입력을 방해하지 않도록
@@ -208,7 +217,11 @@ fn suspend<F: FnOnce()>(terminal: &mut Tui, f: F) {
     let _ = terminal.show_cursor();
     f();
     let _ = enable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen, EnableMouseCapture);
+    let _ = execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture
+    );
     let _ = terminal.clear();
 }
 
@@ -382,7 +395,9 @@ fn copy_binary(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
         Err(e) => {
             eprintln!("could not install {}: {e}", to.display());
             if cfg!(windows) {
-                eprintln!("(if ndir is running from that folder, close it and run --install again)");
+                eprintln!(
+                    "(if ndir is running from that folder, close it and run --install again)"
+                );
             }
             Err(e)
         }
@@ -609,7 +624,7 @@ fn main() -> io::Result<()> {
                     }
                 }
                 Event::Mouse(m) => app.handle_mouse(m),
-                        Event::Resize(_, _) => {}
+                Event::Resize(_, _) => {}
                 _ => {}
             }
             dirty = true;
@@ -623,7 +638,9 @@ fn main() -> io::Result<()> {
 }
 
 fn run_pending(app: &mut App, terminal: &mut Tui) {
-    let Some(req) = app.run_request.take() else { return };
+    let Some(req) = app.run_request.take() else {
+        return;
+    };
     let cwd = app.cwd.clone();
     let cmd = req.cmd.clone();
     if req.capture {
@@ -679,10 +696,16 @@ mod install_tests {
 
     #[test]
     fn path_key_ignores_trailing_separators() {
-        assert_eq!(path_key(std::path::Path::new("/home/a/bin/")), "/home/a/bin");
+        assert_eq!(
+            path_key(std::path::Path::new("/home/a/bin/")),
+            "/home/a/bin"
+        );
         assert_eq!(path_key(std::path::Path::new("/home/a/bin")), "/home/a/bin");
         // 백슬래시는 슬래시로 정규화된다(윈도우 경로를 리눅스에서도 비교 가능).
-        assert_eq!(path_key(std::path::Path::new("C:\\Users\\a\\bin")), "C:/Users/a/bin");
+        assert_eq!(
+            path_key(std::path::Path::new("C:\\Users\\a\\bin")),
+            "C:/Users/a/bin"
+        );
     }
 
     #[test]

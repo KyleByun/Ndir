@@ -113,7 +113,9 @@ impl DisplayItem {
             DisplayItem::ShowAttrs => cfg.show_attrs = !cfg.show_attrs,
             DisplayItem::Lowercase => cfg.lowercase = !cfg.lowercase,
             DisplayItem::ExesOnly => cfg.exes_only = !cfg.exes_only,
-            DisplayItem::Columns => cfg.columns = if cfg.columns >= 4 { 2 } else { cfg.columns + 1 },
+            DisplayItem::Columns => {
+                cfg.columns = if cfg.columns >= 4 { 2 } else { cfg.columns + 1 }
+            }
             DisplayItem::DateFormat => cfg.date_format = next_date_format(&cfg.date_format),
             DisplayItem::SortKey => cfg.sort = cfg.sort.cycle(1),
             DisplayItem::Descending => cfg.descending = !cfg.descending,
@@ -341,9 +343,8 @@ impl SettingsState {
     /// 상태 메시지를 띄운다(몇 초 뒤 사라지고 안내문이 돌아온다).
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
-        self.status_until = Some(
-            std::time::Instant::now() + std::time::Duration::from_secs(STATUS_SECONDS),
-        );
+        self.status_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(STATUS_SECONDS));
     }
 
     /// 지금 보여 줄 상태 메시지 — 만료됐으면 지우고 None.
@@ -472,7 +473,8 @@ pub fn font_help() -> Vec<String> {
         "  Windows Terminal : Settings > Profile > Appearance > Font".to_string(),
         "  cmd.exe          : right-click title bar > Properties > Font".to_string(),
         String::new(),
-        "Recommendation: a monospace font (D2Coding, Nanum Gothic Coding, JetBrains Mono)".to_string(),
+        "Recommendation: a monospace font (D2Coding, Nanum Gothic Coding, JetBrains Mono)"
+            .to_string(),
         "Use a monospace font where CJK glyphs are exactly two cells wide.".to_string(),
     ]
 }

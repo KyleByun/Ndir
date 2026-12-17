@@ -88,18 +88,19 @@ impl Entry {
         match self.ext.as_str() {
             "exe" | "com" | "msi" | "app" | "run" | "elf" | "bin" => Category::Exe,
             "bat" | "cmd" | "sh" | "zsh" | "fish" | "ps1" => Category::Bat,
-            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "lzh" | "arj" | "alz"
-            | "egg" | "cab" | "iso" | "tgz" | "zst" => Category::Archive,
-            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tif"
-            | "tiff" | "psd" | "heic" => Category::Image,
-            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mp4" | "mkv" | "avi" | "mov"
-            | "webm" | "wmv" | "ts" => Category::Media,
-            "txt" | "md" | "pdf" | "doc" | "docx" | "hwp" | "hwpx" | "odt" | "rtf"
-            | "xls" | "xlsx" | "ppt" | "pptx" | "csv" => Category::Doc,
-            "rs" | "c" | "h" | "cpp" | "cc" | "hpp" | "py" | "js" | "jsx"
-            | "tsx" | "go" | "java" | "kt" | "swift" | "rb" | "php" | "html" | "htm"
-            | "css" | "scss" | "json" | "toml" | "yaml" | "yml" | "xml" | "ini"
-            | "conf" | "sql" | "lua" | "vim" => Category::Source,
+            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "lzh" | "arj" | "alz" | "egg"
+            | "cab" | "iso" | "tgz" | "zst" => Category::Archive,
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tif" | "tiff"
+            | "psd" | "heic" => Category::Image,
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "mp4" | "mkv" | "avi" | "mov" | "webm"
+            | "wmv" | "ts" => Category::Media,
+            "txt" | "md" | "pdf" | "doc" | "docx" | "hwp" | "hwpx" | "odt" | "rtf" | "xls"
+            | "xlsx" | "ppt" | "pptx" | "csv" => Category::Doc,
+            "rs" | "c" | "h" | "cpp" | "cc" | "hpp" | "py" | "js" | "jsx" | "tsx" | "go"
+            | "java" | "kt" | "swift" | "rb" | "php" | "html" | "htm" | "css" | "scss" | "json"
+            | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" | "sql" | "lua" | "vim" => {
+                Category::Source
+            }
             _ => Category::Other,
         }
     }
@@ -132,7 +133,9 @@ impl Entry {
             s.push(if self.is_dir { 'd' } else { '-' });
             if let Ok(md) = fs::metadata(&self.path) {
                 let mode = md.permissions().mode();
-                for bit in [0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001] {
+                for bit in [
+                    0o400, 0o200, 0o100, 0o040, 0o020, 0o010, 0o004, 0o002, 0o001,
+                ] {
                     s.push(if mode & bit != 0 { 'r' } else { '-' });
                 }
                 s
@@ -211,7 +214,10 @@ pub enum DateOrder {
 /// 보고 기본값(YY-MM-DD)을 쓴다.
 #[cfg(unix)]
 fn os_date_order() -> Option<DateOrder> {
-    let out = std::process::Command::new("date").arg("+%x").output().ok()?;
+    let out = std::process::Command::new("date")
+        .arg("+%x")
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -226,8 +232,14 @@ fn os_date_order() -> Option<DateOrder> {
         return None;
     }
     // 오늘의 월·일 값으로 어느 자리가 월인지 확인한다(2/2 자리 조합을 가릴 수 있다).
-    let month = std::process::Command::new("date").arg("+%m").output().ok()?;
-    let day = std::process::Command::new("date").arg("+%d").output().ok()?;
+    let month = std::process::Command::new("date")
+        .arg("+%m")
+        .output()
+        .ok()?;
+    let day = std::process::Command::new("date")
+        .arg("+%d")
+        .output()
+        .ok()?;
     let month: u32 = String::from_utf8_lossy(&month.stdout).trim().parse().ok()?;
     let day: u32 = String::from_utf8_lossy(&day.stdout).trim().parse().ok()?;
     parse_date_order(text.trim(), month, day)
@@ -248,7 +260,9 @@ pub fn parse_date_order(text: &str, month: u32, day: u32) -> Option<DateOrder> {
         Some(i) => i,
         None => {
             let month_at = runs.iter().position(|(_, v)| *v == month)?;
-            let day_at = runs.iter().position(|(_, v)| *v == day && runs[month_at].1 != day)?;
+            let day_at = runs
+                .iter()
+                .position(|(_, v)| *v == day && runs[month_at].1 != day)?;
             (0..3).find(|i| *i != month_at && *i != day_at)?
         }
     };
@@ -368,13 +382,20 @@ pub fn sort_entries(list: &mut [Entry], key: SortKey, dirs_first: bool, descendi
     let slice = &mut list[start..];
     slice.sort_by(|a, b| {
         if dirs_first && a.is_dir != b.is_dir {
-            return if a.is_dir { Ordering::Less } else { Ordering::Greater };
+            return if a.is_dir {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
         }
         let ord = match key {
             SortKey::Name => a.lower.cmp(&b.lower),
             SortKey::Ext => a.ext.cmp(&b.ext).then_with(|| a.lower.cmp(&b.lower)),
             SortKey::Size => b.size.cmp(&a.size).then_with(|| a.lower.cmp(&b.lower)),
-            SortKey::Time => b.modified.cmp(&a.modified).then_with(|| a.lower.cmp(&b.lower)),
+            SortKey::Time => b
+                .modified
+                .cmp(&a.modified)
+                .then_with(|| a.lower.cmp(&b.lower)),
             SortKey::None => Ordering::Equal,
         };
         if descending && key != SortKey::None {
@@ -453,8 +474,6 @@ pub fn size_with_unit(n: u64) -> String {
     }
     n.to_string()
 }
-
-
 
 /// 1024 단위로 B/K/M/G/T 축약 표기. 상태줄의 디스크 용량에 쓴다.
 pub fn human_bytes(n: u64) -> String {
@@ -581,8 +600,7 @@ pub fn quote_arg(p: &Path) -> String {
 const VIEWER_EXTS: &[&str] = &[
     // 문서
     "pdf", "epub", "mobi", "djvu", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "hwp", "hwpx",
-    "odt", "ods", "odp", "rtf", "pages", "numbers", "key", "ps",
-    // 이미지
+    "odt", "ods", "odp", "rtf", "pages", "numbers", "key", "ps", // 이미지
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "heic", "ico", "svg",
     // 미디어
     "mp3", "m4a", "flac", "ogg", "wav", "mp4", "m4v", "mkv", "avi", "mov", "webm", "wmv",
@@ -704,30 +722,9 @@ fn command_word(cmd: &str) -> String {
 /// 이들은 터미널이 필요 없어 화면 전환 없이 실행하고 출력도 파일로 받는다.
 pub fn is_gui_launcher(cmd: &str) -> bool {
     const LAUNCHERS: [&str; 24] = [
-        "xdg-open",
-        "gio",
-        "open",
-        "start",
-        "explorer",
-        "nautilus",
-        "dolphin",
-        "thunar",
-        "nemo",
-        "pcmanfm",
-        "code",
-        "subl",
-        "gedit",
-        "kate",
-        "mousepad",
-        "eog",
-        "feh",
-        "gimp",
-        "evince",
-        "okular",
-        "mpv",
-        "vlc",
-        "firefox",
-        "chromium",
+        "xdg-open", "gio", "open", "start", "explorer", "nautilus", "dolphin", "thunar", "nemo",
+        "pcmanfm", "code", "subl", "gedit", "kate", "mousepad", "eog", "feh", "gimp", "evince",
+        "okular", "mpv", "vlc", "firefox", "chromium",
     ];
     let word = command_word(cmd);
     let base = word
@@ -1000,7 +997,11 @@ fn run_shell_output(cmd: &str, cwd: &Path) -> io::Result<std::process::Output> {
     }
     #[cfg(not(windows))]
     {
-        Command::new("sh").arg("-c").arg(cmd).current_dir(cwd).output()
+        Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(cwd)
+            .output()
     }
 }
 
@@ -1037,7 +1038,6 @@ pub fn total_space(path: &Path) -> Option<u64> {
     fs2::total_space(path).ok()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,7 +1058,10 @@ mod tests {
             Some(DateOrder::DayMonthYear)
         );
         // 두 자리 연도도 연도로 인식한다.
-        assert_eq!(parse_date_order("26-12-14", 12, 14), Some(DateOrder::YearMonthDay));
+        assert_eq!(
+            parse_date_order("26-12-14", 12, 14),
+            Some(DateOrder::YearMonthDay)
+        );
         // 형식이 아니면 판단하지 않는다(기본값으로 떨어진다).
         assert_eq!(parse_date_order("2026", 12, 14), None);
     }
@@ -1188,7 +1191,10 @@ mod tests {
             let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
             if notepad.is_file() {
                 assert!(is_gui_command("notepad %F", cwd), "notepad 는 GUI 프로그램");
-                assert!(is_gui_command(&format!("\"{}\" x.txt", notepad.display()), cwd));
+                assert!(is_gui_command(
+                    &format!("\"{}\" x.txt", notepad.display()),
+                    cwd
+                ));
             }
         }
     }

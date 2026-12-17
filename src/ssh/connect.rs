@@ -35,7 +35,6 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
-
 }
 
 impl Drop for Secret {
@@ -115,7 +114,10 @@ struct ClientHandler {
 impl Handler for ClientHandler {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
         let fp = key_fingerprint(key);
         // 처음 보는 키는 절대 자동으로 받아들이지 않는다 — 호출자가 지문을 사용자에게
         // 보여 주고 신뢰를 확인한 뒤 `known_host_key` 로 다시 연결한다.
@@ -229,21 +231,26 @@ impl Connection {
         let auth = target.auth;
         let host = target.host.clone();
         let port = target.port;
-        let key_file = target.key_file.clone().map(|k| super::ssh_config::expand_home(&k));
+        let key_file = target
+            .key_file
+            .clone()
+            .map(|k| super::ssh_config::expand_home(&k));
         let password = cred.password.clone();
         let passphrase = cred.passphrase.clone();
 
         let opened = rt.block_on(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
             // 1) 이름 풀기 — 실패를 인증 오류와 구분해 알려 준다.
-            let addrs: Vec<std::net::SocketAddr> =
-                match tokio::time::timeout_at(deadline, tokio::net::lookup_host((host.as_str(), port)))
-                    .await
-                {
-                    Err(_) => return Err(SshError::Timeout(ms)),
-                    Ok(Err(e)) => return Err(SshError::Dns(format!("{host}: {e}"))),
-                    Ok(Ok(it)) => it.collect(),
-                };
+            let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout_at(
+                deadline,
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            {
+                Err(_) => return Err(SshError::Timeout(ms)),
+                Ok(Err(e)) => return Err(SshError::Dns(format!("{host}: {e}"))),
+                Ok(Ok(it)) => it.collect(),
+            };
             if addrs.is_empty() {
                 return Err(SshError::Dns(host.clone()));
             }
@@ -286,7 +293,14 @@ impl Connection {
                 _ => {}
             }
             // 3) 인증
-            let auth_fut = authenticate(&mut handle, &user, auth, key_file.as_deref(), password.as_ref(), passphrase.as_ref());
+            let auth_fut = authenticate(
+                &mut handle,
+                &user,
+                auth,
+                key_file.as_deref(),
+                password.as_ref(),
+                passphrase.as_ref(),
+            );
             match tokio::time::timeout_at(deadline, auth_fut).await {
                 Err(_) => return Err(SshError::Timeout(ms)),
                 Ok(Ok(())) => {}
@@ -336,7 +350,11 @@ impl Connection {
     pub fn close(mut self) {
         let handle = &mut self.handle;
         let _ = self.rt.block_on(async move {
-            let _ = tokio::time::timeout(Duration::from_millis(1000), handle.disconnect(russh::Disconnect::ByApplication, "", "en")).await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1000),
+                handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+            )
+            .await;
         });
     }
 }
@@ -420,9 +438,7 @@ async fn authenticate(
                 None => default_key_candidates(),
             };
             if candidates.is_empty() {
-                return Err(SshError::KeyError(
-                    "no private key found in ~/.ssh".into(),
-                ));
+                return Err(SshError::KeyError("no private key found in ~/.ssh".into()));
             }
             first_accepted_key(handle, user, candidates, passphrase).await
         }
@@ -483,7 +499,9 @@ pub fn list_private_keys_in(dir: &std::path::Path) -> Vec<PathBuf> {
         if !md.is_file() || md.len() > 1024 * 1024 {
             continue;
         }
-        let Ok(head) = std::fs::read(&path) else { continue };
+        let Ok(head) = std::fs::read(&path) else {
+            continue;
+        };
         if is_private_key_header(&head) {
             out.push(path);
         }
@@ -498,10 +516,7 @@ pub fn list_private_keys_in(dir: &std::path::Path) -> Vec<PathBuf> {
 /// PKCS#8(`BEGIN PRIVATE KEY`, `BEGIN ENCRYPTED PRIVATE KEY`)만 개인키로 본다.
 /// `BEGIN CERTIFICATE`, `BEGIN PUBLIC KEY`, `BEGIN RSA PUBLIC KEY` 는 아니다.
 fn is_private_key_header(head: &[u8]) -> bool {
-    let first_line = head
-        .split(|b| *b == b'\n')
-        .next()
-        .unwrap_or(head);
+    let first_line = head.split(|b| *b == b'\n').next().unwrap_or(head);
     let line = String::from_utf8_lossy(first_line);
     let line = line.trim();
     line.starts_with("-----BEGIN ")
@@ -560,11 +575,15 @@ async fn connect_agent() -> Option<AgentClient<tokio::net::UnixStream>> {
 
 #[cfg(windows)]
 async fn connect_agent(
-) -> Option<AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin + 'static>>> {
+) -> Option<AgentClient<Box<dyn russh::keys::agent::client::AgentStream + Send + Unpin + 'static>>>
+{
     if let Ok(a) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
         return Some(a.dynamic());
     }
-    AgentClient::connect_pageant().await.ok().map(|a| a.dynamic())
+    AgentClient::connect_pageant()
+        .await
+        .ok()
+        .map(|a| a.dynamic())
 }
 
 /// 개인키 파일로 공개키 인증을 시도한다.
@@ -610,7 +629,11 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("id_ed25519"), "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+        std::fs::write(
+            dir.join("id_ed25519"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("id_ed25519.pub"), "ssh-ed25519 AAAA").unwrap();
         std::fs::write(dir.join("id_rsa"), "-----BEGIN RSA PRIVATE KEY-----\n").unwrap();
         std::fs::write(dir.join("known_hosts"), "host ssh-ed25519 AAAA").unwrap();

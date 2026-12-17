@@ -5,19 +5,19 @@
 
 pub mod compare;
 pub mod connect;
+#[cfg(test)]
+mod flow_tests;
 pub mod probe;
 pub mod session;
 pub mod sftp;
-pub mod transfer;
 pub mod ssh_config;
-#[cfg(test)]
-mod flow_tests;
 #[cfg(test)]
 mod ssh_tests;
 #[cfg(test)]
-mod upload_tests;
-#[cfg(test)]
 mod test_sshd;
+pub mod transfer;
+#[cfg(test)]
+mod upload_tests;
 
 use std::fmt;
 
@@ -50,7 +50,9 @@ impl fmt::Display for SshError {
             SshError::Dns(h) => write!(f, "cannot resolve {h}"),
             SshError::Timeout(ms) => write!(f, "connection timed out after {}s", ms / 1000),
             SshError::HostKeyUnknown(fp) => write!(f, "unknown host key {fp}"),
-            SshError::HostKeyChanged(fp) => write!(f, "host key changed ({fp}) — refusing to connect"),
+            SshError::HostKeyChanged(fp) => {
+                write!(f, "host key changed ({fp}) — refusing to connect")
+            }
             SshError::AuthFailed(why) => write!(f, "authentication failed: {why}"),
             SshError::PasswordRequired => write!(f, "password required"),
             SshError::KeyError(why) => write!(f, "key error: {why}"),

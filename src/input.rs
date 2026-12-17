@@ -3,16 +3,16 @@ use crossterm::event::{
 };
 
 use crate::app::{
-    ActionHit, App, BarMod, ChooseDirState, ConflictState, DirFocus, DrivesState,
-    HelpState, InputKind, KeyHit, MenuState, Modal, QcdState,
+    ActionHit, App, BarMod, ChooseDirState, ConflictState, DirFocus, DrivesState, HelpState,
+    InputKind, KeyHit, MenuState, Modal, QcdState,
 };
-use std::path::Path;
 use crate::config::HotkeyKind;
 use crate::find::FindState;
 use crate::fsutil::{self, SortKey};
 use crate::settings::{ColorTarget, DisplayItem, SettingsPane, SettingsTab};
 use crate::task::ConflictChoice;
 use crate::viewer::{MessageState, ViewState, ZipState};
+use std::path::Path;
 
 /// kitty 키보드 프로토콜에서 기능키가 오는 사설영역(U+E000 대역) 코드포인트의 시작.
 /// REPORT_ALL_KEYS_AS_ESCAPE_CODES 를 켜면 화살표·F1-F12·Enter 등이 `CSI <codepoint> u`
@@ -49,9 +49,7 @@ fn kitty_key_code(code: KeyCode) -> KeyCode {
             0x12 => KeyCode::Pause,
             _ => KeyCode::Menu,
         },
-        n if (KITTY_F1..=KITTY_F1 + 34).contains(&n) => {
-            KeyCode::F((n - KITTY_F1 + 1) as u8)
-        }
+        n if (KITTY_F1..=KITTY_F1 + 34).contains(&n) => KeyCode::F((n - KITTY_F1 + 1) as u8),
         _ => code,
     }
 }
@@ -136,10 +134,7 @@ fn normalize_key(key: KeyEvent, typing: bool) -> KeyEvent {
 }
 
 fn char_index_to_byte(s: &str, idx: usize) -> usize {
-    s.char_indices()
-        .nth(idx)
-        .map(|(b, _)| b)
-        .unwrap_or(s.len())
+    s.char_indices().nth(idx).map(|(b, _)| b).unwrap_or(s.len())
 }
 
 fn insert_at(s: &mut String, cursor: usize, ch: char) -> usize {
@@ -210,7 +205,10 @@ impl App {
         };
         // 조합키(글자·기능키)를 실제로 눌렀다면 그 조합은 끝난 것이다.
         let is_chord = key.modifiers.contains(held)
-            && matches!(key.code, KeyCode::Char(_) | KeyCode::F(_) | KeyCode::Backspace);
+            && matches!(
+                key.code,
+                KeyCode::Char(_) | KeyCode::F(_) | KeyCode::Backspace
+            );
         if is_chord {
             self.bar_mod = BarMod::Plain;
         }
@@ -332,7 +330,9 @@ impl App {
             // Ctrl-Shift-R 도 다시 읽기(터미널에 따라 'R'+Ctrl 로 오기도 한다).
             KeyCode::Char(c) if ctrl && shift && c.eq_ignore_ascii_case(&'r') => self.reload_view(),
             // Ctrl-Shift-F: 최근 찾기 기록.
-            KeyCode::Char(c) if ctrl && shift && c.eq_ignore_ascii_case(&'f') => self.open_find_history(),
+            KeyCode::Char(c) if ctrl && shift && c.eq_ignore_ascii_case(&'f') => {
+                self.open_find_history()
+            }
             KeyCode::Char(c) if ctrl => self.ctrl_char(c),
             // Shift+/ 는 `?`(필터)다. kitty 플래그 8 에서는 `Char('/')+SHIFT` 로 오고,
             // 탐색 화면에서는 기호를 되살리지 않으므로(입력 창이 아님) 여기서 직접 받는다.
@@ -857,7 +857,11 @@ impl App {
             KeyCode::Char('f') if ctrl => {
                 let text = st.query.clone();
                 self.return_modal = Some(Box::new(Modal::View(st)));
-                self.open_input(InputKind::ViewSearch, "Search  Enter find  Esc cancel", &text);
+                self.open_input(
+                    InputKind::ViewSearch,
+                    "Search  Enter find  Esc cancel",
+                    &text,
+                );
                 None
             }
             // F3: 다음 결과, Shift-F3 / F4: 이전 결과. 검색어가 없으면 먼저 입력창을 연다.
@@ -1153,13 +1157,19 @@ impl App {
                 let sel = st.sel;
                 self.modal = Modal::Qcd(st);
                 self.qcd_assign();
-                Some(Modal::Qcd(QcdState { sel, picking: false }))
+                Some(Modal::Qcd(QcdState {
+                    sel,
+                    picking: false,
+                }))
             }
             KeyCode::Delete | KeyCode::Char('d') | KeyCode::Char('D') => {
                 let sel = st.sel;
                 self.modal = Modal::Qcd(st);
                 self.qcd_clear();
-                Some(Modal::Qcd(QcdState { sel, picking: false }))
+                Some(Modal::Qcd(QcdState {
+                    sel,
+                    picking: false,
+                }))
             }
             // 숫자 키: 그 칸으로 바로 이동. 1~9 는 그 번호, 0 은 10번.
             KeyCode::Char(c) if c.is_ascii_digit() => {
@@ -1280,8 +1290,7 @@ impl App {
                         item.adjust(&mut self.cfg);
                         self.save_view_prefs();
                         // 시간 형식은 목록을 그릴 때 쓰는 캐시도 같이 갱신한다.
-                        self.date_fmt =
-                            crate::fsutil::resolve_date_format(&self.cfg.date_format);
+                        self.date_fmt = crate::fsutil::resolve_date_format(&self.cfg.date_format);
                         self.refresh();
                     }
                     SettingsTab::Colors => {
@@ -1320,8 +1329,11 @@ impl App {
                             self.open_server_edit(crate::servers::ServerDef::blank(), true);
                             return None;
                         }
-                        if let Some(def) =
-                            st.row.checked_sub(1).and_then(|i| st.servers.get(i)).cloned()
+                        if let Some(def) = st
+                            .row
+                            .checked_sub(1)
+                            .and_then(|i| st.servers.get(i))
+                            .cloned()
                         {
                             self.return_modal = Some(Box::new(Modal::Settings(st)));
                             self.open_server_edit(def, false);
@@ -1333,8 +1345,7 @@ impl App {
                 Some(Modal::Settings(st))
             }
             KeyCode::Char(_)
-                if st.pane == SettingsPane::Content
-                    && st.current_tab() == SettingsTab::Network =>
+                if st.pane == SettingsPane::Content && st.current_tab() == SettingsTab::Network =>
             {
                 return self.network_tab_key(st, key);
             }
@@ -1440,7 +1451,9 @@ impl App {
     /// 응답을 기다리는 동안(`busy`)은 Esc 로 비교만 취소할 수 있다.
     fn key_net_pane(&mut self, key: KeyEvent) {
         use crate::remote_ui::RemotePrompt;
-        let Some(mut st) = self.net.take() else { return };
+        let Some(mut st) = self.net.take() else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
         // Ctrl-P 비교 짝 고르기 — 반대쪽(원격)에서 고른 항목으로 비교한다.
@@ -1604,7 +1617,9 @@ impl App {
             KeyCode::Char('.') => st.toggle_hidden(),
             KeyCode::Char(' ') => st.toggle_mark(),
             KeyCode::Char('t') => {
-                st.prompt = Some(RemotePrompt::Go { text: String::new() });
+                st.prompt = Some(RemotePrompt::Go {
+                    text: String::new(),
+                });
             }
             KeyCode::F(2) => {
                 let cur = st.path.clone();
@@ -2249,7 +2264,11 @@ impl App {
             ActionHit::Hidden => self.toggle_hidden(),
             ActionHit::Filter => self.open_input(InputKind::Filter, "Filter (ESC to cancel)", ""),
             ActionHit::Columns => {
-                let n = if self.cfg.columns >= 4 { 2 } else { self.cfg.columns + 1 };
+                let n = if self.cfg.columns >= 4 {
+                    2
+                } else {
+                    self.cfg.columns + 1
+                };
                 self.set_columns(n);
             }
             ActionHit::Menu => self.open_menu(),
@@ -2295,7 +2314,11 @@ mod tests {
         assert_eq!(normalize_key(mk('8'), true).code, KeyCode::Char('8'));
         // 글자 입력 창이 아니면(목록 탐색) 되살리지 않는다.
         assert_eq!(
-            normalize_key(KeyEvent::new(KeyCode::Char('8'), KeyModifiers::SHIFT), false).code,
+            normalize_key(
+                KeyEvent::new(KeyCode::Char('8'), KeyModifiers::SHIFT),
+                false
+            )
+            .code,
             KeyCode::Char('8'),
             "탐색 중에는 기호를 지어내지 않는다"
         );
@@ -2324,7 +2347,10 @@ mod tests {
     #[test]
     fn normal_characters_and_other_keys_pass_through() {
         assert_eq!(kitty_key_code(KeyCode::Char('q')), KeyCode::Char('q'));
-        assert_eq!(kitty_key_code(KeyCode::Char('\u{e040}')), KeyCode::Char('\u{e040}'));
+        assert_eq!(
+            kitty_key_code(KeyCode::Char('\u{e040}')),
+            KeyCode::Char('\u{e040}')
+        );
         assert_eq!(kitty_key_code(KeyCode::F(12)), KeyCode::F(12));
         assert_eq!(kitty_key_code(KeyCode::Enter), KeyCode::Enter);
     }
@@ -2375,13 +2401,20 @@ mod tests {
 }
 
 /// 이름 입력 프롬프트의 글자만 바꾼다.
-fn prompt_with_text(prompt: &crate::remote_ui::RemotePrompt, text: String) -> crate::remote_ui::RemotePrompt {
+fn prompt_with_text(
+    prompt: &crate::remote_ui::RemotePrompt,
+    text: String,
+) -> crate::remote_ui::RemotePrompt {
     match prompt {
-        crate::remote_ui::RemotePrompt::Mkdir { .. } => crate::remote_ui::RemotePrompt::Mkdir { text },
-        crate::remote_ui::RemotePrompt::Rename { from, .. } => crate::remote_ui::RemotePrompt::Rename {
-            from: from.clone(),
-            text,
-        },
+        crate::remote_ui::RemotePrompt::Mkdir { .. } => {
+            crate::remote_ui::RemotePrompt::Mkdir { text }
+        }
+        crate::remote_ui::RemotePrompt::Rename { from, .. } => {
+            crate::remote_ui::RemotePrompt::Rename {
+                from: from.clone(),
+                text,
+            }
+        }
         crate::remote_ui::RemotePrompt::Go { .. } => crate::remote_ui::RemotePrompt::Go { text },
     }
 }

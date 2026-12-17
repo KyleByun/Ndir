@@ -282,7 +282,9 @@ impl App {
         if permanent {
             message.push_str("\nThis cannot be undone. Directories are removed with all contents.");
         } else {
-            message.push_str("\nItems go to the system Trash and can be restored. (Shift-Del = permanent)");
+            message.push_str(
+                "\nItems go to the system Trash and can be restored. (Shift-Del = permanent)",
+            );
         }
         self.modal = Modal::Confirm(ConfirmState {
             title: if permanent {
@@ -754,7 +756,10 @@ impl App {
                     *slot = None;
                 }
                 self.save_qcd();
-                self.modal = Modal::Qcd(QcdState { sel: idx, picking: false });
+                self.modal = Modal::Qcd(QcdState {
+                    sel: idx,
+                    picking: false,
+                });
             }
             None => self.qcd_pick_for(idx),
         }
@@ -766,7 +771,10 @@ impl App {
         tree.pick = true;
         tree.anchored = true;
         tree.expand_here();
-        self.return_modal = Some(Box::new(Modal::Qcd(QcdState { sel: idx, picking: true })));
+        self.return_modal = Some(Box::new(Modal::Qcd(QcdState {
+            sel: idx,
+            picking: true,
+        })));
         self.modal = Modal::Mcd(tree);
         self.status = format!(
             "Pick a folder for QCD {} (Enter saves, Esc cancels)",
@@ -783,7 +791,10 @@ impl App {
         self.save_qcd();
         self.status = format!("QCD {} set to: {}", idx.min(9) + 1, path.display());
         self.return_modal = None;
-        self.modal = Modal::Qcd(QcdState { sel: idx.min(9), picking: false });
+        self.modal = Modal::Qcd(QcdState {
+            sel: idx.min(9),
+            picking: false,
+        });
     }
 
     /// 'a': 지금 보고 있는 폴더를 선택한 칸에 지정한다.

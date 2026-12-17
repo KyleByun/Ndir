@@ -18,8 +18,8 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use super::connect::{Connection, Credentials, Target};
 use super::compare::{CompareResult, UploadFile};
+use super::connect::{Connection, Credentials, Target};
 use super::{remote_join, remote_name, remote_parent, sftp, SshError};
 use crate::task::{ConflictChoice, TaskHandle, TaskMsg};
 
@@ -172,13 +172,26 @@ fn run_upload(
             return format!("{title} failed: {e}");
         }
     };
-    let result = conn.block_on(upload_all(&session, &plan, &tx, &cancel, total, total_bytes));
+    let result = conn.block_on(upload_all(
+        &session,
+        &plan,
+        &tx,
+        &cancel,
+        total,
+        total_bytes,
+    ));
     let _ = conn.block_on(session.close());
     conn.close();
     match result {
-        Ok((stats, errors, cancelled)) => {
-            summarize(title, "uploaded", &stats, &errors, &plan.warnings, cancelled, &tx)
-        }
+        Ok((stats, errors, cancelled)) => summarize(
+            title,
+            "uploaded",
+            &stats,
+            &errors,
+            &plan.warnings,
+            cancelled,
+            &tx,
+        ),
         Err(e) => format!("{title} failed: {e}"),
     }
 }
@@ -202,7 +215,10 @@ fn summarize(
         errors.len()
     );
     if !warnings.is_empty() {
-        summary.push_str(&format!(", {} folder(s) could not be compared", warnings.len()));
+        summary.push_str(&format!(
+            ", {} folder(s) could not be compared",
+            warnings.len()
+        ));
     }
     // 상세 화면은 스크롤되므로 자르지 않고 전부 넘긴다(어떤 파일을 다시 보낼지 알 수 있게).
     let mut lines: Vec<String> = Vec::new();
@@ -396,9 +412,7 @@ async fn upload_file(
                 .unwrap_or(false),
             Err(_) => false,
         };
-        if meta_ok
-            && part_matches_source(sftp, &part, &local_path, part_size, cancel).await?
-        {
+        if meta_ok && part_matches_source(sftp, &part, &local_path, part_size, cancel).await? {
             offset = part_size;
         } else {
             let _ = sftp.remove_file(&part).await;
@@ -663,9 +677,7 @@ async fn replace_three_step(
     if let Err(e) = sftp::rename(sftp, part, remote_path).await {
         if let Some(bak) = &backup {
             return match sftp::rename(sftp, bak, remote_path).await {
-                Ok(()) => Err(format!(
-                    "replace failed ({e}); the old file was restored"
-                )),
+                Ok(()) => Err(format!("replace failed ({e}); the old file was restored")),
                 Err(restore_err) => Err(format!(
                     "replace failed ({e}) and restoring the old file failed ({restore_err}); \
                      the old file is kept at {bak}"
@@ -725,34 +737,14 @@ pub fn spawn_upload_selection(
     let title = "Upload".to_string();
     let title2 = title.clone();
     std::thread::spawn(move || {
-        let (mut entries, warnings) = super::compare::walk_local(&local_root, &worker_cancel);
-        let mut missing: Vec<String> = Vec::new();
-        if let Some(names) = &names {
-            let mut tops: Vec<String> = entries
-                .iter()
-                .map(|e| e.rel.split('/').next().unwrap_or("").to_string())
-                .collect();
-            for n in names {
-                if tops.iter().any(|t| t == n) {
-                    continue;
-                }
-                // 빈 폴더는 자식이 없어 entries 에 안 보인다 — 존재를 확인해 폴더로 넣는다.
-                match std::fs::metadata(local_root.join(n)) {
-                    Ok(md) if md.is_dir() => {
-                        entries.push(super::compare::TreeEntry {
-                            rel: n.clone(),
-                            size: 0,
-                            mtime: None,
-                            is_dir: true,
-                        });
-                        tops.push(n.clone());
-                    }
-                    Ok(_) => missing.push(format!("{n}: not a regular file")),
-                    Err(e) => missing.push(format!("{n}: {e}")),
-                }
+        // 고른 이름이 있으면 그 항목만 수집한다 — 고른 파일 옆의 다른 폴더는 읽지 않는다.
+        let (entries, warnings, missing) = match &names {
+            Some(names) => super::compare::walk_local_names(&local_root, names, &worker_cancel),
+            None => {
+                let (entries, warnings) = super::compare::walk_local(&local_root, &worker_cancel);
+                (entries, warnings, Vec::new())
             }
-            entries = super::compare::filter_top_names(entries, names);
-        }
+        };
         let mut files: Vec<UploadFile> = Vec::new();
         let mut dirs: Vec<String> = Vec::new();
         for e in &entries {
@@ -818,7 +810,15 @@ pub fn spawn_download(
     let title = "Download".to_string();
     let title2 = title.clone();
     std::thread::spawn(move || {
-        let summary = run_download(auth, &remote_root, names, &local_root, tx.clone(), worker_cancel, &title2);
+        let summary = run_download(
+            auth,
+            &remote_root,
+            names,
+            &local_root,
+            tx.clone(),
+            worker_cancel,
+            &title2,
+        );
         let _ = tx.send(TaskMsg::Done { summary });
     });
     TaskHandle {
@@ -861,8 +861,19 @@ fn run_download(
             return format!("{title} failed: {e}");
         }
     };
-    let walked = conn.block_on(super::compare::walk_remote(&session, remote_root, &cancel));
-    let (mut entries, warnings) = match walked {
+    // 고른 이름이 있으면 그 항목만 수집한다 — 고른 파일 옆의 다른 폴더는 읽지 않는다.
+    let walked = match &names {
+        Some(names) => conn.block_on(super::compare::walk_remote_names(
+            &session,
+            remote_root,
+            names,
+            &cancel,
+        )),
+        None => conn
+            .block_on(super::compare::walk_remote(&session, remote_root, &cancel))
+            .map(|(entries, warnings)| (entries, warnings, Vec::new())),
+    };
+    let (entries, warnings, missing) = match walked {
         Ok(v) => v,
         Err(e) => {
             let _ = conn.block_on(session.close());
@@ -870,35 +881,6 @@ fn run_download(
             return format!("{title} failed: {e}");
         }
     };
-    let mut missing: Vec<String> = Vec::new();
-    if let Some(names) = &names {
-        let mut tops: Vec<String> = entries
-            .iter()
-            .map(|e| e.rel.split('/').next().unwrap_or("").to_string())
-            .collect();
-        for n in names {
-            if tops.iter().any(|t| t == n) {
-                continue;
-            }
-            // 빈 폴더는 자식이 없어 트리에 안 보인다 — 원격 메타로 확인한다.
-            let path = remote_join(remote_root, n);
-            match conn.block_on(sftp::metadata(&session, &path)) {
-                Ok(Some(m)) if m.is_dir => {
-                    entries.push(super::compare::TreeEntry {
-                        rel: n.clone(),
-                        size: 0,
-                        mtime: None,
-                        is_dir: true,
-                    });
-                    tops.push(n.clone());
-                }
-                Ok(Some(_)) => missing.push(format!("{n}: not a regular file")),
-                Ok(None) => missing.push(format!("{n}: no such file or directory")),
-                Err(e) => missing.push(format!("{n}: {e}")),
-            }
-        }
-        entries = super::compare::filter_top_names(entries, names);
-    }
     let mut files: Vec<UploadFile> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
     for e in &entries {
@@ -924,13 +906,26 @@ fn run_download(
     };
     let total = plan.files.len() as u64;
     let total_bytes: u64 = plan.files.iter().map(|f| f.size).sum();
-    let result = conn.block_on(download_all(&session, &plan, &tx, &cancel, total, total_bytes));
+    let result = conn.block_on(download_all(
+        &session,
+        &plan,
+        &tx,
+        &cancel,
+        total,
+        total_bytes,
+    ));
     let _ = conn.block_on(session.close());
     conn.close();
     match result {
-        Ok((stats, errors, cancelled)) => {
-            summarize(title, "downloaded", &stats, &errors, &plan.warnings, cancelled, &tx)
-        }
+        Ok((stats, errors, cancelled)) => summarize(
+            title,
+            "downloaded",
+            &stats,
+            &errors,
+            &plan.warnings,
+            cancelled,
+            &tx,
+        ),
         Err(e) => format!("{title} failed: {e}"),
     }
 }
@@ -1200,8 +1195,10 @@ async fn write_local_part(
             .await
             .map_err(|e| format!("remote seek: {e}"))?;
     }
+    // 이어받기(offset)로 기존 part 내용을 유지해야 하므로 truncate 하지 않는다.
     let mut local = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .read(true)
         .open(part)
@@ -1333,11 +1330,7 @@ fn run_compare(
         conn.close();
         return Ok(cancelled());
     }
-    let remote = conn.block_on(super::compare::walk_remote(
-        &session,
-        &remote_root,
-        &cancel,
-    ));
+    let remote = conn.block_on(super::compare::walk_remote(&session, &remote_root, &cancel));
     conn.close();
     let (mut remote, remote_warnings) = remote?;
     warnings.extend(remote_warnings);
@@ -1370,7 +1363,10 @@ mod tests {
     #[test]
     fn local_path_converts_slashes_for_the_platform() {
         let p = local_path_of(Path::new("/tmp/root"), "a/b/c.txt");
-        assert_eq!(p, PathBuf::from("/tmp/root").join("a").join("b").join("c.txt"));
+        assert_eq!(
+            p,
+            PathBuf::from("/tmp/root").join("a").join("b").join("c.txt")
+        );
     }
 
     #[test]
@@ -1385,9 +1381,7 @@ mod tests {
     }
 
     /// sshd 에 붙어 SFTP 세션을 돌려준다(테스트 공용).
-    fn open_session(
-        sshd: &crate::ssh::test_sshd::TestSshd,
-    ) -> (Connection, SftpSession) {
+    fn open_session(sshd: &crate::ssh::test_sshd::TestSshd) -> (Connection, SftpSession) {
         let target = Target::from_def(&sshd.trusted_def(), sshd.port);
         let conn = Connection::open(&target, &Credentials::default(), 15_000).expect("연결");
         let session = conn.open_sftp().expect("SFTP");
@@ -1430,7 +1424,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .filter(|n| n.contains(".ndir-bak-"))
             .collect();
-        assert!(leftovers.is_empty(), "복원했으면 백업을 남기지 않는다: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "복원했으면 백업을 남기지 않는다: {leftovers:?}"
+        );
         conn.close();
     }
 

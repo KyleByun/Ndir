@@ -71,7 +71,9 @@ fn count_items(paths: &[PathBuf], cancel: &AtomicBool) -> u64 {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(md) = fs::symlink_metadata(&p) else { continue };
+        let Ok(md) = fs::symlink_metadata(&p) else {
+            continue;
+        };
         if md.is_dir() && !md.file_type().is_symlink() {
             if let Ok(rd) = fs::read_dir(&p) {
                 for e in rd.flatten() {
@@ -93,7 +95,9 @@ fn total_bytes(paths: &[PathBuf], cancel: &AtomicBool) -> u64 {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(md) = fs::symlink_metadata(&p) else { continue };
+        let Ok(md) = fs::symlink_metadata(&p) else {
+            continue;
+        };
         if md.is_dir() && !md.file_type().is_symlink() {
             if let Ok(rd) = fs::read_dir(&p) {
                 for e in rd.flatten() {
@@ -311,15 +315,13 @@ impl Worker {
             Ok(written)
         })();
         match result {
-            Ok(written) => {
-                match replace_with(&tmp, dst) {
-                    Ok(()) => {
-                        created = false;
-                        Ok(written)
-                    }
-                    Err(e) => Err(e),
+            Ok(written) => match replace_with(&tmp, dst) {
+                Ok(()) => {
+                    created = false;
+                    Ok(written)
                 }
-            }
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         }
         .map_err(|e| {
@@ -479,7 +481,8 @@ impl Worker {
         if !copied_ok {
             return false;
         }
-        if !self.cancelled() && self.skipped == skipped_before && self.errors.len() == errors_before {
+        if !self.cancelled() && self.skipped == skipped_before && self.errors.len() == errors_before
+        {
             let removed = if md.is_dir() && !md.file_type().is_symlink() {
                 fs::remove_dir_all(src).map_err(|e| e.to_string())
             } else {
@@ -626,9 +629,7 @@ fn stash(dst: &Path) -> std::io::Result<PathBuf> {
             // 원자적으로 대체하므로, 실패했다면 다른 이유이므로 그대로 오류를 돌려준다.
             #[cfg(windows)]
             {
-                if fs::remove_file(&placeholder).is_ok()
-                    && fs::rename(dst, &placeholder).is_ok()
-                {
+                if fs::remove_file(&placeholder).is_ok() && fs::rename(dst, &placeholder).is_ok() {
                     return Ok(placeholder);
                 }
             }
@@ -869,10 +870,7 @@ pub fn spawn_zip(sources: Vec<PathBuf>, archive: PathBuf) -> TaskHandle {
                 "{title2} done with {errors} error(s): {}",
                 archive.display()
             ),
-            Ok(_) => format!(
-                "{title2}ed {done} file(s) into {}",
-                archive.display()
-            ),
+            Ok(_) => format!("{title2}ed {done} file(s) into {}", archive.display()),
         };
         let _ = tx.send(TaskMsg::Done { summary });
     });
@@ -946,7 +944,6 @@ pub fn spawn_delete(paths: Vec<PathBuf>) -> TaskHandle {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,7 +966,10 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default();
-        assert!(leftovers.is_empty(), "임시/백업 파일이 남았다: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "임시/백업 파일이 남았다: {leftovers:?}"
+        );
     }
 
     /// 작업이 끝날 때까지 받은 소식(요약 + 안내 문구들).
@@ -1042,10 +1042,7 @@ mod tests {
             .filter(|p| p.file_name().unwrap() != "out")
             .collect();
         sources.sort();
-        let expect: u64 = sources
-            .iter()
-            .map(|p| fs::metadata(p).unwrap().len())
-            .sum();
+        let expect: u64 = sources.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
         let task = spawn_transfer(sources, dest.clone(), false);
         let (progress, summary) = run_task(task);
         assert!(summary.contains("Copy done"), "{summary}");
@@ -1084,7 +1081,11 @@ mod tests {
         let task = spawn_transfer(vec![src], dest.clone(), false);
         let (_p, summary) = run_task(task);
         assert!(summary.contains("Copy done"), "{summary}");
-        let mode = fs::metadata(dest.join("ro.bin")).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(dest.join("ro.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o640, "권한이 그대로 복사된다");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1187,7 +1188,10 @@ mod tests {
             "폴더를 지우면 안 된다"
         );
         assert!(
-            outcome.info.iter().any(|s| s.contains("folder with that name")),
+            outcome
+                .info
+                .iter()
+                .any(|s| s.contains("folder with that name")),
             "이유를 알려야 한다: {:?}",
             outcome.info
         );
@@ -1207,7 +1211,11 @@ mod tests {
         let task = spawn_transfer(vec![dir.join("a.bin")], dir.join("out"), false);
         let outcome = run_task_full(task);
         assert!(outcome.summary.contains("Copy done"), "{}", outcome.summary);
-        assert_eq!(fs::read(&taken).unwrap(), b"precious", "점유된 이름은 그대로");
+        assert_eq!(
+            fs::read(&taken).unwrap(),
+            b"precious",
+            "점유된 이름은 그대로"
+        );
         assert_eq!(fs::read(dir.join("out/a.bin")).unwrap(), b"new");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1223,7 +1231,11 @@ mod tests {
         fs::write(dir.join("out"), b"x").unwrap();
         let task = spawn_transfer(vec![dir.join("a.bin")], dir.join("out"), false);
         let outcome = run_task_full(task);
-        assert!(!outcome.summary.contains("cancelled"), "{}", outcome.summary);
+        assert!(
+            !outcome.summary.contains("cancelled"),
+            "{}",
+            outcome.summary
+        );
         assert!(outcome.summary.contains("failed"), "{}", outcome.summary);
         assert!(!outcome.info.is_empty(), "원인을 알려야 한다");
         let _ = fs::remove_dir_all(&dir);
@@ -1332,7 +1344,11 @@ mod tests {
         let task = spawn_transfer(vec![dir.join("src/tree")], dir.join("out"), false);
         let outcome = run_task_full(task);
         assert!(outcome.summary.contains("Copy done"), "{}", outcome.summary);
-        assert_eq!(fs::read(&stale).unwrap(), b"STALE", "남아 있던 백업은 그대로");
+        assert_eq!(
+            fs::read(&stale).unwrap(),
+            b"STALE",
+            "남아 있던 백업은 그대로"
+        );
         assert!(dir.join("out/tree/a.txt").exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1395,7 +1411,11 @@ mod tests {
         assert_eq!(fs::read(&stale1).unwrap(), b"STALE1", "1번 백업은 그대로");
         assert_ne!(stashed, stale0);
         assert_ne!(stashed, stale1);
-        assert_eq!(fs::read(&stashed).unwrap(), b"OLD", "기존 내용이 백업에 있다");
+        assert_eq!(
+            fs::read(&stashed).unwrap(),
+            b"OLD",
+            "기존 내용이 백업에 있다"
+        );
         assert!(!victim.exists(), "원래 자리는 비었다");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1465,7 +1485,9 @@ mod tests {
             !msgs.iter().any(|m| matches!(m, TaskMsg::Info(_))),
             "오류 안내를 보내지 않는다"
         );
-        assert!(msgs.iter().any(|m| matches!(m, TaskMsg::Done { summary } if summary.contains("cancelled"))));
+        assert!(msgs
+            .iter()
+            .any(|m| matches!(m, TaskMsg::Done { summary } if summary.contains("cancelled"))));
     }
 
     /// 지우지 못한 항목은 실패로 보고하고 남은 경로를 알려 준다(성공으로 속이지 않는다).
@@ -1563,7 +1585,10 @@ mod tests {
         let first = task.rx.recv().expect("첫 소식");
         match first {
             TaskMsg::Progress { current, .. } => {
-                assert!(current.contains("Preparing"), "첫 소식은 준비 중: {current:?}");
+                assert!(
+                    current.contains("Preparing"),
+                    "첫 소식은 준비 중: {current:?}"
+                );
             }
             _ => panic!("첫 소식이 Progress 가 아니다"),
         }
@@ -1594,7 +1619,11 @@ mod tests {
         let file = fs::File::open(&archive).unwrap();
         let mut ar = zip::ZipArchive::new(file).unwrap();
         let mut names: Vec<String> = (0..ar.len())
-            .filter_map(|i| ar.by_index(i).ok().map(|f| f.name().unwrap_or_default().to_string()))
+            .filter_map(|i| {
+                ar.by_index(i)
+                    .ok()
+                    .map(|f| f.name().unwrap_or_default().to_string())
+            })
             .collect();
         names.sort();
         assert_eq!(

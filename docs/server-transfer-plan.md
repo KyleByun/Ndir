@@ -472,3 +472,14 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   `download_reports_missing_remote_names`.
 
 검증: `cargo test --locked` 255 passed, 3타깃 `cargo check` 경고 0, 0.16.6 빌드.
+
+## 27. C17 리뷰 지적 반영 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 선택 파일만 복사해도 미선택 하위 폴더 전체를 먼저 탐색 | `compare::walk_local_names`·`walk_remote_names` 추가 — 고른 최상위 이름만 수집한다(고른 파일은 메타데이터만, 고른 폴더는 그 안만). 경고·누락도 선택 범위에만. `spawn_upload_selection`·`run_download` 가 선택이 있으면 이 경로를 쓰고 `filter_top_names` 필터를 없앴다. 테스트: `walk_local_names_collects_only_the_selected_items`, `walk_remote_names_collects_only_the_selected_items` |
+| 2 | 업로드 완료 후 원격 목록이 갱신되지 않음 | `App.net_refresh` — 네트워크 창 흐름의 전송(Ctrl-C 업로드·다운로드, 비교 창 c/a 업로드)을 시작할 때 세우고 `TaskMsg::Done` 에서 원격 현재 폴더를 `remote_list` 로 다시 읽는다(실패·취소로 일부만 바뀐 경우도). 같은 폴더를 다시 읽을 때 `apply_list` 가 선택 이름·표시를 유지한다. 테스트: `upload_refreshes_the_remote_list`(새 파일·덮어쓴 크기) |
+| 3 | 폴더 비교 중 새 파일 비교(Ctrl-P)를 시작해도 이전 비교가 살아 있음 | `finish_compare_files` 가 `cancel_compare_job()` 을 먼저 호출 — 이전 비교 작업을 취소·폐기해 늦게 온 결과가 새 창을 덮지 않는다. 테스트: `new_file_compare_cancels_a_running_folder_compare` |
+| 4 | `cargo fmt --all -- --check` 실패 | `cargo fmt --all` 적용(기존 파일 포함 전체 포맷). 다운로드 part 파일 열기의 clippy 경고(`truncate` 미지정)도 `.truncate(false)` 로 명시 |
+
+검증: `cargo test --locked` 259 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.

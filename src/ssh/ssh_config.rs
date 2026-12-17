@@ -192,7 +192,11 @@ Host *
     #[test]
     fn parses_host_aliases_and_defaults() {
         let list = parse(SAMPLE);
-        assert_eq!(list.len(), 2, "별칭 블록 2개(Host * 는 기본값으로만 쓰인다)");
+        assert_eq!(
+            list.len(),
+            2,
+            "별칭 블록 2개(Host * 는 기본값으로만 쓰인다)"
+        );
         assert_eq!(list[0].pattern, "nas");
         assert_eq!(list[0].hostname.as_deref(), Some("192.168.0.10"));
         assert_eq!(list[0].user.as_deref(), Some("kyle"));
@@ -201,11 +205,7 @@ Host *
         // 기본값 블록이 빈 필드를 채운다.
         assert_eq!(list[1].pattern, "github.com", "첫 패턴만 이름으로 쓴다");
         assert_eq!(list[1].user.as_deref(), Some("git"));
-        assert_eq!(
-            list[1].port,
-            Some(2200),
-            "Host * 의 Port 를 물려받는다"
-        );
+        assert_eq!(list[1].port, Some(2200), "Host * 의 Port 를 물려받는다");
     }
 
     #[test]

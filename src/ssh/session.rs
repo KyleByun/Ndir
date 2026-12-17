@@ -12,10 +12,20 @@ use super::{remote_join, SshError};
 /// 원격 세션에 보내는 명령.
 pub enum RemoteCmd {
     /// 폴더 목록(숨김 포함). `id` 는 응답을 짝지을 번호.
-    List { id: u64, path: String },
-    Mkdir { path: String },
-    Rename { from: String, to: String },
-    Delete { path: String },
+    List {
+        id: u64,
+        path: String,
+    },
+    Mkdir {
+        path: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Delete {
+        path: String,
+    },
     /// 연결을 닫는다(스레드 종료).
     Close,
 }
@@ -154,7 +164,10 @@ fn worker(auth: UploadAuth, crx: Receiver<RemoteCmd>, etx: Sender<RemoteEvent>) 
 }
 
 /// 폴더면 하위까지 지우고, 파일이면 지운다(되돌릴 수 없다).
-pub async fn delete_tree(sftp: &russh_sftp::client::SftpSession, path: &str) -> Result<(), SshError> {
+pub async fn delete_tree(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+) -> Result<(), SshError> {
     enum Item {
         Visit(String),
         RemoveDir(String),

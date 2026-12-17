@@ -211,7 +211,9 @@ pub fn spawn_find(
                     return;
                 }
                 let path = entry.path();
-                let Ok(md) = fs::symlink_metadata(&path) else { continue };
+                let Ok(md) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
                 scanned += 1;
                 if scanned % PROGRESS_EVERY == 0 {
                     let _ = tx.send(FindMsg::Progress(scanned));
@@ -328,13 +330,17 @@ mod tests {
         fs::write(dir.join("a.log"), "one\n").unwrap();
         fs::write(dir.join("b.txt"), "two\n").unwrap();
         fs::write(dir.join("sub").join("c.log"), "three\n").unwrap();
-        let mut st = FindResultsState::start(dir.clone(), "*.log".to_string(), String::new(), false);
+        let mut st =
+            FindResultsState::start(dir.clone(), "*.log".to_string(), String::new(), false);
         let hits = collect(&mut st);
         let mut names: Vec<String> = hits.iter().map(|h| h.path.display().to_string()).collect();
         names.sort();
         assert_eq!(names.len(), 2, "*.log 두 개: {names:?}");
         assert!(names[0].ends_with("a.log") || names[0].ends_with("c.log"));
-        assert!(hits.iter().all(|h| h.line == 0), "내용 검색이 꺼져 있으면 줄 정보가 없다");
+        assert!(
+            hits.iter().all(|h| h.line == 0),
+            "내용 검색이 꺼져 있으면 줄 정보가 없다"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -354,7 +360,11 @@ mod tests {
             .map(|h| h.path.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         names.sort();
-        assert_eq!(names, vec!["ab1.log", "abc.log"], "ab 로 시작하고 .log 로 끝나는 것만");
+        assert_eq!(
+            names,
+            vec!["ab1.log", "abc.log"],
+            "ab 로 시작하고 .log 로 끝나는 것만"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -363,7 +373,8 @@ mod tests {
         let dir = tmpdir("content");
         fs::write(dir.join("a.log"), "first\nERROR disk\nthird\n").unwrap();
         fs::write(dir.join("b.log"), "nothing here\n").unwrap();
-        let mut st = FindResultsState::start(dir.clone(), "*.log".to_string(), "error".to_string(), true);
+        let mut st =
+            FindResultsState::start(dir.clone(), "*.log".to_string(), "error".to_string(), true);
         let hits = collect(&mut st);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].line, 2, "둘째 줄");
@@ -387,7 +398,8 @@ mod tests {
     fn line_text_shows_relative_path_and_line() {
         let dir = tmpdir("line");
         fs::write(dir.join("sub").join("x.log"), "boom\n").unwrap();
-        let mut st = FindResultsState::start(dir.clone(), "*.log".to_string(), String::new(), false);
+        let mut st =
+            FindResultsState::start(dir.clone(), "*.log".to_string(), String::new(), false);
         let hits = collect(&mut st);
         assert_eq!(hits.len(), 1);
         assert_eq!(st.line_text(0), "sub/x.log");

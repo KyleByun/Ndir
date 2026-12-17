@@ -87,7 +87,6 @@ impl ColorName {
             ColorName::White => Color::White,
         }
     }
-
 }
 
 pub fn color_dir() -> ColorName {
@@ -550,7 +549,10 @@ mod tests {
         }
         assert_eq!(cfg.find_history.len(), FIND_HISTORY_MAX, "10건만 남는다");
         assert_eq!(cfg.find_history[0].pattern, "p13.log", "최신이 앞");
-        assert_eq!(cfg.find_history[9].pattern, "p4.log", "가장 오래된 것이 마지막");
+        assert_eq!(
+            cfg.find_history[9].pattern, "p4.log",
+            "가장 오래된 것이 마지막"
+        );
     }
 
     #[test]
@@ -571,7 +573,11 @@ mod tests {
 
     #[test]
     fn fixed_hotkeys_cover_f2_and_shift_f1() {
-        assert_eq!(fixed_hotkey(slot_index(HotkeyKind::Plain, 2)), Some("view"), "F2 는 뷰어 고정");
+        assert_eq!(
+            fixed_hotkey(slot_index(HotkeyKind::Plain, 2)),
+            Some("view"),
+            "F2 는 뷰어 고정"
+        );
         assert_eq!(
             fixed_hotkey(slot_index(HotkeyKind::Shift, 1)),
             Some("settings"),

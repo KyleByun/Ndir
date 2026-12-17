@@ -85,7 +85,11 @@ impl ServerDef {
         } else {
             self.host.as_str()
         };
-        let user = if self.user.is_empty() { "?" } else { &self.user };
+        let user = if self.user.is_empty() {
+            "?"
+        } else {
+            &self.user
+        };
         format!("{user}@{host}:{}", self.port)
     }
 

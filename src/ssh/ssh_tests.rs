@@ -22,7 +22,11 @@ fn probe_reports_an_unknown_host_key_before_authenticating() {
     let def = sshd.server_def();
     let out = probe(&def);
     assert!(!out.ok, "처음 보는 호스트키는 바로 붙지 않는다");
-    assert!(out.trust_needed, "사용자 신뢰 확인이 필요하다: {}", out.message);
+    assert!(
+        out.trust_needed,
+        "사용자 신뢰 확인이 필요하다: {}",
+        out.message
+    );
     let fp = out.fingerprint.expect("확인할 지문을 돌려준다");
     assert!(fp.starts_with("SHA256:"), "지문 형식: {fp}");
     assert!(
@@ -48,11 +52,7 @@ fn probe_connects_with_key_auth_after_the_host_key_is_trusted() {
     def.host_key = first.fingerprint.clone();
     let out = probe(&def);
     assert!(out.ok, "신뢰한 지문으로 붙어야 한다: {}", out.message);
-    assert!(
-        out.message.contains("home"),
-        "결과 문장: {}",
-        out.message
-    );
+    assert!(out.message.contains("home"), "결과 문장: {}", out.message);
     assert_eq!(out.fingerprint, def.host_key, "지문이 그대로다");
 }
 
@@ -135,7 +135,8 @@ fn sftp_lists_creates_renames_and_deletes() {
     conn.block_on(sftp::mkdir_all(&sftp, &new_dir)).unwrap();
     assert!(sshd.dir.join("made/deep").is_dir(), "폴더가 만들어졌다");
     let renamed = format!("{root}/made/deep2");
-    conn.block_on(sftp::rename(&sftp, &new_dir, &renamed)).unwrap();
+    conn.block_on(sftp::rename(&sftp, &new_dir, &renamed))
+        .unwrap();
     assert!(sshd.dir.join("made/deep2").is_dir(), "이름이 바뀌었다");
     conn.block_on(sftp::remove_dir(&sftp, &renamed)).unwrap();
     assert!(!sshd.dir.join("made/deep2").exists(), "빈 폴더가 지워졌다");
@@ -158,6 +159,71 @@ fn sftp_lists_creates_renames_and_deletes() {
 #[test]
 fn remote_helpers_join_and_normalize() {
     assert_eq!(super::normalize_remote("/a//b/"), "/a/b");
-    assert_eq!(super::remote_join("/home/kyle", "x.txt"), "/home/kyle/x.txt");
+    assert_eq!(
+        super::remote_join("/home/kyle", "x.txt"),
+        "/home/kyle/x.txt"
+    );
     assert_eq!(super::remote_parent("/home/kyle"), "/home");
+}
+
+/// 원격에서 고른 이름만 수집한다 — 고른 파일 옆의 다른 폴더는 읽지 않는다.
+#[test]
+fn walk_remote_names_collects_only_the_selected_items() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    std::fs::create_dir_all(sshd.dir.join("sub/deep")).unwrap();
+    std::fs::create_dir_all(sshd.dir.join("other")).unwrap();
+    std::fs::write(sshd.dir.join("a.txt"), b"aaa").unwrap();
+    std::fs::write(sshd.dir.join("sub/inner.txt"), b"ii").unwrap();
+    std::fs::write(sshd.dir.join("sub/deep/d.txt"), b"dd").unwrap();
+    std::fs::write(sshd.dir.join("other/o.txt"), b"oo").unwrap();
+    let (conn, session) = connect_sftp(&sshd);
+    let root = sshd.dir.to_string_lossy().to_string();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+
+    // 파일 하나 — 그 파일만.
+    let (entries, warnings, missing) = conn
+        .block_on(super::compare::walk_remote_names(
+            &session,
+            &root,
+            &["a.txt".to_string()],
+            &cancel,
+        ))
+        .unwrap();
+    let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+    assert_eq!(rels, vec!["a.txt"]);
+    assert_eq!(entries[0].size, 3);
+    assert!(warnings.is_empty() && missing.is_empty());
+
+    // 폴더 하나 — 그 폴더 안만(other 는 읽지 않는다).
+    let (entries, _, _) = conn
+        .block_on(super::compare::walk_remote_names(
+            &session,
+            &root,
+            &["sub".to_string()],
+            &cancel,
+        ))
+        .unwrap();
+    let mut rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+    rels.sort();
+    assert_eq!(
+        rels,
+        vec!["sub", "sub/deep", "sub/deep/d.txt", "sub/inner.txt"],
+        "선택한 폴더 안만 훑는다"
+    );
+
+    // 없는 이름은 누락으로 보고한다.
+    let (_, _, missing) = conn
+        .block_on(super::compare::walk_remote_names(
+            &session,
+            &root,
+            &["gone.txt".to_string()],
+            &cancel,
+        ))
+        .unwrap();
+    assert_eq!(missing.len(), 1);
+    assert!(missing[0].starts_with("gone.txt:"), "누락: {missing:?}");
+
+    conn.close();
 }

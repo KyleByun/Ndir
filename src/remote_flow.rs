@@ -99,13 +99,17 @@ impl App {
             server: def,
             password,
         });
-        let Some(auth) = self.remote_auth() else { return };
+        let Some(auth) = self.remote_auth() else {
+            return;
+        };
         self.remote = Some(RemoteSession::spawn(auth));
     }
 
     /// 지금 서버로 다시 연결한다(호스트키를 신뢰한 뒤 재시도).
     pub fn retry_remote_connect(&mut self) {
-        let Some(conn) = self.net_conn.clone() else { return };
+        let Some(conn) = self.net_conn.clone() else {
+            return;
+        };
         self.remote = None;
         self.begin_remote_connect(conn.server, conn.password);
     }
@@ -245,7 +249,12 @@ impl App {
     }
 
     /// 원격 폴더 생성/이름 변경/경로 이동 입력을 실행한다.
-    pub fn execute_remote_prompt(&mut self, st: &mut RemotePaneState, prompt: RemotePrompt, text: String) {
+    pub fn execute_remote_prompt(
+        &mut self,
+        st: &mut RemotePaneState,
+        prompt: RemotePrompt,
+        text: String,
+    ) {
         match prompt {
             // Go 는 키 처리 쪽에서 직접 remote_list 로 보낸다(여기 오면 할 일 없음).
             RemotePrompt::Go { .. } => {}
@@ -285,8 +294,12 @@ impl App {
 
     /// 원격 선택(또는 표시한 항목들)을 로컬 목록의 현재 폴더로 내려받는다.
     pub fn begin_net_download(&mut self) {
-        let Some(auth) = self.remote_auth() else { return };
-        let Some(pane) = self.net.as_ref() else { return };
+        let Some(auth) = self.remote_auth() else {
+            return;
+        };
+        let Some(pane) = self.net.as_ref() else {
+            return;
+        };
         let items = pane.selected_items();
         if items.is_empty() {
             return;
@@ -297,11 +310,7 @@ impl App {
         let single_dir = items.len() == 1 && items[0].1;
         let (remote_root, names, local_root) = if single_dir {
             let name = items[0].0.clone();
-            (
-                remote_join(&remote_cwd, &name),
-                None,
-                local_cwd.join(&name),
-            )
+            (remote_join(&remote_cwd, &name), None, local_cwd.join(&name))
         } else {
             let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
             (remote_cwd, Some(names), local_cwd)
@@ -309,13 +318,16 @@ impl App {
         self.compare_pick = None;
         self.cancel_compare_job();
         self.modal = Modal::None;
+        self.net_refresh = true;
         self.status = format!("Downloading to {}", local_root.display());
         self.task = Some(spawn_download(auth, remote_root, names, local_root));
     }
 
     /// 로컬 선택(또는 표시한 항목들)을 원격 창의 현재 폴더로 올린다.
     pub fn begin_net_copy(&mut self) {
-        let Some(auth) = self.remote_auth() else { return };
+        let Some(auth) = self.remote_auth() else {
+            return;
+        };
         let Some(remote_cwd) = self.net.as_ref().map(|p| p.path.clone()) else {
             return;
         };
@@ -348,6 +360,7 @@ impl App {
         self.compare_pick = None;
         self.cancel_compare_job();
         self.modal = Modal::None;
+        self.net_refresh = true;
         self.status = format!("Uploading to {}", remote_root);
         self.task = Some(spawn_upload_selection(auth, local_root, names, remote_root));
     }
@@ -361,7 +374,9 @@ impl App {
         if self.net_focus {
             // 원격 창의 선택 → 로컬 목록에서 고르게 한다.
             let pick = {
-                let Some(pane) = self.net.as_ref() else { return };
+                let Some(pane) = self.net.as_ref() else {
+                    return;
+                };
                 let Some(e) = pane.selected() else {
                     if let Some(pane) = self.net.as_mut() {
                         pane.status = "Select a file or folder to compare".to_string();
@@ -424,7 +439,9 @@ impl App {
 
     /// 반대쪽(로컬 목록)에서 고른 항목으로 비교를 시작한다.
     pub fn accept_compare_pick_local(&mut self, pick: ComparePick) {
-        let Some(e) = self.current_entry().cloned() else { return };
+        let Some(e) = self.current_entry().cloned() else {
+            return;
+        };
         if e.is_parent {
             self.status = format!("Select a {}", kind_word(pick.want_dir));
             return;
@@ -447,13 +464,21 @@ impl App {
             self.begin_compare_folders(e.path.clone(), normalize_remote(&pick.source_path));
         } else {
             let Some(r) = remote else { return };
-            self.finish_compare_files(e.name.clone(), e.path.clone(), r.name.clone(), r.size, r.mtime);
+            self.finish_compare_files(
+                e.name.clone(),
+                e.path.clone(),
+                r.name.clone(),
+                r.size,
+                r.mtime,
+            );
         }
     }
 
     /// 반대쪽(원격 창)에서 고른 항목으로 비교를 시작한다.
     pub fn accept_compare_pick_remote(&mut self, pick: ComparePick) {
-        let Some(pane) = self.net.as_ref() else { return };
+        let Some(pane) = self.net.as_ref() else {
+            return;
+        };
         let Some(e) = pane.selected().cloned() else {
             return;
         };
@@ -488,7 +513,9 @@ impl App {
 
     /// 폴더와 폴더를 비교한다(로컬 폴더 ↔ 원격 폴더). 결과 창에서 c/a 로 올릴 수도 있다.
     pub fn begin_compare_folders(&mut self, local_dir: PathBuf, remote_dir: String) {
-        let Some(auth) = self.remote_auth() else { return };
+        let Some(auth) = self.remote_auth() else {
+            return;
+        };
         self.cancel_compare_job();
         let remote_dir = normalize_remote(&remote_dir);
         let title = format!(
@@ -496,7 +523,11 @@ impl App {
             crate::fsutil::short_path(&local_dir),
             remote_dir
         );
-        self.status = format!("Comparing {} ↔ {}…", crate::fsutil::short_path(&local_dir), remote_dir);
+        self.status = format!(
+            "Comparing {} ↔ {}…",
+            crate::fsutil::short_path(&local_dir),
+            remote_dir
+        );
         if let Some(pane) = self.net.as_mut() {
             pane.status = "Comparing…".to_string();
         }
@@ -509,6 +540,9 @@ impl App {
     }
 
     /// 파일과 파일을 비교한다(결과 창은 보기 전용).
+    ///
+    /// 폴더 비교가 아직 돌고 있으면 먼저 취소한다 — 늦게 도착한 폴더 비교 결과가 이 창을
+    /// 덮어쓰지 않게.
     fn finish_compare_files(
         &mut self,
         local_name: String,
@@ -517,6 +551,7 @@ impl App {
         remote_size: u64,
         remote_mtime: Option<u64>,
     ) {
+        self.cancel_compare_job();
         let md = match std::fs::metadata(&local_path) {
             Ok(md) => md,
             Err(e) => {
@@ -629,7 +664,9 @@ impl App {
             _ => return,
         };
         let Some(snapshot) = upload else { return };
-        let Some(auth) = self.remote_auth() else { return };
+        let Some(auth) = self.remote_auth() else {
+            return;
+        };
         if files.is_empty() && dirs.is_empty() {
             if let Modal::Compare(st) = &mut self.modal {
                 st.choose_scope = false;
@@ -646,12 +683,14 @@ impl App {
             missing: Vec::new(),
         };
         self.modal = Modal::None;
+        self.net_refresh = true;
         self.status = format!("Uploading to {}", plan.remote_root);
         self.task = Some(spawn_upload(auth, plan));
     }
 
     /// 네트워크 창을 닫는다(세션·비교 작업·연결 정보 정리).
     pub fn close_net_window(&mut self) {
+        self.net_refresh = false;
         self.cancel_compare_job();
         self.compare_pick = None;
         self.remote = None;

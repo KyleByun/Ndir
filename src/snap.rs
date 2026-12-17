@@ -146,4 +146,3 @@ pub fn run(args: &[String]) -> io::Result<()> {
     f.write_all(serde_json::to_string(&doc).unwrap_or_default().as_bytes())?;
     Ok(())
 }
-

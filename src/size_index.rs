@@ -134,7 +134,10 @@ pub enum MeasureMsg {
 /// 폴더 트리 크기를 백그라운드에서 잰다 — 큰 트리에서도 화면이 멈추지 않는다.
 pub fn spawn_measure(
     root: PathBuf,
-) -> (std::sync::mpsc::Receiver<MeasureMsg>, Arc<std::sync::atomic::AtomicBool>) {
+) -> (
+    std::sync::mpsc::Receiver<MeasureMsg>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (tx, rx) = std::sync::mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -172,7 +175,9 @@ pub fn spawn_measure(
             }
             match step {
                 Step::Enter(dir) => {
-                    let Some(&me) = index_of.get(&dir) else { continue };
+                    let Some(&me) = index_of.get(&dir) else {
+                        continue;
+                    };
                     steps.push(Step::Leave(me));
                     let Ok(rd) = std::fs::read_dir(&dir) else {
                         // 읽지 못한 폴더는 0바이트로 속이지 않는다 — 값 전체를 못 믿음으로 표시.
@@ -324,7 +329,10 @@ fn parse_index(data: &[u8]) -> BTreeMap<PathBuf, Entry> {
     if text.starts_with(b"{") {
         let text = String::from_utf8_lossy(text);
         let old: BTreeMap<String, Entry> = serde_json::from_str(&text).unwrap_or_default();
-        return old.into_iter().map(|(k, v)| (PathBuf::from(k), v)).collect();
+        return old
+            .into_iter()
+            .map(|(k, v)| (PathBuf::from(k), v))
+            .collect();
     }
     let mut map = BTreeMap::new();
     let mut at = 0usize;
@@ -362,8 +370,14 @@ fn parse_legacy_lines(data: &[u8]) -> BTreeMap<PathBuf, Entry> {
             continue;
         }
         let (Ok(bytes), Ok(at)) = (
-            std::str::from_utf8(bytes).map(str::trim).unwrap_or_default().parse::<u64>(),
-            std::str::from_utf8(at).map(str::trim).unwrap_or_default().parse::<u64>(),
+            std::str::from_utf8(bytes)
+                .map(str::trim)
+                .unwrap_or_default()
+                .parse::<u64>(),
+            std::str::from_utf8(at)
+                .map(str::trim)
+                .unwrap_or_default()
+                .parse::<u64>(),
         ) else {
             continue;
         };
@@ -375,7 +389,10 @@ fn parse_legacy_lines(data: &[u8]) -> BTreeMap<PathBuf, Entry> {
 /// `start` 위치의 레코드 하나를 (경로, 값, 다음 위치) 로 푼다.
 fn parse_record(data: &[u8], start: usize) -> Option<(PathBuf, Entry, usize)> {
     let colon = data[start..].iter().position(|b| *b == b':')? + start;
-    let len: usize = std::str::from_utf8(&data[start..colon]).ok()?.parse().ok()?;
+    let len: usize = std::str::from_utf8(&data[start..colon])
+        .ok()?
+        .parse()
+        .ok()?;
     let path_start = colon + 1;
     let path_end = path_start.checked_add(len)?;
     if path_end > data.len() {
@@ -385,12 +402,8 @@ fn parse_record(data: &[u8], start: usize) -> Option<(PathBuf, Entry, usize)> {
         return None;
     }
     let value_start = path_end + 1;
-    let value_end = value_start
-        .checked_add(
-            data[value_start..]
-                .iter()
-                .position(|b| *b == b'\n')?,
-        )?;
+    let value_end =
+        value_start.checked_add(data[value_start..].iter().position(|b| *b == b'\n')?)?;
     let mut fields = data[value_start..value_end].splitn(2, |b| *b == b'\t');
     let bytes: u64 = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let at: u64 = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
@@ -432,9 +445,13 @@ pub fn measure_tree(root: &Path) -> Vec<(PathBuf, u64)> {
     while let Some(step) = steps.pop() {
         match step {
             Step::Enter(dir) => {
-                let Some(&me) = index_of.get(&dir) else { continue };
+                let Some(&me) = index_of.get(&dir) else {
+                    continue;
+                };
                 steps.push(Step::Leave(me));
-                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
                 for entry in rd.flatten() {
                     let Ok(ft) = entry.file_type() else { continue };
                     if ft.is_symlink() {
@@ -525,7 +542,10 @@ mod tests {
         let took = start.elapsed();
         assert_eq!(bytes, 200 * 100 * 500);
         eprintln!("dir_size 20k files: {took:?}");
-        assert!(took < std::time::Duration::from_secs(5), "너무 느리다: {took:?}");
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "너무 느리다: {took:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -646,16 +666,17 @@ mod tests {
             let got: std::collections::HashMap<PathBuf, u64> =
                 measure_tree(&base).into_iter().collect();
             assert_eq!(got.get(&base), Some(&10000), "루트는 전체 합");
-            assert_eq!(got.get(&base.join("a")), Some(&5000), "a = 자기 파일 + deep");
+            assert_eq!(
+                got.get(&base.join("a")),
+                Some(&5000),
+                "a = 자기 파일 + deep"
+            );
             assert_eq!(got.get(&base.join("a/deep")), Some(&3000));
             assert_eq!(got.get(&base.join("b")), Some(&4000));
             // 인덱스에 한 번에 저장되고 캐시에도 즉시 반영된다.
             let items: Vec<(PathBuf, u64)> = got.iter().map(|(p, b)| (p.clone(), *b)).collect();
             store_many(&items);
-            assert_eq!(
-                load().get(&base.join("a")).map(|e| e.0),
-                Some(5000)
-            );
+            assert_eq!(load().get(&base.join("a")).map(|e| e.0), Some(5000));
             for p in got.keys() {
                 forget(p);
             }

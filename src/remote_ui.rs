@@ -67,7 +67,16 @@ pub fn fields_for(auth: AuthKind) -> &'static [ServerField] {
     match auth {
         AuthKind::Agent => &[Name, Host, Port, User, Auth, KeyFile, RemoteDir],
         AuthKind::Key => &[Name, Host, Port, User, Auth, KeyFile, RemoteDir],
-        AuthKind::Password => &[Name, Host, Port, User, Auth, Password, SavePassword, RemoteDir],
+        AuthKind::Password => &[
+            Name,
+            Host,
+            Port,
+            User,
+            Auth,
+            Password,
+            SavePassword,
+            RemoteDir,
+        ],
     }
 }
 
@@ -541,7 +550,10 @@ mod tests {
     fn fields_follow_the_auth_method() {
         let mut st = ServerEditState::new(ServerDef::blank(), String::new(), true);
         assert_eq!(st.def.auth, AuthKind::Agent);
-        assert!(st.fields().contains(&ServerField::KeyFile), "agent: 키 파일 폴백 칸");
+        assert!(
+            st.fields().contains(&ServerField::KeyFile),
+            "agent: 키 파일 폴백 칸"
+        );
         assert!(!st.fields().contains(&ServerField::Password));
         assert!(!st.fields().contains(&ServerField::SavePassword));
 
@@ -597,9 +609,16 @@ mod tests {
             let matches: Vec<&KeyChoice> = p
                 .choices
                 .iter()
-                .filter(|c| matches!(c, KeyChoice::File(x) if same_key_path(x, &abs.to_string_lossy())))
+                .filter(
+                    |c| matches!(c, KeyChoice::File(x) if same_key_path(x, &abs.to_string_lossy())),
+                )
                 .collect();
-            assert_eq!(matches.len(), 1, "같은 파일을 두 번 넣지 않는다: {:?}", p.choices);
+            assert_eq!(
+                matches.len(),
+                1,
+                "같은 파일을 두 번 넣지 않는다: {:?}",
+                p.choices
+            );
             assert!(matches!(p.selected(), Some(KeyChoice::File(_))));
         }
     }
@@ -706,7 +725,10 @@ mod tests {
         assert!(st.marked.contains("a.txt"));
         st.sel = 1; // docs
         st.toggle_mark();
-        assert_eq!(st.copy_names(), vec!["a.txt".to_string(), "docs".to_string()]);
+        assert_eq!(
+            st.copy_names(),
+            vec!["a.txt".to_string(), "docs".to_string()]
+        );
         let items = st.selected_items();
         assert_eq!(items.len(), 2);
         assert!(items.iter().any(|(n, d)| n == "docs" && *d));
@@ -748,7 +770,11 @@ mod tests {
         assert_eq!(st.path, "/home/kyle/docs");
         assert!(!st.busy);
         assert_eq!(st.sel, 0);
-        assert_eq!(st.selected_path().as_deref(), Some("/home/kyle"), "`..` 행이 먼저");
+        assert_eq!(
+            st.selected_path().as_deref(),
+            Some("/home/kyle"),
+            "`..` 행이 먼저"
+        );
 
         // 실패하면 경로는 그대로, 상태만 알린다.
         st.pending = Some((8, "/nope".to_string()));
@@ -773,7 +799,12 @@ mod tests {
         let one = RemotePaneState::new("nas", "/", "/", &["/".to_string()]);
         assert_eq!(one.next_drive(), None);
         // Windows 드라이브.
-        let win = RemotePaneState::new("win", "C:/Users/k", "C:/Users/k", &["C:/".to_string(), "D:/".to_string()]);
+        let win = RemotePaneState::new(
+            "win",
+            "C:/Users/k",
+            "C:/Users/k",
+            &["C:/".to_string(), "D:/".to_string()],
+        );
         assert_eq!(win.next_drive().as_deref(), Some("D:/"));
     }
 
@@ -1034,7 +1065,9 @@ impl RemotePaneState {
         if !out.is_empty() {
             return out;
         }
-        self.selected().map(|e| vec![e.name.clone()]).unwrap_or_default()
+        self.selected()
+            .map(|e| vec![e.name.clone()])
+            .unwrap_or_default()
     }
 
     /// 복사·비교 대상 (이름, 폴더 여부). 표시가 있으면 표시한 것, 없으면 선택 항목.
@@ -1065,6 +1098,9 @@ impl RemotePaneState {
     }
 
     /// 목록 응답을 반영한다. 요청 번호가 다르면 무시하고 false.
+    ///
+    /// 같은 폴더를 다시 읽은 경우(새로 고침)에는 선택한 이름과 표시를 유지한다 — 전송이
+    /// 끝난 뒤 목록을 새로 읽어도 보고 있던 항목에서 커서가 튀지 않는다.
     pub fn apply_list(
         &mut self,
         id: u64,
@@ -1078,10 +1114,33 @@ impl RemotePaneState {
         self.busy = false;
         match result {
             Ok(entries) => {
-                self.path = crate::ssh::normalize_remote(path);
+                let new_path = crate::ssh::normalize_remote(path);
+                let same_path = new_path == self.path;
+                let keep_sel = if same_path {
+                    self.selected().map(|e| e.name.clone())
+                } else {
+                    None
+                };
+                let keep_marked: HashSet<String> = if same_path {
+                    std::mem::take(&mut self.marked)
+                } else {
+                    HashSet::new()
+                };
+                self.path = new_path;
                 self.entries = entries;
                 self.sel = 0;
                 self.marked.clear();
+                for name in keep_marked {
+                    if self.entries.iter().any(|e| e.name == name) {
+                        self.marked.insert(name);
+                    }
+                }
+                if let Some(name) = keep_sel {
+                    let off = usize::from(self.has_parent());
+                    if let Some(pos) = self.visible().iter().position(|e| e.name == name) {
+                        self.sel = off + pos;
+                    }
+                }
                 self.status.clear();
             }
             Err(e) => {
@@ -1110,10 +1169,17 @@ impl RemotePaneState {
 /// 원격 창에서 입력 중인 것.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemotePrompt {
-    Mkdir { text: String },
-    Rename { from: String, text: String },
+    Mkdir {
+        text: String,
+    },
+    Rename {
+        from: String,
+        text: String,
+    },
     /// 경로를 직접 입력해 그 폴더로 이동한다.
-    Go { text: String },
+    Go {
+        text: String,
+    },
 }
 
 /// `path` 가 속한 드라이브(가장 긴 일치)를 돌려준다.
@@ -1124,8 +1190,7 @@ fn drive_of(drives: &[String], path: &str) -> String {
         let d = crate::ssh::normalize_remote(d);
         let matches = path == d
             || (path.starts_with(d.as_str())
-                && (d.ends_with('/')
-                    || path.as_bytes().get(d.len()) == Some(&b'/')));
+                && (d.ends_with('/') || path.as_bytes().get(d.len()) == Some(&b'/')));
         if matches {
             match &best {
                 Some(prev) if prev.len() >= d.len() => {}

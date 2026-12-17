@@ -217,6 +217,73 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<Walk
     let mut out = Vec::new();
     let mut warnings: Vec<WalkWarning> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
+    walk_local_dirs(root, &mut stack, cancel, &mut out, &mut warnings);
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    (out, warnings)
+}
+
+/// 로컬에서 **고른 최상위 이름들만** 수집한다(선택 항목만 복사할 때의 계획용).
+///
+/// 고른 파일은 메타데이터만 보고 끝낸다 — 같은 폴더의 다른 항목은 읽지 않는다. 고른 폴더는
+/// 그 폴더 안만 훑는다. 돌려주는 것은 `(항목, 읽지 못한 폴더 경고, 찾지 못한 이름)`.
+pub fn walk_local_names(
+    root: &Path,
+    names: &[String],
+    cancel: &AtomicBool,
+) -> (Vec<TreeEntry>, Vec<WalkWarning>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut warnings: Vec<WalkWarning> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut stack: Vec<PathBuf> = Vec::new();
+    for name in names {
+        let abs = root.join(name);
+        let link_md = match std::fs::symlink_metadata(&abs) {
+            Ok(md) => md,
+            Err(e) => {
+                missing.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let is_link = link_md.file_type().is_symlink();
+        let md = if is_link {
+            std::fs::metadata(&abs).unwrap_or(link_md)
+        } else {
+            link_md
+        };
+        if md.is_dir() {
+            // 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다(기준 폴더 훑기와 같은 규칙).
+            if is_link {
+                continue;
+            }
+            out.push(TreeEntry {
+                rel: name.clone(),
+                size: 0,
+                mtime: mtime_secs(&md),
+                is_dir: true,
+            });
+            stack.push(PathBuf::from(name));
+        } else {
+            out.push(TreeEntry {
+                rel: name.clone(),
+                size: md.len(),
+                mtime: mtime_secs(&md),
+                is_dir: false,
+            });
+        }
+    }
+    walk_local_dirs(root, &mut stack, cancel, &mut out, &mut warnings);
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    (out, warnings, missing)
+}
+
+/// 스택에 담긴 상대 경로 폴더들을 하나씩 읽어 항목과 경고를 모은다(로컬).
+fn walk_local_dirs(
+    root: &Path,
+    stack: &mut Vec<PathBuf>,
+    cancel: &AtomicBool,
+    out: &mut Vec<TreeEntry>,
+    warnings: &mut Vec<WalkWarning>,
+) {
     while let Some(rel) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -295,8 +362,6 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<Walk
             }
         }
     }
-    out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    (out, warnings)
 }
 
 /// 파일의 수정 시각(유닉스 초).
@@ -318,34 +383,118 @@ pub async fn walk_remote(
 ) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>), SshError> {
     let mut out = Vec::new();
     let mut warnings: Vec<WalkWarning> = Vec::new();
-    let mut stack: Vec<String> = vec![String::new()];
-    let mut root_checked = false;
+    // 기준 폴더가 아직 없으면 빈 트리로 본다(처음 올리는 경우).
+    match sftp::metadata(sftp, root).await {
+        Ok(None) => return Ok((Vec::new(), warnings)),
+        Ok(Some(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let entries = sftp::list_dir(sftp, root, true).await?;
+    let mut stack: Vec<String> = Vec::new();
+    collect_remote(entries, "", &mut out, &mut stack);
+    walk_remote_dirs(sftp, root, &mut stack, cancel, &mut out, &mut warnings).await;
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok((out, warnings))
+}
+
+/// 원격에서 **고른 최상위 이름들만** 수집한다(선택 항목만 내려받을 때의 계획용).
+///
+/// 고른 파일은 메타데이터만 보고 끝낸다 — 같은 폴더의 다른 폴더는 읽지 않는다. 고른 폴더는
+/// 그 폴더 안만 훑는다. 돌려주는 것은 `(항목, 읽지 못한 폴더 경고, 찾지 못한 이름)`.
+pub async fn walk_remote_names(
+    sftp: &SftpSession,
+    root: &str,
+    names: &[String],
+    cancel: &AtomicBool,
+) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>, Vec<String>), SshError> {
+    let mut out = Vec::new();
+    let mut warnings: Vec<WalkWarning> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    for name in names {
+        let path = super::remote_join(root, name);
+        match sftp::metadata(sftp, &path).await {
+            Ok(Some(m)) if m.is_dir && !m.is_symlink => {
+                out.push(TreeEntry {
+                    rel: name.clone(),
+                    size: 0,
+                    mtime: m.mtime,
+                    is_dir: true,
+                });
+                stack.push(name.clone());
+            }
+            Ok(Some(m)) if m.is_dir => {
+                // 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다(기준 폴더 훑기와 같은 규칙).
+            }
+            Ok(Some(m)) => {
+                out.push(TreeEntry {
+                    rel: name.clone(),
+                    size: m.size,
+                    mtime: m.mtime,
+                    is_dir: false,
+                });
+            }
+            Ok(None) => missing.push(format!("{name}: no such file or directory")),
+            Err(e) => missing.push(format!("{name}: {e}")),
+        }
+    }
+    walk_remote_dirs(sftp, root, &mut stack, cancel, &mut out, &mut warnings).await;
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok((out, warnings, missing))
+}
+
+/// 폴더 목록 응답에서 항목을 모으고 하위 폴더를 스택에 넣는다(숨김·임시 파일 제외).
+fn collect_remote(
+    entries: Vec<sftp::RemoteEntry>,
+    rel: &str,
+    out: &mut Vec<TreeEntry>,
+    stack: &mut Vec<String>,
+) {
+    for entry in entries {
+        if sftp::is_temp_name(&entry.name) {
+            continue;
+        }
+        let child_rel = if rel.is_empty() {
+            entry.name.clone()
+        } else {
+            format!("{rel}/{}", entry.name)
+        };
+        if entry.is_dir && !entry.is_symlink {
+            out.push(TreeEntry {
+                rel: child_rel.clone(),
+                size: 0,
+                mtime: entry.mtime,
+                is_dir: true,
+            });
+            stack.push(child_rel);
+        } else if !entry.is_dir {
+            out.push(TreeEntry {
+                rel: child_rel,
+                size: entry.size,
+                mtime: entry.mtime,
+                is_dir: false,
+            });
+        }
+    }
+}
+
+/// 스택에 담긴 상대 경로 폴더들을 하나씩 읽어 항목과 경고를 모은다(원격).
+async fn walk_remote_dirs(
+    sftp: &SftpSession,
+    root: &str,
+    stack: &mut Vec<String>,
+    cancel: &AtomicBool,
+    out: &mut Vec<TreeEntry>,
+    warnings: &mut Vec<WalkWarning>,
+) {
     while let Some(rel) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let dir = if rel.is_empty() {
-            root.to_string()
-        } else {
-            super::remote_join(root, &rel)
-        };
-        // 기준 폴더가 아직 없으면 빈 트리로 본다(처음 올리는 경우).
-        if rel.is_empty() {
-            match sftp::metadata(sftp, root).await {
-                Ok(None) => return Ok((Vec::new(), warnings)),
-                Ok(Some(_)) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        let dir = super::remote_join(root, &rel);
         let entries = match sftp::list_dir(sftp, &dir, true).await {
-            Ok(e) => {
-                root_checked = true;
-                e
-            }
+            Ok(e) => e,
             Err(e) => {
-                if rel.is_empty() && !root_checked {
-                    return Err(e);
-                }
                 warnings.push(WalkWarning {
                     side: WalkSide::Remote,
                     rel: rel.clone(),
@@ -354,35 +503,8 @@ pub async fn walk_remote(
                 continue;
             }
         };
-        for entry in entries {
-            if sftp::is_temp_name(&entry.name) {
-                continue;
-            }
-            let child_rel = if rel.is_empty() {
-                entry.name.clone()
-            } else {
-                format!("{rel}/{}", entry.name)
-            };
-            if entry.is_dir && !entry.is_symlink {
-                out.push(TreeEntry {
-                    rel: child_rel.clone(),
-                    size: 0,
-                    mtime: entry.mtime,
-                    is_dir: true,
-                });
-                stack.push(child_rel);
-            } else if !entry.is_dir {
-                out.push(TreeEntry {
-                    rel: child_rel,
-                    size: entry.size,
-                    mtime: entry.mtime,
-                    is_dir: false,
-                });
-            }
-        }
+        collect_remote(entries, &rel, out, stack);
     }
-    out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok((out, warnings))
 }
 
 /// 선택한 최상위 이름들만 남긴다(Alt-N 으로 일부 항목만 고른 경우).
@@ -729,11 +851,16 @@ mod tests {
             "읽지 못한 폴더가 구조화된 경로로 남는다: {warnings:?}"
         );
         assert!(
-            warnings.iter().all(|w| w.display_line().contains("local: secret")),
+            warnings
+                .iter()
+                .all(|w| w.display_line().contains("local: secret")),
             "표시 문장도 경로를 담는다: {warnings:?}"
         );
         let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
-        assert!(rels.contains(&"vis.txt"), "읽을 수 있는 항목은 그대로: {rels:?}");
+        assert!(
+            rels.contains(&"vis.txt"),
+            "읽을 수 있는 항목은 그대로: {rels:?}"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -770,7 +897,10 @@ mod tests {
         assert!(flat.contains("very/deep/folder/name/that/is/long"));
         assert!(flat.contains("Permissiondenied(oserror13)"));
         assert!(flat.contains("remote:.connectionclosed"), "{flat}");
-        assert!(flat.contains("2item(s)couldnotberead"), "개수 머리말: {flat}");
+        assert!(
+            flat.contains("2item(s)couldnotberead"),
+            "개수 머리말: {flat}"
+        );
     }
 
     /// 연속 공백이 있는 실제 경로가 줄바꿈 뒤에도 그대로 남아야 한다(경로를 찾을 수 있게).
@@ -827,6 +957,64 @@ mod tests {
         assert!(!outside.in_scope(&names));
         assert!(base.in_scope(&[]), "빈 선택은 필터하지 않는다");
         assert_eq!(base.display_line(), "local: .: Permission denied");
-        assert_eq!(inside.display_line(), "local: chosen/sub: Permission denied");
+        assert_eq!(
+            inside.display_line(),
+            "local: chosen/sub: Permission denied"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    /// 고른 이름만 수집한다 — 고른 파일 옆의 다른 폴더는 읽지 않는다(경고도 섞이지 않는다).
+    #[test]
+    fn walk_local_names_collects_only_the_selected_items() {
+        let base = std::env::temp_dir().join(format!(
+            "ndir_scope_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        std::fs::write(base.join("a.txt"), b"aaa").unwrap();
+        std::fs::write(base.join("sub/inner.txt"), b"ii").unwrap();
+        std::fs::write(base.join("sub/deep/d.txt"), b"dd").unwrap();
+        std::fs::write(base.join("other/o.txt"), b"oo").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 파일 하나 — 그 파일만.
+        let (entries, warnings, missing) = walk_local_names(&base, &["a.txt".to_string()], &cancel);
+        let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+        assert_eq!(rels, vec!["a.txt"]);
+        assert_eq!(entries[0].size, 3);
+        assert!(warnings.is_empty() && missing.is_empty());
+
+        // 폴더 하나 — 그 폴더와 그 안만(other 는 읽지 않는다).
+        let (entries, warnings, _) = walk_local_names(&base, &["sub".to_string()], &cancel);
+        let mut rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            vec!["sub", "sub/deep", "sub/deep/d.txt", "sub/inner.txt"],
+            "선택한 폴더 안만 훑는다"
+        );
+        assert!(warnings.is_empty());
+
+        // 없는 이름은 누락으로 보고한다.
+        let (_, _, missing) = walk_local_names(&base, &["gone.txt".to_string()], &cancel);
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].starts_with("gone.txt:"), "누락: {missing:?}");
+
+        // 둘 다 고르면 둘 다.
+        let (entries, _, _) =
+            walk_local_names(&base, &["a.txt".to_string(), "sub".to_string()], &cancel);
+        assert!(entries.iter().any(|e| e.rel == "a.txt"));
+        assert!(entries.iter().any(|e| e.rel == "sub/inner.txt"));
+        assert!(!entries.iter().any(|e| e.rel.starts_with("other")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
