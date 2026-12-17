@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -70,13 +70,27 @@ fn init_terminal() -> io::Result<Tui> {
     Terminal::new(backend)
 }
 
+/// 키티 키보드 플래그 스택을 통째로 비우는 시퀀스(`CSI < n u`, n 이 스택보다 크면 초기화).
+///
+/// pop 한 번은 우리가 누른 한 겹만 뺀다. 강제 종료(SIGKILL)된 예전 실행이나 다른
+/// 프로그램이 남긴 플래그가 스택에 있으면 그 밑의 플래그가 되살아나 자식 프로그램
+/// (nano 등)이 `CSI 120;5u` 같은 조합키 문자열을 그대로 받는다(화면에 `0;5u` 찍힘).
+/// 그래서 쌓기·풀기 모두 스택 전체를 비우고 우리 것만 새로 얹는다.
+const KEYBOARD_RESET: &[u8] = b"\x1b[<1000u";
+
+fn reset_keyboard_flags(out: &mut impl io::Write) {
+    let _ = out.write_all(KEYBOARD_RESET);
+    let _ = out.flush();
+}
+
 /// 원하는 플래그 조합으로 터미널 키보드 모드를 맞춘다.
 /// 텍스트 입력(IME) 중에는 all-keys 를 끄는 등 상태에 따라 바뀔 수 있다.
 fn apply_keyboard_flags(terminal: &mut Tui, flags: u8) {
     if KEY_FLAGS.load(Ordering::Relaxed) == flags {
         return;
     }
-    pop_keyboard_flags(terminal.backend_mut());
+    reset_keyboard_flags(terminal.backend_mut());
+    KEY_FLAGS.store(0, Ordering::Relaxed);
     if flags != 0 {
         let f = KeyboardEnhancementFlags::from_bits_truncate(flags);
         if execute!(terminal.backend_mut(), PushKeyboardEnhancementFlags(f)).is_ok() {
@@ -86,11 +100,12 @@ fn apply_keyboard_flags(terminal: &mut Tui, flags: u8) {
     }
 }
 
+/// 우리가 누른 키보드 플래그를 모두 풀고 스택을 비운다(자식 프로그램 실행·종료·패닉).
 fn pop_keyboard_flags(out: &mut impl io::Write) {
     if KEY_FLAGS.swap(0, Ordering::Relaxed) != 0 {
         keylog("pop flags");
-        let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
+    reset_keyboard_flags(out);
 }
 
 /// 콘솔 키보드 이벤트(crossterm)는 modifier 단독 누름을 보내지 않으므로
@@ -577,6 +592,8 @@ fn main() -> io::Result<()> {
         }
         if app.run_request.is_some() {
             run_pending(&mut app, &mut terminal);
+            // 서버 창 hotkey 로 원격 파일을 편집했으면, 바뀐 내용을 서버로 되올린다.
+            app.finish_remote_edit();
             dirty = true;
         }
         let now_sec = std::time::SystemTime::now()
@@ -735,6 +752,25 @@ mod tests {
     use super::*;
     use crate::app::App;
     use crate::config::Config;
+
+    /// 키보드 플래그를 풀 때는 pop 한 겹이 아니라 스택 전체를 비우는 시퀀스를 쓴다 —
+    /// 강제 종료된 예전 실행이 남긴 플래그가 밑에 깔려 있으면 pop 한 번으로는 지워지지 않아
+    /// 자식 프로그램(nano)이 조합키를 CSI-u 문자열로 받는다.
+    #[test]
+    fn keyboard_flags_are_reset_not_just_popped() {
+        let mut out: Vec<u8> = Vec::new();
+        pop_keyboard_flags(&mut out);
+        assert_eq!(out, KEYBOARD_RESET, "리셋 시퀀스 하나만 나간다");
+        assert!(
+            out.starts_with(b"\x1b[<") && out.ends_with(b"u"),
+            "키티 팝 형식(CSI < n u)이어야 한다: {out:?}"
+        );
+        let n: u32 = std::str::from_utf8(&out[3..out.len() - 1])
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(n >= 8, "스택 길이(8)보다 커야 전체가 비워진다: {n}");
+    }
 
     /// 글자 입력 창(찾기 등)에서는 플래그 8 을 빼야 Shift+8 이 `*` 로 온다.
     #[test]

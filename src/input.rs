@@ -241,6 +241,18 @@ impl App {
         if self.remote_deleting() {
             return;
         }
+        // 네트워크 창이 열려 있고 모달이 없으면 창 영역 뷰어가 먼저 키를 받는다
+        // (Tab 으로 좌우 창을 오가며 각 창의 뷰어를 따로 다룬다).
+        if matches!(self.modal, Modal::None) && self.net.is_some() {
+            if self.net_focus && self.net.as_ref().is_some_and(|st| st.view.is_some()) {
+                self.key_pane_view(key, true);
+                return;
+            }
+            if !self.net_focus && self.local_view.is_some() {
+                self.key_pane_view(key, false);
+                return;
+            }
+        }
         // 네트워크 창에 포커스가 있고 모달이 없으면 키는 그 창으로 간다.
         if matches!(self.modal, Modal::None) && self.net_focus && self.net.is_some() {
             self.key_net_pane(key);
@@ -268,6 +280,8 @@ impl App {
             Modal::Mcd(st) => self.key_mcd(st, key),
             Modal::Qcd(st) => self.key_qcd(st, key),
             Modal::Drives(st) => self.key_drives(st, key),
+            Modal::RemoteDrives(st) => self.key_remote_drives(st, key),
+            Modal::RemoteTreePick(st) => self.key_remote_tree_pick(st, key),
             Modal::Menu(st) => self.key_menu(st, key),
             Modal::Settings(st) => self.key_settings(st, key),
             Modal::Help(st) => self.key_help(st, key),
@@ -867,69 +881,68 @@ impl App {
 
     fn key_view(&mut self, mut st: ViewState, key: KeyEvent) -> Option<Modal> {
         let h = self.hits.list_height.max(1) as usize;
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') if !ctrl => None,
-            // Ctrl-F: 검색어 입력창을 띄운다. 이전 검색어를 채워 두어 Enter 로 반복할 수 있게 한다.
-            KeyCode::Char('f') if ctrl => {
-                let text = st.query.clone();
+        match view_key_action(&mut st, key, h) {
+            ViewKeyResult::Stay => Some(Modal::View(st)),
+            ViewKeyResult::Close => None,
+            ViewKeyResult::Notice(msg) => {
+                self.status = msg;
+                Some(Modal::View(st))
+            }
+            ViewKeyResult::Search(text) => {
                 self.return_modal = Some(Box::new(Modal::View(st)));
                 self.open_input(
-                    InputKind::ViewSearch,
+                    crate::app::InputKind::ViewSearch {
+                        pane: crate::app::ViewPane::Modal,
+                    },
                     "Search  Enter find  Esc cancel",
                     &text,
                 );
                 None
             }
-            // F3: 다음 결과, Shift-F3 / F4: 이전 결과. 검색어가 없으면 먼저 입력창을 연다.
-            // 우분투 기본 터미널(VTE)은 Shift-F3 을 CSI 1;2R 로 보내는데 이는 커서 위치
-            // 응답과 구분되지 않아 crossterm 이 버린다. 그래서 F4 를 같은 역할로 둔다.
-            KeyCode::F(3) | KeyCode::F(4) => {
-                if st.query.is_empty() {
-                    self.return_modal = Some(Box::new(Modal::View(st)));
-                    self.open_input(InputKind::ViewSearch, "Search  Enter find  Esc cancel", "");
-                    return None;
+        }
+    }
+
+    /// 창 영역 뷰어(F2)의 키 처리 — Tab 으로 좌우 창을 오가고, Esc 는 그 창 뷰어만 닫는다.
+    fn key_pane_view(&mut self, key: KeyEvent, net: bool) {
+        use crate::app::ViewPane;
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.net_focus = !net;
+            return;
+        }
+        let h = if net {
+            self.hits.view_h_net
+        } else {
+            self.hits.view_h_local
+        }
+        .max(1) as usize;
+        let Some(mut st) = (if net {
+            self.net.as_mut().and_then(|pane| pane.view.take())
+        } else {
+            self.local_view.take()
+        }) else {
+            return;
+        };
+        let result = view_key_action(&mut st, key, h);
+        if !matches!(result, ViewKeyResult::Close) {
+            if net {
+                if let Some(pane) = self.net.as_mut() {
+                    pane.view = Some(st);
                 }
-                let forward = key.code == KeyCode::F(3) && !shift;
-                if !st.find(forward, h) {
-                    self.status = format!("Not found: {}", st.query);
-                }
-                Some(Modal::View(st))
+            } else {
+                self.local_view = Some(st);
             }
-            KeyCode::Up => {
-                st.scroll(-1, h);
-                Some(Modal::View(st))
+        }
+        match result {
+            ViewKeyResult::Stay | ViewKeyResult::Close => {}
+            ViewKeyResult::Notice(msg) => self.status = msg,
+            ViewKeyResult::Search(text) => {
+                let pane = if net { ViewPane::Net } else { ViewPane::Local };
+                self.open_input(
+                    crate::app::InputKind::ViewSearch { pane },
+                    "Search  Enter find  Esc cancel",
+                    &text,
+                );
             }
-            KeyCode::Down => {
-                st.scroll(1, h);
-                Some(Modal::View(st))
-            }
-            KeyCode::PageUp => {
-                st.scroll(-(h as i32), h);
-                Some(Modal::View(st))
-            }
-            KeyCode::PageDown => {
-                st.scroll(h as i32, h);
-                Some(Modal::View(st))
-            }
-            KeyCode::Home => {
-                st.goto(false, h);
-                Some(Modal::View(st))
-            }
-            KeyCode::End => {
-                st.goto(true, h);
-                Some(Modal::View(st))
-            }
-            KeyCode::Left => {
-                st.hscroll(-4);
-                Some(Modal::View(st))
-            }
-            KeyCode::Right => {
-                st.hscroll(4);
-                Some(Modal::View(st))
-            }
-            _ => Some(Modal::View(st)),
         }
     }
 
@@ -1144,6 +1157,85 @@ impl App {
             }
             _ => Some(Modal::Drives(st)),
         }
+    }
+
+    /// 서버 드라이브 목록(Shift-D) — Enter 로 그 드라이브(볼륨)로 이동한다.
+    fn key_remote_drives(
+        &mut self,
+        mut st: crate::remote_ui::RemoteDrivesState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        let last = st.items.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => None,
+            KeyCode::Up => {
+                st.sel = if st.sel == 0 { last } else { st.sel - 1 };
+                Some(Modal::RemoteDrives(st))
+            }
+            KeyCode::Down => {
+                st.sel = if st.sel >= last { 0 } else { st.sel + 1 };
+                Some(Modal::RemoteDrives(st))
+            }
+            KeyCode::Home => {
+                st.sel = 0;
+                Some(Modal::RemoteDrives(st))
+            }
+            KeyCode::End => {
+                st.sel = last;
+                Some(Modal::RemoteDrives(st))
+            }
+            KeyCode::Enter => {
+                if let Some(path) = st.items.get(st.sel).cloned() {
+                    self.remote_list(&path);
+                }
+                None
+            }
+            _ => Some(Modal::RemoteDrives(st)),
+        }
+    }
+
+    /// 서버 폴더 트리 고르기(Shift-F) — Enter 로 그 폴더로 원격 창을 옮긴다.
+    fn key_remote_tree_pick(
+        &mut self,
+        mut st: crate::remote_ui::RemoteTreePickState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        if st.busy() {
+            // 목록을 기다리는 동안 Esc 로 그만둘 수 있다(응답은 요청 번호가 맞아야 반영).
+            if key.code == KeyCode::Esc {
+                return None;
+            }
+            return Some(Modal::RemoteTreePick(st));
+        }
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Up => st.tree.move_sel(-1),
+            KeyCode::Down => st.tree.move_sel(1),
+            KeyCode::PageUp => st.tree.move_sel(-10),
+            KeyCode::PageDown => st.tree.move_sel(10),
+            KeyCode::Home => st.tree.sel = 0,
+            KeyCode::End => {
+                let n = st.tree.visible_rows().len();
+                st.tree.sel = n.saturating_sub(1);
+            }
+            KeyCode::Left => st.tree.collapse(),
+            KeyCode::Right => {
+                if let Some((node, path)) = st.tree.expand() {
+                    self.remote_tree_pick_list(&mut st, node, &path);
+                    return Some(Modal::RemoteTreePick(st));
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(path) = st.tree.selected_path() {
+                    self.net_focus = true;
+                    self.remote_list(&path);
+                    return None;
+                }
+            }
+            KeyCode::Char('.') => st.tree.show_hidden = !st.tree.show_hidden,
+            _ => {}
+        }
+        Some(Modal::RemoteTreePick(st))
     }
 
     fn key_qcd(&mut self, mut st: QcdState, key: KeyEvent) -> Option<Modal> {
@@ -1655,60 +1747,11 @@ impl App {
             return;
         }
         // 기능키 — 로컬 목록과 같은 뜻(보기·관리), 앱 전체 키(설정·NCD·QCD·메뉴)도 연다.
+        // 기능키 — 로컬 목록과 같은 규칙: F2 는 (원격 파일) 보기, 나머지 F1~F9 와
+        // Shift/Ctrl 조합은 설정된 hotkey 를 실행한다.
         if let KeyCode::F(n) = key.code {
-            match n {
-                1 if shift => {
-                    self.net = Some(st);
-                    self.open_settings();
-                    return;
-                }
-                2 if !shift && !ctrl => {
-                    self.net = Some(st);
-                    self.view_remote_selected();
-                    return;
-                }
-                3 if !shift && !ctrl => {
-                    if let Some(next) = st.next_drive() {
-                        self.net = Some(st);
-                        self.remote_list(&next);
-                        return;
-                    }
-                    st.status = "Only one drive".to_string();
-                }
-                6 if !shift && !ctrl => self.remote_begin_rename(&mut st),
-                7 if !shift && !ctrl => {
-                    st.prompt = Some(RemotePrompt::Mkdir {
-                        text: String::new(),
-                    });
-                }
-                8 if !shift && !ctrl => self.remote_begin_delete(&mut st),
-                10 => {
-                    self.net = Some(st);
-                    self.open_mcd();
-                    return;
-                }
-                11 => {
-                    self.net = Some(st);
-                    self.open_qcd();
-                    return;
-                }
-                12 => {
-                    self.net = Some(st);
-                    if ctrl {
-                        self.open_settings();
-                    } else {
-                        self.open_menu();
-                    }
-                    return;
-                }
-                13 => {
-                    self.net = Some(st);
-                    self.open_settings();
-                    return;
-                }
-                _ => remote_unsupported(&mut st, "Shell hotkeys"),
-            }
             self.net = Some(st);
+            self.net_function_key(n, shift, ctrl);
             return;
         }
         // 파일 목록 탐색·관리(로컬 목록과 같은 배치: Left/Right 는 열 이동, Backspace 는 상위).
@@ -1762,6 +1805,17 @@ impl App {
                     self.view_remote_selected();
                     return;
                 }
+            }
+            // Shift+글자 — 로컬 목록과 같은 뜻: Shift-D 드라이브 목록, Shift-F 폴더 트리 고르기.
+            KeyCode::Char(c) if c.is_ascii_uppercase() && !ctrl => {
+                self.net = Some(st);
+                self.remote_shift_char(c);
+                return;
+            }
+            KeyCode::Char(c) if shift && c.is_ascii_lowercase() && !ctrl => {
+                self.net = Some(st);
+                self.remote_shift_char(c);
+                return;
             }
             KeyCode::Char('.') if !ctrl => st.toggle_hidden(),
             KeyCode::Char(' ') if !ctrl => st.toggle_mark(),
@@ -2530,6 +2584,76 @@ mod tests {
         assert_eq!(normalized.code, KeyCode::Down);
         assert_eq!(normalized.kind, KeyEventKind::Repeat);
         assert!(accepts_repeat(normalized.code));
+    }
+}
+
+/// 뷰어 키 하나의 결과 — 모달 뷰어와 창 영역 뷰어가 같은 규칙을 쓴다.
+enum ViewKeyResult {
+    /// 뷰어를 연 채로 둔다.
+    Stay,
+    /// 뷰어를 닫는다.
+    Close,
+    /// 검색어 입력창을 연다(처음 채울 글자).
+    Search(String),
+    /// 뷰어를 연 채로 상태줄에 한 줄 알린다(찾는 결과 없음 등).
+    Notice(String),
+}
+
+/// 뷰어 공통 키 처리 — 스크롤·검색·닫기.
+fn view_key_action(st: &mut ViewState, key: KeyEvent, h: usize) -> ViewKeyResult {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') if !ctrl => ViewKeyResult::Close,
+        // Ctrl-F: 검색어 입력창을 띄운다. 이전 검색어를 채워 두어 Enter 로 반복할 수 있게 한다.
+        KeyCode::Char('f') if ctrl => ViewKeyResult::Search(st.query.clone()),
+        // F3: 다음 결과, Shift-F3 / F4: 이전 결과. 검색어가 없으면 먼저 입력창을 연다.
+        // 우분투 기본 터미널(VTE)은 Shift-F3 을 CSI 1;2R 로 보내는데 이는 커서 위치
+        // 응답과 구분되지 않아 crossterm 이 버린다. 그래서 F4 를 같은 역할로 둔다.
+        KeyCode::F(3) | KeyCode::F(4) => {
+            if st.query.is_empty() {
+                return ViewKeyResult::Search(String::new());
+            }
+            let forward = key.code == KeyCode::F(3) && !shift;
+            if st.find(forward, h) {
+                ViewKeyResult::Stay
+            } else {
+                ViewKeyResult::Notice(format!("Not found: {}", st.query))
+            }
+        }
+        KeyCode::Up => {
+            st.scroll(-1, h);
+            ViewKeyResult::Stay
+        }
+        KeyCode::Down => {
+            st.scroll(1, h);
+            ViewKeyResult::Stay
+        }
+        KeyCode::PageUp => {
+            st.scroll(-(h as i32), h);
+            ViewKeyResult::Stay
+        }
+        KeyCode::PageDown => {
+            st.scroll(h as i32, h);
+            ViewKeyResult::Stay
+        }
+        KeyCode::Home => {
+            st.goto(false, h);
+            ViewKeyResult::Stay
+        }
+        KeyCode::End => {
+            st.goto(true, h);
+            ViewKeyResult::Stay
+        }
+        KeyCode::Left => {
+            st.hscroll(-4);
+            ViewKeyResult::Stay
+        }
+        KeyCode::Right => {
+            st.hscroll(4);
+            ViewKeyResult::Stay
+        }
+        _ => ViewKeyResult::Stay,
     }
 }
 

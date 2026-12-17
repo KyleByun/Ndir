@@ -552,9 +552,35 @@ impl App {
                     Err(e) => self.status = format!("Create failed: {e}"),
                 }
             }
-            InputKind::ViewSearch => {
+            InputKind::ViewSearch { pane } => {
                 // 뷰어로 돌아가 검색어를 적용하고 첫 결과로 이동한다.
-                let height = self.hits.list_height.max(1) as usize;
+                let pane = *pane;
+                let height = match pane {
+                    crate::app::ViewPane::Local => self.hits.view_h_local.max(1) as usize,
+                    crate::app::ViewPane::Net => self.hits.view_h_net.max(1) as usize,
+                    crate::app::ViewPane::Modal => self.hits.list_height.max(1) as usize,
+                };
+                // 창 영역 뷰어면 그 창의 뷰어 상태에 바로 적용하고 끝낸다.
+                if pane != crate::app::ViewPane::Modal {
+                    let target: &mut Option<ViewState> = if pane == crate::app::ViewPane::Local {
+                        &mut self.local_view
+                    } else {
+                        match self.net.as_mut() {
+                            Some(st) => &mut st.view,
+                            None => return,
+                        }
+                    };
+                    if let Some(st) = target.as_mut() {
+                        st.set_query(&text);
+                        if text.is_empty() {
+                            self.status = "Search cleared".to_string();
+                        } else if !st.find_from_view(height) {
+                            self.status = format!("Not found: {text}");
+                        }
+                    }
+                    self.modal = Modal::None;
+                    return;
+                }
                 let restored = self.return_modal.take().map(|m| *m);
                 match restored {
                     Some(Modal::View(mut st)) => {
@@ -633,7 +659,7 @@ impl App {
         }
         if !viewer && fsutil::looks_text(&entry.path) {
             match ViewState::from_file(&entry.path) {
-                Ok(v) => self.modal = Modal::View(v),
+                Ok(v) => self.show_local_view(v),
                 Err(e) => self.open_message("Cannot view", &e.to_string()),
             }
             return;
@@ -652,8 +678,17 @@ impl App {
             return;
         }
         match ViewState::from_file(&entry.path) {
-            Ok(v) => self.modal = Modal::View(v),
+            Ok(v) => self.show_local_view(v),
             Err(e) => self.open_message("Cannot view", &e.to_string()),
+        }
+    }
+
+    /// 로컬 파일 뷰어를 연다 — 네트워크 창이 열려 있으면 로컬 창 영역에만, 아니면 모달로.
+    pub fn show_local_view(&mut self, v: ViewState) {
+        if self.net.is_some() {
+            self.local_view = Some(v);
+        } else {
+            self.modal = Modal::View(v);
         }
     }
 
@@ -677,7 +712,7 @@ impl App {
             return;
         }
         match ViewState::from_file(&entry.path) {
-            Ok(v) => self.modal = Modal::View(v),
+            Ok(v) => self.show_local_view(v),
             Err(e) => self.open_message("Cannot view", &e.to_string()),
         }
     }

@@ -433,10 +433,12 @@ Register a server once, then copy files or folders to it over SFTP.
   applied to the remote folder: `Enter` on a folder opens it (on a file it views it),
   `Backspace` or the `..` row goes up, `Left`/`Right` move by column, `Home`/`End`/`PgUp`/
   `PgDn` move, `.` toggles hidden files, `Space` marks an item, `Ctrl-A` marks/unmarks all,
-  `t` types a path to jump to, `F2`/`Ctrl-V` views the selected file (read into the built-in
-  viewer), `F3` jumps to the next drive/volume (Windows `C:`, `D:` … or Unix `/` plus
-  `/Volumes/*`, `/mnt/*`, `/media/*`), `F6`/`Ctrl-R` renames, `F7`/`Ctrl-N`/`Ctrl-K` makes
-  a folder, `F8`/`Ctrl-D`/`Del` deletes (with a `y/n` question; marked items are deleted
+  `t` types a path to jump to, `F2`/`Ctrl-V` views the selected file, `F1`–`F9` (also with
+  Shift/Ctrl) run the configured hotkeys — with the server pane focused a hotkey that uses
+  `%f`/`%F` on a remote file downloads it to a temp file, runs the command (e.g.
+  `nano %f`) and uploads it back when the content changed — `Shift-D` opens the server's
+  drive/volume list and `Shift-F` a server folder tree to move the pane, `Ctrl-R` renames,
+  `Ctrl-N`/`Ctrl-K` makes a folder, `Ctrl-D`/`Del` deletes (with a `y/n` question; marked items are deleted
   one after another, like the local list — the cursor item only when nothing is marked;
   until the queue finishes **all input is locked**, in both panes — keyboard, mouse clicks
   on the bars, and Ctrl-X quit — so no local input window opens and no copy/move between
@@ -448,9 +450,12 @@ Register a server once, then copy files or folders to it over SFTP.
   file, `Ctrl-S` cycles the sort (Name > Ext > Size > Date), `Ctrl-O`/`F10`/`F11`/`F12` open
   the menu/NCD/QCD (local panes), `Ctrl-Q` opens QCD, `Ctrl-X` quits, and `Esc` closes the
   window (it is disconnected). The home folder cannot be renamed or deleted. Commands the
-  server cannot do — Compress (`Ctrl-Z`), Extract (`Ctrl-E`), Find (`Ctrl-F`) and the shell
-  hotkeys (`F4`–`F9`, `Ctrl-F4`–`Ctrl-F9`) — show a `… — local list only (Tab to local)`
-  notice in the window's status line.
+  server cannot do — Compress (`Ctrl-Z`), Extract (`Ctrl-E`), Find (`Ctrl-F`) — show a
+  `… — local list only (Tab to local)` notice in the window's status line. The built-in
+  viewer (`F2`/`Ctrl-V`) opens **inside the pane it belongs to** (local list → left/local
+  pane, server list → server pane), replacing that pane's list while the other pane stays
+  visible; `Tab` moves between the panes (each keeps its own viewer) and `Esc` closes the
+  viewer of the focused pane.
 - **`Ctrl-C`** copies between the panes: without the network window it is the normal local
   copy; with the window open it copies the **focused pane's** selection (marked items, or
   the item under the cursor) to the **other pane's current folder** — local → server uploads
@@ -984,10 +989,11 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   함께 바뀝니다). **로컬 목록과 같은 키**를 원격 폴더에 대해 씁니다: 폴더에서 `Enter`
   로 들어가고(파일에서는 보기), `Backspace` 또는 `..` 행으로 올라가며, `Left`/`Right` 는
   열 이동, `Home`/`End`/`PgUp`/`PgDn` 이동, `.` 숨김, `Space` 표시, `Ctrl-A` 전체
-  표시/해제, `t` 경로 직접 입력, `F2`/`Ctrl-V` 선택한 파일 보기(읽어서 내부 뷰어로),
-  `F3` 다음 드라이브/볼륨(Windows `C:`, `D:` …, Unix 는 `/` 와 `/Volumes/*`, `/mnt/*`,
-  `/media/*`), `F6`/`Ctrl-R` 이름 변경, `F7`/`Ctrl-N`/`Ctrl-K` 폴더 생성,
-  `F8`/`Ctrl-D`/`Del` 삭제(`y/n` 확인 — 표시한 항목이 있으면 그것들을 차례로 지우고,
+  표시/해제, `t` 경로 직접 입력, `F2`/`Ctrl-V` 선택한 파일 보기, `F1`~`F9`(Shift·Ctrl 조합도)
+  는 설정된 hotkey 실행 — 서버 창에서 `%f`/`%F` 를 쓰는 hotkey(예: `nano %f`)는 원격 파일을
+  임시로 받아 명령을 돌리고 내용이 바뀌면 서버로 되올립니다 — `Shift-D` 서버 드라이브/볼륨
+  목록, `Shift-F` 서버 폴더 트리 고르기, `Ctrl-R` 이름 변경, `Ctrl-N`/`Ctrl-K` 폴더 생성,
+  `Ctrl-D`/`Del` 삭제(`y/n` 확인 — 표시한 항목이 있으면 그것들을 차례로 지우고,
   없을 때만 커서 항목; 큐가 끝날 때까지 **양쪽 창 입력이 모두 잠겨**(키보드·마우스 클릭·
   Ctrl-X 종료까지) 로컬 입력창이 열리지 않고 창 사이 복사·이동도 시작할 수 없으며, 실패한
   항목이 있으면 목록을 다시 읽은 뒤 `Delete failed` 창에 경로와 이유를 모두 보여 줌 — 열려
@@ -995,9 +1001,11 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   `Ctrl-T` 빈 파일 생성, `Ctrl-S` 정렬 순환
   (이름 > 확장자 > 크기 > 시각), `Ctrl-O`/`F10`/`F11`/`F12` 메뉴·NCD·QCD(로컬),
   `Ctrl-Q` QCD, `Ctrl-X` 종료, `Esc` 창 닫기(연결 해제)입니다. 홈 폴더는 이름 변경·삭제할
-  수 없습니다. 서버에서 할 수 없는 명령 — 압축(`Ctrl-Z`), 풀기(`Ctrl-E`), 찾기(`Ctrl-F`),
-  셸 핫키(`F4`~`F9`, `Ctrl-F4`~`Ctrl-F9`) — 은 창 상태줄에 `… — local list only (Tab to
-  local)` 안내를 띄웁니다.
+  수 없습니다. 서버에서 할 수 없는 명령 — 압축(`Ctrl-Z`), 풀기(`Ctrl-E`), 찾기(`Ctrl-F`) — 은
+  창 상태줄에 `… — local list only (Tab to local)` 안내를 띄웁니다. 내장 뷰어(`F2`/`Ctrl-V`)는
+  **그 창 영역 안에만** 열립니다 — 로컬 목록에서 열면 로컬(왼쪽) 창, 서버 목록에서 열면 서버
+  창을 덮고 다른 창은 그대로 보입니다. `Tab` 으로 좌우 창을 오가며(각 창이 자기 뷰어를 유지)
+  `Esc` 는 지금 포커스가 있는 창의 뷰어만 닫습니다.
 - **`Ctrl-M`**(및 `Ctrl-W`)은 창 사이 **이동**입니다 — 방향과 규칙은 복사와 같고, 원본은
   올리기/내려받기가 확인된 파일만 지웁니다(건너뜀·실패·취소된 항목의 원본은 남음). 이동으로
   비게 된 폴더는 목적지에 그 폴더가 실제로 있을 때만 정리합니다(만들기 실패·취소로 옮기지

@@ -281,6 +281,14 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_drives(app, frame, area, &st);
             app.modal = Modal::Drives(st);
         }
+        Modal::RemoteDrives(st) => {
+            draw_remote_drives(app, frame, area, &st);
+            app.modal = Modal::RemoteDrives(st);
+        }
+        Modal::RemoteTreePick(st) => {
+            draw_remote_tree_pick(app, frame, area, &st);
+            app.modal = Modal::RemoteTreePick(st);
+        }
         Modal::Menu(st) => {
             draw_menu(app, frame, area, &st);
             app.modal = Modal::Menu(st);
@@ -307,7 +315,7 @@ fn draw_input(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::InputSt
     }
     // 검색어·압축 이름·펑션키 명령 입력은 화면 가운데 상자(팝업)로 띄운다.
     let boxed_title = match &st.kind {
-        crate::app::InputKind::ViewSearch => Some(popup_title(
+        crate::app::InputKind::ViewSearch { .. } => Some(popup_title(
             "Search",
             &[("Enter", "find"), ("Esc", "close")],
         )),
@@ -790,7 +798,7 @@ fn draw_conflict(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::Conf
     frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
 }
 
-fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::ViewState) {
+pub fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::ViewState) {
     clear_padded(frame, app, area);
     frame.render_widget(
         frame_block(
@@ -831,15 +839,20 @@ fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::ViewS
     } else {
         format!(" line {} / {}", st.top + 1, st.lines.len())
     };
+    let hint = if app.net.is_some() {
+        "  Tab switch pane"
+    } else {
+        ""
+    };
     let footer = if st.query.is_empty() {
-        format!("{position}  Ctrl-F search  Up/Down PgUp/PgDn  Left/Right  Esc close")
+        format!("{position}  Ctrl-F search  Up/Down PgUp/PgDn  Left/Right  Esc close{hint}")
     } else {
         let found = if st.hits.is_empty() {
             format!("  /{}/  no match", st.query)
         } else {
             format!("  /{}/  {} of {}", st.query, st.cur + 1, st.hits.len())
         };
-        format!("{position}{found}  F3 next  F4 prev  Ctrl-F find")
+        format!("{position}{found}  F3 next  F4 prev  Ctrl-F find{hint}")
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
@@ -1362,6 +1375,154 @@ fn draw_drives(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::Drives
         ))
         .style(popup_style(app)),
         Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+/// 서버 드라이브/볼륨 목록(Shift-D) — 고르면 그 드라이브로 원격 창이 이동한다.
+fn draw_remote_drives(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::remote_ui::RemoteDrivesState,
+) {
+    let rows = st.items.len().clamp(3, 16) as u16;
+    let rect = popup_rect(area, 60.min(area.width), (rows + 3).min(area.height));
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title("Server drives", &[("Enter", "go"), ("Esc", "close")]),
+        ),
+        rect,
+    );
+    let inner = Rect::new(
+        rect.x + 2,
+        rect.y + 1,
+        rect.width.saturating_sub(4),
+        rect.height.saturating_sub(2),
+    );
+    let mut lines = Vec::new();
+    for (i, path) in st.items.iter().enumerate() {
+        let selected = i == st.sel;
+        let label = crate::remote_ui::drive_label(path);
+        let text = pad_name(&format!(" {label}"), inner.width as usize);
+        let style = if selected {
+            sel_style(app)
+        } else {
+            popup_style(app)
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    let body_h = (inner.height as usize).saturating_sub(1).max(1);
+    let start = st.sel.saturating_sub(body_h - 1);
+    let visible: Vec<Line> = lines.into_iter().skip(start).take(body_h).collect();
+    frame.render_widget(Paragraph::new(visible).style(popup_style(app)), inner);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc("Up/Down Enter go  Esc close", inner.width as usize),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+/// 서버 폴더 트리 고르기(Shift-F) — 폴더만 트리로 보여 주고 Enter 로 그곳으로 이동한다.
+fn draw_remote_tree_pick(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::remote_ui::RemoteTreePickState,
+) {
+    let w = (area.width * 85 / 100).max(44).min(area.width);
+    let h = area.height.saturating_sub(2).max(10);
+    let rect = popup_rect(area, w, h);
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                &format!("Server {}", trunc(&st.server_name, 24)),
+                &[("Enter", "go"), ("Esc", "cancel")],
+            ),
+        ),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let tree_h = inner.height.saturating_sub(2).max(1) as usize;
+    let rows = st.tree.visible_rows();
+    let off = st.tree.sel.saturating_sub(tree_h.saturating_sub(1));
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, row) in rows.iter().enumerate().skip(off).take(tree_h) {
+        let selected = i == st.tree.sel;
+        let node = &st.tree.nodes[row.id];
+        let marker = if row.has_children {
+            if row.expanded {
+                "▾ "
+            } else {
+                "▸ "
+            }
+        } else {
+            "  "
+        };
+        let prefix_w = row.prefix.width() + 2;
+        let name = trunc(&node.name, width.saturating_sub(prefix_w));
+        let name_style = if selected {
+            sel_style(app)
+        } else {
+            Style::default().fg(color(app.cfg.theme.dir))
+        };
+        let line_style = if selected {
+            sel_style(app)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let marker_style = if selected {
+            sel_style(app)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let used = row.prefix.width() + 2 + name.width();
+        let rest = width.saturating_sub(used);
+        lines.push(Line::from(vec![
+            Span::styled(row.prefix.clone(), line_style),
+            Span::styled(marker, marker_style),
+            Span::styled(name, name_style),
+            Span::styled(" ".repeat(rest), name_style),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, tree_h as u16),
+    );
+    let footer_y = inner.y + tree_h as u16;
+    let footer = if st.busy() {
+        if st.status.is_empty() {
+            " Reading…".to_string()
+        } else {
+            format!(" {}", st.status)
+        }
+    } else if st.status.is_empty() {
+        " Right expand  Left collapse  Enter go  . hidden  Esc cancel".to_string()
+    } else {
+        format!(" {}", st.status)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            pad_name(&trunc(&footer, width), width),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(
+            inner.x,
+            footer_y.min(inner.y + inner.height - 1),
+            inner.width,
+            1,
+        ),
     );
 }
 
@@ -1929,7 +2090,11 @@ fn help_lines() -> Vec<String> {
         "  Remote list: same keys as the local list, applied to the remote folder".to_string(),
         "  Enter open (file: view)  Backspace parent  Left/Right column  t path  . hidden"
             .to_string(),
-        "  F2/Ctrl-V view  F6/Ctrl-R rename  F7/Ctrl-N/Ctrl-K mkdir  F8/Ctrl-D delete".to_string(),
+        "  F2/Ctrl-V view (inside its pane)  F1-F9 hotkeys (remote %f: temp download, upload back)"
+            .to_string(),
+        "  Ctrl-R rename  Ctrl-N/Ctrl-K mkdir  Ctrl-T new file  Ctrl-D/Del delete".to_string(),
+        "  Shift-D server drives list  Shift-F server folder tree  Tab switches panes (each view keeps its own viewer)"
+            .to_string(),
         "  Delete: marked items first (one after another), else the item under the cursor"
             .to_string(),
         "  While deleting, all keys, mouse clicks and Ctrl-X quit are locked; failures open a"
@@ -1942,8 +2107,7 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Ctrl-M / Ctrl-W: move between the panes (delete the source only after it succeeds)"
             .to_string(),
-        "  Compress (Ctrl-Z) / Extract (Ctrl-E) / Find (Ctrl-F) / shell hotkeys: local list only"
-            .to_string(),
+        "  Compress (Ctrl-Z) / Extract (Ctrl-E) / Find (Ctrl-F): local list only".to_string(),
         "  Ctrl-P: pick the counterpart on the other side, then compare (files or folders)"
             .to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
@@ -3887,6 +4051,83 @@ mod net_columns_tests {
             assert_eq!(
                 max_per_row, cols,
                 "{cols}열이면 한 줄에 원격 이름이 {cols}개까지: {rows:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pane_viewer_tests {
+    use crate::app::App;
+    use crate::config::Config;
+    use crate::ssh::sftp::RemoteEntry;
+    use crate::viewer::ViewState;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// F2 뷰어는 그 창 영역에만 그린다 — 서버 창 뷰어가 열려도 로컬 목록은 그대로 보인다.
+    #[test]
+    fn pane_viewer_draws_only_inside_its_own_pane() {
+        let dir = std::env::temp_dir().join(format!("ndir_paneview_draw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("local_only_name.txt"), b"x").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let mut st =
+            crate::remote_ui::RemotePaneState::new("nas", "/data", "/data", &["/".to_string()]);
+        st.pending = Some((1, "/data".to_string()));
+        st.apply_list(
+            1,
+            "/data",
+            Ok(vec![RemoteEntry {
+                name: "remote_only_name.txt".into(),
+                is_dir: false,
+                is_symlink: false,
+                size: 4,
+                mtime: Some(1_700_000_000),
+            }]),
+        );
+        st.view = Some(ViewState::from_bytes(
+            "remote_file.txt",
+            b"viewer body line\n",
+        ));
+        app.net = Some(st);
+        app.net_focus = true;
+        let (w, h) = (160u16, 30u16);
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        let text = rows.join("\n");
+        assert!(
+            text.contains("Viewer remote_file.txt"),
+            "서버 창 뷰어 제목: {text}"
+        );
+        assert!(text.contains("viewer body line"), "뷰어 내용이 보인다");
+        assert!(
+            text.contains("local_only_nam"),
+            "로컬 목록은 그대로 보인다(뷰어가 덮지 않는다): {text}"
+        );
+        assert!(
+            !text.contains("Network nas"),
+            "서버 창은 뷰어가 목록을 대신한다: {text}"
+        );
+        // 뷰어 내용은 오른쪽(서버) 창 영역에만 있다 — 왼쪽 반쪽 줄에는 없어야 한다.
+        let half = (w / 2) as usize;
+        for row in &rows {
+            let left: String = row.chars().take(half).collect();
+            assert!(
+                !left.contains("viewer body line"),
+                "뷰어 내용이 로컬 창 영역에 나오면 안 된다: {left}"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

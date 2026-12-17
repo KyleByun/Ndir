@@ -237,11 +237,11 @@ fn net_pane_creates_and_deletes_a_folder_with_keys() {
     wait_for(&mut app, |a| a.net.is_some(), "network window");
     wait_for(&mut app, net_ready, "root listing");
 
-    // F7 → 이름 입력 → Enter
+    // Ctrl-N (원격 새 폴더 — 기능키는 이제 설정된 hotkey 슬롯) → 이름 입력 → Enter
     press(
         &mut app,
-        crossterm::event::KeyCode::F(7),
-        crossterm::event::KeyModifiers::NONE,
+        crossterm::event::KeyCode::Char('n'),
+        crossterm::event::KeyModifiers::CONTROL,
     );
     for ch in "newdir".chars() {
         press(
@@ -262,7 +262,7 @@ fn net_pane_creates_and_deletes_a_folder_with_keys() {
     );
     wait_for(&mut app, net_ready, "mkdir refresh");
 
-    // 목록에서 newdir 을 고르고 F8 → y
+    // 목록에서 newdir 을 고르고 Ctrl-D → y
     wait_for(
         &mut app,
         |a| {
@@ -275,8 +275,8 @@ fn net_pane_creates_and_deletes_a_folder_with_keys() {
     select_remote(&mut app, "newdir");
     press(
         &mut app,
-        crossterm::event::KeyCode::F(8),
-        crossterm::event::KeyModifiers::NONE,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
     );
     press(
         &mut app,
@@ -2050,16 +2050,20 @@ fn remote_pane_views_a_file_with_f2() {
     );
     wait_for(
         &mut app,
-        |a| matches!(a.modal, Modal::View(_)),
-        "remote file view",
+        |a| a.net.as_ref().is_some_and(|st| st.view.is_some()),
+        "remote file view in the server pane",
     );
-    match &app.modal {
-        Modal::View(v) => {
+    assert!(
+        matches!(app.modal, Modal::None),
+        "서버 창 영역 뷰어다(전체 화면 모달이 아니다)"
+    );
+    match app.net.as_ref().and_then(|st| st.view.as_ref()) {
+        Some(v) => {
             assert_eq!(v.lines[0], "hello remote", "첫 줄: {:?}", v.lines);
             assert_eq!(v.lines[1], "second line");
             assert!(v.title.contains("note.txt"), "제목: {}", v.title);
         }
-        other => panic!("v 뷰어여야 한다: {}", modal_name(other)),
+        None => panic!("서버 창 뷰어가 있어야 한다"),
     }
     drop(app);
     std::fs::remove_dir_all(&local).ok();
@@ -2157,16 +2161,6 @@ fn remote_pane_unsupported_keys_show_a_local_only_notice() {
             crossterm::event::KeyCode::Char('f'),
             crossterm::event::KeyModifiers::CONTROL,
             "Find",
-        ),
-        (
-            crossterm::event::KeyCode::F(5),
-            crossterm::event::KeyModifiers::NONE,
-            "Shell hotkeys",
-        ),
-        (
-            crossterm::event::KeyCode::F(9),
-            crossterm::event::KeyModifiers::NONE,
-            "Shell hotkeys",
         ),
     ] {
         press(&mut app, code, mods);
@@ -2917,6 +2911,349 @@ fn right_click_on_delete_failed_restores_the_open_input() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 서버 창 Shift-D — 서버 드라이브/볼륨 목록을 열고 Enter 로 그 드라이브로 이동한다.
+#[test]
+fn shift_d_opens_the_server_drive_list() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_netdrive_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::create_dir_all(sshd.dir.join("dest/sub")).unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('D'),
+        crossterm::event::KeyModifiers::SHIFT,
+    );
+    match &app.modal {
+        Modal::RemoteDrives(st) => assert!(
+            !st.items.is_empty(),
+            "서버 드라이브 목록이 있어야 한다: {:?}",
+            st.items
+        ),
+        other => panic!("서버 드라이브 목록 창이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None), "Esc 로 닫는다");
+
+    // 다시 열어 Enter — 서버의 기준 드라이브(/)로 이동한다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('D'),
+        crossterm::event::KeyModifiers::SHIFT,
+    );
+    let target = match &app.modal {
+        Modal::RemoteDrives(st) => st.items[st.sel].clone(),
+        other => panic!("드라이브 목록: {}", modal_name(other)),
+    };
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, net_ready, "drive listing");
+    assert_eq!(
+        app.net.as_ref().unwrap().path,
+        crate::ssh::normalize_remote(&target),
+        "고른 드라이브로 이동"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 서버 창 Shift-F — 서버 폴더 트리 고르기: 폴더로 내려가 Enter 로 그 폴더로 이동한다.
+#[test]
+fn shift_f_opens_the_server_folder_tree_picker() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_nettree_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::create_dir_all(sshd.dir.join("dest/deep")).unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('F'),
+        crossterm::event::KeyModifiers::SHIFT,
+    );
+    assert!(
+        matches!(app.modal, Modal::RemoteTreePick(_)),
+        "서버 폴더 트리 창이 열린다: {}",
+        modal_name(&app.modal)
+    );
+    // 기준 폴더 목록 응답을 기다린다.
+    wait_for(
+        &mut app,
+        |a| matches!(&a.modal, Modal::RemoteTreePick(st) if !st.busy()),
+        "tree root listing",
+    );
+    // 기준 폴더(서버 remote_dir)가 선택돼 있고 자식 dest 가 있다 → Down 으로 고르고 Enter.
+    let (root_path, child_visible) = match &app.modal {
+        Modal::RemoteTreePick(st) => (
+            st.tree.selected_path().unwrap_or_default(),
+            st.tree
+                .visible_rows()
+                .iter()
+                .any(|r| st.tree.nodes[r.id].name == "dest"),
+        ),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        root_path,
+        crate::ssh::normalize_remote(&sshd.dir.to_string_lossy()),
+        "기준 폴더가 선택돼 있다"
+    );
+    assert!(child_visible, "dest 폴더가 트리에 보인다");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None), "고르면 창이 닫힌다");
+    wait_for(&mut app, net_ready, "moved listing");
+    assert_eq!(
+        app.net.as_ref().unwrap().path,
+        crate::ssh::normalize_remote(&sshd.dir.join("dest").to_string_lossy()),
+        "고른 폴더로 원격 창이 이동한다"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// F2 뷰어는 그 창 영역에만 열린다 — 로컬/서버 각각 따로 열고 Tab 으로 오가며,
+/// Esc 는 그 창 뷰어만 닫는다(다른 창은 그대로).
+#[test]
+fn f2_opens_a_viewer_in_its_own_pane_and_tab_switches() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_paneview_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("local.txt"), b"local content\n").unwrap();
+    std::fs::write(sshd.dir.join("remote.txt"), b"remote content\n").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // 로컬 창에서 F2 → 로컬 창 영역 뷰어(모달 아님).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(!app.net_focus, "로컬 창으로");
+    select(&mut app, "local.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(2),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None), "전체 화면 모달이 아니다");
+    assert!(app.local_view.is_some(), "로컬 창 뷰어가 열린다");
+    assert_eq!(app.local_view.as_ref().unwrap().lines[0], "local content");
+
+    // Tab → 서버 창으로 포커스만 옮기고 로컬 뷰어는 그대로 남는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.net_focus, "서버 창으로");
+    assert!(app.local_view.is_some(), "로컬 뷰어는 남는다");
+
+    // 서버 창에서 F2 → 서버 파일이 서버 창 뷰어로 열린다(로컬 뷰어와 따로).
+    select_remote(&mut app, "remote.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(2),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(
+        &mut app,
+        |a| a.net.as_ref().is_some_and(|st| st.view.is_some()),
+        "server pane viewer",
+    );
+    assert_eq!(
+        app.net.as_ref().unwrap().view.as_ref().unwrap().lines[0],
+        "remote content"
+    );
+    assert!(app.local_view.is_some(), "두 창에 각각 뷰어가 열려 있다");
+
+    // Esc → 지금 포커스(서버) 창의 뷰어만 닫힌다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        app.net.as_ref().unwrap().view.is_none(),
+        "서버 창 뷰어만 닫힌다"
+    );
+    assert!(app.local_view.is_some(), "로컬 창 뷰어는 남는다");
+    assert!(app.net.is_some(), "네트워크 창은 그대로");
+
+    // Tab → 로컬로 돌아가 Esc → 로컬 뷰어가 닫히고 목록으로.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(!app.net_focus);
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.local_view.is_none(), "로컬 창 뷰어가 닫힌다");
+    assert!(app.net.is_some(), "네트워크 창은 그대로");
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 서버 창의 기능키는 설정된 hotkey 를 실행한다 — F3(nano 같은 편집 명령)이면 원격 파일을
+/// 임시로 받아 명령을 돌리고, 내용이 바뀌면 서버로 되올린다.
+#[test]
+fn server_pane_hotkey_edits_a_remote_file_and_uploads_the_change() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_nethotkey_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(sshd.dir.join("note.txt"), b"original").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    // F3 슬롯에 편집 명령 — 임시 파일(%f)에 쓴다.
+    app.cfg.hotkeys[2] = "printf edited > %f".to_string();
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    select_remote(&mut app, "note.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(3),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    // 원격 파일을 읽어 임시 파일로 만든 뒤 명령을 실행하도록 요청이 선다.
+    wait_for(
+        &mut app,
+        |a| a.run_request.is_some(),
+        "remote edit command request",
+    );
+    let req = app.run_request.take().expect("명령 요청");
+    assert!(
+        req.cmd.contains("ndir-edit-") && req.cmd.contains("note.txt"),
+        "임시 파일 경로로 확장돼야 한다: {}",
+        req.cmd
+    );
+    // 실제 명령을 실행하고(메인 루프의 run_pending 과 같은 일) 되올리기 단계로 간다.
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&req.cmd)
+        .status()
+        .expect("명령 실행");
+    assert!(status.success(), "편집 명령: {}", req.cmd);
+    app.finish_remote_edit();
+    assert!(app.task.is_some(), "되올리기 작업이 시작된다");
+    wait_task(&mut app);
+    wait_for(&mut app, net_ready, "upload refresh");
+    assert_eq!(
+        std::fs::read(sshd.dir.join("note.txt")).unwrap(),
+        b"edited",
+        "바뀐 내용이 서버로 되올라간다(덮어쓰기 확인 없이)"
+    );
+
+    // 바뀌지 않으면 되올리지 않는다.
+    app.cfg.hotkeys[2] = "true %f".to_string();
+    select_remote(&mut app, "note.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(3),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(
+        &mut app,
+        |a| a.run_request.is_some(),
+        "remote edit command request (no change)",
+    );
+    let req = app.run_request.take().expect("명령 요청");
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&req.cmd)
+        .status()
+        .expect("명령 실행");
+    assert!(status.success());
+    app.finish_remote_edit();
+    assert!(app.task.is_none(), "바뀌지 않았으면 업로드하지 않는다");
+    assert!(app.status.contains("No changes"), "안내: {}", app.status);
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 빈 hotkey 슬롯의 기능키를 서버 창에서 누르면 (로컬처럼) 명령 입력창을 연다.
+#[test]
+fn server_pane_empty_hotkey_prompts_for_a_command() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_nethkempty_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.cfg.hotkeys[4] = String::new();
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(5),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::Input(st) => assert!(
+            matches!(st.kind, crate::app::InputKind::Hotkey(_)),
+            "hotkey 입력창이어야 한다"
+        ),
+        other => panic!("명령 입력창이 열려야 한다: {}", modal_name(other)),
+    }
+    assert!(app.status.contains("F5 has no command"), "{}", app.status);
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }

@@ -110,6 +110,7 @@ fn upload_creates_folders_and_files_inside_the_target() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -149,6 +150,7 @@ fn upload_replaces_existing_file_and_keeps_no_partials() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -199,6 +201,7 @@ fn upload_failure_keeps_the_existing_remote_file() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -251,6 +254,7 @@ fn upload_resumes_from_an_existing_part_file() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -289,6 +293,7 @@ fn upload_restarts_when_the_meta_does_not_match() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -321,6 +326,7 @@ fn upload_cancel_keeps_the_counts_and_earlier_errors() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let handle = spawn_upload(auth(&sshd), plan);
     let cancel = handle.cancel.clone();
@@ -389,6 +395,7 @@ fn upload_restarts_when_the_part_content_differs_from_the_source() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -428,6 +435,7 @@ fn upload_restarts_for_a_different_source_with_the_same_size_and_mtime() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -457,6 +465,7 @@ fn upload_creates_an_empty_file() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -491,6 +500,7 @@ fn upload_overwrites_an_existing_file_with_an_empty_one() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -519,6 +529,7 @@ fn upload_cancelled_before_start_is_reported_as_cancelled() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     handle.request_cancel();
@@ -549,6 +560,7 @@ fn upload_summary_reports_unreadable_compare_warnings() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -582,6 +594,7 @@ fn upload_reports_missing_local_files_as_failures() {
         missing: vec!["gone.txt: No such file or directory (os error 2)".to_string()],
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -619,6 +632,7 @@ fn upload_reports_every_missing_file_not_just_five() {
         missing,
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -655,6 +669,7 @@ fn upload_skips_when_the_conflict_answer_is_skip() {
         missing: Vec::new(),
         move_source: false,
         move_top: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
@@ -954,6 +969,7 @@ fn move_upload_deletes_only_the_sources_it_uploaded() {
         dirs: vec!["dir".to_string()],
         warnings: Vec::new(),
         missing: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
@@ -1054,6 +1070,7 @@ fn move_upload_keeps_a_source_that_is_the_destination() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -1109,6 +1126,7 @@ fn move_upload_keeps_the_source_folder_when_the_destination_cannot_be_created() 
         dirs: vec!["empty".to_string()],
         warnings: Vec::new(),
         missing: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -1225,6 +1243,7 @@ fn move_upload_keeps_a_source_through_a_symlink_alias() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        overwrite_existing: false,
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);

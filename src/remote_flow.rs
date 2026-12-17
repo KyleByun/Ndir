@@ -245,6 +245,13 @@ impl App {
                 }
             }
             RemoteEvent::Listed { id, result } => {
+                // 트리 고르기 창이 목록을 기다리는 중이면 그 창에 반영한다.
+                if let Modal::RemoteTreePick(st) = &mut self.modal {
+                    if st.pending.as_ref().is_some_and(|(pid, _, _)| *pid == id) {
+                        st.apply_list(id, result.map_err(|e| e.to_string()));
+                        return;
+                    }
+                }
                 let mut report: Option<Vec<String>> = None;
                 if let Some(st) = self.net.as_mut() {
                     let path = st
@@ -274,11 +281,49 @@ impl App {
                 }
             }
             RemoteEvent::Read(result) => {
-                // F2/Ctrl-V — 읽어 온 바이트를 내부 뷰어로 연다.
+                // 읽어 온 바이트를 — 편집 요청이면 임시 파일로 저장해 명령을 실행하고,
+                // 아니면(F2/Ctrl-V) 서버 창 영역의 내부 뷰어로 연다.
+                let path = self.net.as_mut().and_then(|st| st.read_pending.take());
+                if let Some(st) = self.net.as_mut() {
+                    st.busy = st.pending.is_some() || st.refresh_path.is_some();
+                }
+                if let Some(edit) = self.pending_edit.take() {
+                    match result {
+                        Ok(bytes) => match write_edit_temp(&edit, &bytes) {
+                            Ok((temp_root, temp_file, digest)) => {
+                                let cmd = expand_remote_command(
+                                    &edit.template,
+                                    &temp_file.to_string_lossy(),
+                                    &edit.remote_dir,
+                                );
+                                self.edit_after = Some(EditAfter {
+                                    remote_dir: edit.remote_dir,
+                                    name: edit.name,
+                                    temp_root,
+                                    temp_file,
+                                    orig_digest: digest,
+                                });
+                                self.run_request = Some(crate::app::RunRequest {
+                                    cmd,
+                                    capture: false,
+                                });
+                            }
+                            Err(e) => {
+                                if let Some(st) = self.net.as_mut() {
+                                    st.status = format!("Cannot edit: {e}");
+                                }
+                            }
+                        },
+                        Err(e) => {
+                            if let Some(st) = self.net.as_mut() {
+                                st.status = e.to_string();
+                            }
+                        }
+                    }
+                    return;
+                }
                 let mut view: Option<(String, Vec<u8>)> = None;
                 if let Some(st) = self.net.as_mut() {
-                    let path = st.read_pending.take();
-                    st.busy = st.pending.is_some() || st.refresh_path.is_some();
                     match result {
                         Ok(bytes) => {
                             let name = path
@@ -292,7 +337,11 @@ impl App {
                     }
                 }
                 if let Some((name, bytes)) = view {
-                    self.modal = Modal::View(crate::viewer::ViewState::from_bytes(&name, &bytes));
+                    let vs = crate::viewer::ViewState::from_bytes(&name, &bytes);
+                    // 서버 창 영역의 뷰어로 연다 — 로컬 창은 그대로 보이고 Tab 으로 오간다.
+                    if let Some(pane) = self.net.as_mut() {
+                        pane.view = Some(vs);
+                    }
                 }
             }
             RemoteEvent::Deleted(result) => {
@@ -317,6 +366,218 @@ impl App {
                     self.remote_list(&path);
                 }
             }
+        }
+    }
+
+    /// 서버 창의 기능키 — 로컬 목록과 같은 규칙이다(F2 는 보기, F1~F9·Shift·Ctrl 은 hotkey).
+    pub fn net_function_key(&mut self, n: u8, shift: bool, ctrl: bool) {
+        use crate::config::HotkeyKind;
+        match n {
+            1 if shift => self.open_settings(),
+            10 => self.open_mcd(),
+            11 => self.open_qcd(),
+            12 => {
+                if ctrl {
+                    self.open_settings();
+                } else {
+                    self.open_menu();
+                }
+            }
+            13 => self.open_settings(),
+            2 if !shift && !ctrl => self.view_remote_selected(),
+            14..=21 => self.run_net_hotkey(HotkeyKind::Shift, (n - 12) as usize),
+            1..=9 => {
+                let kind = if ctrl {
+                    HotkeyKind::Ctrl
+                } else if shift {
+                    HotkeyKind::Shift
+                } else {
+                    HotkeyKind::Plain
+                };
+                self.run_net_hotkey(kind, n as usize);
+            }
+            _ => {}
+        }
+    }
+
+    /// 서버 창에서 hotkey 실행 — 로컬 hotkey 와 같은 명령을 원격 선택 항목에 대해 실행한다.
+    ///
+    /// 명령이 `%f`/`%F` 를 쓰고 원격 **파일**을 고르고 있으면 그 파일을 임시로 내려받아
+    /// 임시 경로로 명령(예: nano)을 실행하고, 끝난 뒤 내용이 바뀌었으면 서버로 되올린다.
+    /// 그 밖에는 `%d`/`%D` 를 원격 현재 폴더로 바꿔 그대로 실행한다.
+    pub fn run_net_hotkey(&mut self, kind: crate::config::HotkeyKind, n: usize) {
+        use crate::config::HotkeyKind;
+        if kind == HotkeyKind::Shift && n == 1 {
+            self.open_settings();
+            return;
+        }
+        if kind == HotkeyKind::Plain && n == 2 {
+            self.view_remote_selected();
+            return;
+        }
+        let cmd = self.hotkey_command(kind, n);
+        if cmd.trim().is_empty() {
+            let idx = crate::config::slot_index(kind, n);
+            self.open_input(
+                crate::app::InputKind::Hotkey(idx),
+                &format!("{} shortcut", kind.label(n)),
+                "",
+            );
+            self.status = format!("{} has no command yet - type one", kind.label(n));
+            return;
+        }
+        if cmd.trim() == "help" {
+            self.open_help();
+            return;
+        }
+        let Some(pane) = self.net.as_ref() else {
+            return;
+        };
+        let dir = pane.path.clone();
+        let selected = pane.selected().cloned();
+        let wants_file = cmd.contains("%f") || cmd.contains("%F");
+        // 원격 파일 편집 — 임시로 받아 명령을 실행하고 바뀌면 되올린다.
+        if wants_file {
+            match selected {
+                Some(e) if !e.is_dir => {
+                    let path = remote_join(&dir, &e.name);
+                    self.pending_edit = Some(PendingEdit {
+                        template: cmd,
+                        remote_dir: dir,
+                        name: e.name.clone(),
+                    });
+                    if let Some(pane) = self.net.as_mut() {
+                        pane.status = format!("Reading {}…", e.name);
+                        pane.read_pending = Some(path.clone());
+                        pane.busy = true;
+                    }
+                    if let Some(session) = self.remote.as_ref() {
+                        session.read_file(&path);
+                    }
+                    return;
+                }
+                Some(e) => {
+                    // 폴더는 임시로 받을 수 없으므로 원격 경로 문자열로 확장해 실행한다.
+                    let target = remote_join(&dir, &e.name);
+                    let cmd = expand_remote_command(&cmd, &target, &dir);
+                    self.run_request = Some(crate::app::RunRequest {
+                        cmd,
+                        capture: false,
+                    });
+                    return;
+                }
+                None => {
+                    if let Some(pane) = self.net.as_mut() {
+                        pane.status = "Select a file first".to_string();
+                    }
+                    return;
+                }
+            }
+        }
+        let cmd = expand_remote_command(&cmd, &dir, &dir);
+        self.run_request = Some(crate::app::RunRequest {
+            cmd,
+            capture: false,
+        });
+    }
+
+    /// 명령 실행이 끝난 뒤 — 편집용 임시 파일이 바뀌었으면 서버의 원래 경로로 되올린다.
+    pub fn finish_remote_edit(&mut self) {
+        let Some(after) = self.edit_after.take() else {
+            return;
+        };
+        let changed = std::fs::read(&after.temp_file)
+            .map(|b| content_digest(&b) != after.orig_digest)
+            .unwrap_or(false);
+        if !changed {
+            self.status = format!("No changes: {}", after.name);
+            let _ = std::fs::remove_dir_all(&after.temp_root);
+            return;
+        }
+        let Some(auth) = self.remote_auth() else {
+            return;
+        };
+        let size = std::fs::metadata(&after.temp_file)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mtime = std::fs::metadata(&after.temp_file)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        let plan = UploadPlan {
+            local_root: after.temp_root.clone(),
+            remote_root: after.remote_dir.clone(),
+            files: vec![crate::ssh::compare::UploadFile {
+                rel: after.name.clone(),
+                size,
+                mtime,
+            }],
+            dirs: Vec::new(),
+            warnings: Vec::new(),
+            missing: Vec::new(),
+            move_source: false,
+            move_top: Vec::new(),
+            overwrite_existing: true,
+        };
+        self.net_refresh = true;
+        self.status = format!("Uploading {} to {}", after.name, after.remote_dir);
+        if let Some(pane) = self.net.as_mut() {
+            pane.status = format!("Uploading {}…", after.name);
+        }
+        self.task = Some(spawn_upload(auth, plan));
+    }
+
+    /// 서버 창의 Shift+글자 — 지금은 Shift-D(드라이브 목록)와 Shift-F(폴더 트리 고르기)만.
+    pub fn remote_shift_char(&mut self, c: char) {
+        match c.to_ascii_lowercase() {
+            'd' => self.open_remote_drives(),
+            'f' => self.open_remote_tree_pick(),
+            _ => {}
+        }
+    }
+
+    /// 서버 창 Shift-D — 서버 드라이브/볼륨 목록 창을 연다(Enter 로 그곳으로 이동).
+    pub fn open_remote_drives(&mut self) {
+        let Some(st) = self.net.as_ref() else {
+            return;
+        };
+        if st.drives.is_empty() {
+            if let Some(st) = self.net.as_mut() {
+                st.status = "No drives on the server".to_string();
+            }
+            return;
+        }
+        let items = st.drives.clone();
+        let sel = st.drive_index();
+        self.modal = Modal::RemoteDrives(crate::remote_ui::RemoteDrivesState { items, sel });
+    }
+
+    /// 서버 창 Shift-F — 서버 폴더 트리 고르기 창을 연다(기준 폴더 목록은 응답을 기다린다).
+    pub fn open_remote_tree_pick(&mut self) {
+        let Some(st) = self.net.as_ref() else {
+            return;
+        };
+        let mut pick =
+            crate::remote_ui::RemoteTreePickState::new(&st.server_name, &st.drives, &st.path);
+        let node = pick.tree.root_node();
+        let path = pick.tree.nodes[node].path.clone();
+        self.remote_tree_pick_list(&mut pick, node, &path);
+        self.modal = Modal::RemoteTreePick(pick);
+    }
+
+    /// 트리 고르기 창의 노드 목록을 요청한다(응답은 `poll_remote` 가 그 창에 반영한다).
+    pub fn remote_tree_pick_list(
+        &mut self,
+        pick: &mut crate::remote_ui::RemoteTreePickState,
+        node: usize,
+        path: &str,
+    ) {
+        let id = pick.next_id;
+        pick.next_id += 1;
+        pick.pending = Some((id, node, path.to_string()));
+        if let Some(session) = self.remote.as_ref() {
+            session.list(id, path);
         }
     }
 
@@ -859,6 +1120,7 @@ impl App {
             missing: Vec::new(),
             move_source: false,
             move_top: Vec::new(),
+            overwrite_existing: false,
         };
         self.modal = Modal::None;
         self.net_refresh = true;
@@ -976,6 +1238,7 @@ impl App {
     /// 네트워크 창을 닫는다(세션·비교 작업·연결 정보 정리).
     pub fn close_net_window(&mut self) {
         self.net_refresh = false;
+        self.local_view = None;
         self.cancel_compare_job();
         self.compare_pick = None;
         self.remote = None;
@@ -983,6 +1246,68 @@ impl App {
         self.net_focus = false;
         self.net_conn = None;
     }
+}
+
+/// 서버 창 hotkey 로 원격 파일을 편집할 때의 진행 상태 — 받아 온 뒤 임시 파일로 실행한다.
+#[derive(Clone, Debug)]
+pub struct PendingEdit {
+    /// hotkey 에 적힌 명령 원문.
+    pub template: String,
+    /// 원격 폴더(되올리기 기준).
+    pub remote_dir: String,
+    /// 파일 이름.
+    pub name: String,
+}
+
+/// 명령 실행이 끝난 뒤 되올리기를 기다리는 상태.
+#[derive(Clone, Debug)]
+pub struct EditAfter {
+    pub remote_dir: String,
+    pub name: String,
+    pub temp_root: PathBuf,
+    pub temp_file: PathBuf,
+    /// 받은 직후 내용의 요약값 — 바뀌었는지 판단한다.
+    pub orig_digest: u64,
+}
+
+/// 편집용 임시 파일을 만든다 — 임시 폴더(실행마다 하나) 아래에 원래 이름으로 쓴다.
+fn write_edit_temp(edit: &PendingEdit, bytes: &[u8]) -> std::io::Result<(PathBuf, PathBuf, u64)> {
+    let root = std::env::temp_dir().join(format!("ndir-edit-{}", std::process::id()));
+    std::fs::create_dir_all(&root)?;
+    let file = root.join(&edit.name);
+    std::fs::write(&file, bytes)?;
+    Ok((root, file, content_digest(bytes)))
+}
+
+/// 내용 요약값(FNV-1a 64bit) — 임시 파일이 바뀌었는지 싸게 견준다.
+fn content_digest(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+/// 서버 창 hotkey 명령의 `%f`/`%F`/`%d`/`%D` 를 원격 경로로 바꾼다.
+///
+/// `file` 은 `%f`/`%F` 에 넣을 경로(원격 파일이면 임시 파일 경로, 폴더면 원격 경로),
+/// `dir` 은 `%d`/`%D` 에 넣을 원격 폴더다.
+fn expand_remote_command(cmd: &str, file: &str, dir: &str) -> String {
+    let quoted = |s: &str| -> String {
+        #[cfg(windows)]
+        {
+            format!("\"{}\"", s.replace('"', "\\\""))
+        }
+        #[cfg(not(windows))]
+        {
+            format!("'{}'", s.replace('\'', "'\\''"))
+        }
+    };
+    cmd.replace("%F", &quoted(file))
+        .replace("%f", file)
+        .replace("%D", &quoted(dir))
+        .replace("%d", dir)
 }
 
 /// 파일/폴더를 가리키는 한 단어.

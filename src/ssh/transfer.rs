@@ -49,6 +49,8 @@ pub struct UploadPlan {
     /// 이동할 때 마지막에 빈 폴더를 정리할 최상위 원본:
     /// (로컬 원본 경로, `remote_root` 기준 상대 경로 — 빈 문자열이면 `remote_root` 자신).
     pub move_top: Vec<(PathBuf, String)>,
+    /// 목적지에 이미 있어도 묻지 않고 덮어쓴다(원격 파일 편집 뒤 되올리기).
+    pub overwrite_existing: bool,
 }
 
 /// 업로드에 쓸 연결 정보(비밀 포함).
@@ -489,6 +491,7 @@ async fn upload_file(
     {
         let choice = match rules.decide() {
             Some(c) => c,
+            None if plan.overwrite_existing => ConflictChoice::Overwrite,
             None => ask_conflict(tx, local_path.clone(), PathBuf::from(&remote_path)).await,
         };
         rules.record(choice);
@@ -889,6 +892,7 @@ pub fn spawn_upload_selection(
             missing,
             move_source: move_mode,
             move_top,
+            overwrite_existing: false,
         };
         let summary = run_upload(auth, plan, tx.clone(), worker_cancel, &title2);
         let _ = tx.send(TaskMsg::Done { summary });
@@ -1756,6 +1760,7 @@ mod tests {
             missing: Vec::new(),
             move_source: false,
             move_top: Vec::new(),
+            overwrite_existing: false,
         };
         let (tx, _rx) = channel();
         let cancel = AtomicBool::new(true);
@@ -1986,6 +1991,7 @@ mod tests {
             missing: Vec::new(),
             move_source: false,
             move_top: Vec::new(),
+            overwrite_existing: false,
         };
         let (tx, _rx) = channel();
         let cancel = AtomicBool::new(true);

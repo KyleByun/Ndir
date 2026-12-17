@@ -265,10 +265,25 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         draw_path_bar(app, frame, rows[1]);
     }
     // 네트워크 창이 열려 있으면 목록 영역을 로컬 목록과 네트워크 창으로 나눈다.
+    // 각 창에 내장 뷰어(F2)가 열려 있으면 그 창 영역에만 그린다 — 다른 창은 그대로 보인다.
     if app.net.is_some() {
         let (local, net) = split_net_pane(rows[2]);
-        draw_list(app, frame, local);
-        ui_dialogs::draw_net_pane(app, frame, net);
+        if let Some(v) = app.local_view.take() {
+            app.hits.view_h_local = local.height.saturating_sub(3).max(1);
+            ui_dialogs::draw_view(app, frame, local, &v);
+            app.local_view = Some(v);
+        } else {
+            draw_list(app, frame, local);
+        }
+        if let Some(v) = app.net.as_mut().and_then(|st| st.view.take()) {
+            app.hits.view_h_net = net.height.saturating_sub(3).max(1);
+            ui_dialogs::draw_view(app, frame, net, &v);
+            if let Some(st) = app.net.as_mut() {
+                st.view = Some(v);
+            }
+        } else {
+            ui_dialogs::draw_net_pane(app, frame, net);
+        }
     } else {
         draw_list(app, frame, rows[2]);
     }

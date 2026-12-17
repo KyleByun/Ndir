@@ -12,12 +12,25 @@ use crate::settings::SettingsState;
 use crate::task::{ConflictChoice, TaskHandle, TaskMsg};
 use crate::viewer::{MessageState, ViewState, ZipState};
 
+/// 뷰어가 어디에 있는지 — 검색 입력이 돌아갈 곳.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewPane {
+    /// 전체 화면 모달 뷰어(네트워크 창이 닫혀 있을 때).
+    Modal,
+    /// 로컬 목록 창 영역의 뷰어.
+    Local,
+    /// 서버 창 영역의 뷰어.
+    Net,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputKind {
     Command,
     Filter,
-    /// 내부 뷰어의 검색어 입력 (Ctrl-F)
-    ViewSearch,
+    /// 내부 뷰어의 검색어 입력 (Ctrl-F) — 어느 뷰어로 돌아갈지 함께 적는다.
+    ViewSearch {
+        pane: ViewPane,
+    },
     /// zip 으로 묶을 이름 입력 (Ctrl-Z). 화면 가운데에 뜬다.
     ZipName {
         sources: Vec<PathBuf>,
@@ -269,6 +282,9 @@ pub struct Hits {
     pub sel_row: Option<u16>,
     pub col_w: u16,
     pub list_height: u16,
+    /// 창 영역 뷰어의 본문 높이(마지막으로 그린 값) — 로컬/서버 창 각각.
+    pub view_h_local: u16,
+    pub view_h_net: u16,
     /// 네트워크 창 목록의 한 열 행 수(마지막으로 그린 값) — Left/Right·PageUp/Down 이동에 쓴다.
     pub net_rows: u16,
     pub fkeys: Vec<(Rect, KeyHit)>,
@@ -322,6 +338,10 @@ pub enum Modal {
     ServerAuth(crate::remote_ui::ServerAuthState),
     /// 로컬/원격 compare 결과(네트워크 창 흐름이면 c/a 선택).
     Compare(crate::remote_ui::CompareState),
+    /// 서버 창 Shift-D — 서버 드라이브/볼륨 목록.
+    RemoteDrives(crate::remote_ui::RemoteDrivesState),
+    /// 서버 창 Shift-F — 서버 폴더 트리 고르기.
+    RemoteTreePick(crate::remote_ui::RemoteTreePickState),
 }
 
 /// 찾기 기록 목록 상태.
@@ -410,6 +430,12 @@ pub struct App {
     pub compare_pick: Option<crate::remote_ui::ComparePick>,
     /// 네트워크 창 흐름의 전송이 끝나면 원격 목록을 다시 읽어야 하는지(작업 시작 때 세운다).
     pub net_refresh: bool,
+    /// 로컬 창 영역의 내장 뷰어(네트워크 창이 열려 있을 때만 쓴다 — 닫혀 있으면 모달 뷰어).
+    pub local_view: Option<ViewState>,
+    /// 서버 창 hotkey 로 원격 파일을 편집하려고 읽어 오는 중이면 그 정보.
+    pub pending_edit: Option<crate::remote_flow::PendingEdit>,
+    /// 명령 실행이 끝나면 되올리기를 기다리는 편집 정보.
+    pub edit_after: Option<crate::remote_flow::EditAfter>,
     /// 테스트용 — 같은 장비(localhost)로의 접속 거부를 건너뛴다(테스트 sshd 가 127.0.0.1 에
     /// 뜨므로 기본 true, 거부 흐름을 검증할 때만 false 로 둔다). 배포 빌드에는 없다.
     #[cfg(test)]
@@ -488,6 +514,9 @@ impl App {
             net_conn: None,
             compare_pick: None,
             net_refresh: false,
+            local_view: None,
+            pending_edit: None,
+            edit_after: None,
             #[cfg(test)]
             allow_local_connect: true,
             compare_ctx: None,

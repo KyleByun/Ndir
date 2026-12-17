@@ -582,3 +582,40 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 - 테스트: `multi_delete_blocks_mouse_and_the_global_quit_key`(삭제 중 표시줄 왼쪽 클릭·오른쪽 클릭·휠·`handle_quit_key` 모두 무시, 종료 표시 없음, 끝나면 마우스 클릭과 Ctrl-X 가 다시 동작), `right_click_on_delete_failed_restores_the_open_input`(실패 창을 오른쪽 클릭으로 닫으면 입력창과 텍스트가 복원, `return_modal` 비움).
 
 검증: `cargo test --locked` 289 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.
+
+## 35. 뷰어는 창 영역에, 서버 창 기능키·Shift-D/Shift-F, nano Ctrl-X 회귀 (2026-12-17)
+
+- **키보드 플래그 리셋(나노 Ctrl-X 깨짐 회귀)** — `main.rs`: 키티 플래그를 쌓거나 풀 때
+  한 겹 pop(`CSI <1u`)이 아니라 **스택 전체를 비우는** `CSI <1000u`(`KEYBOARD_RESET`)를
+  먼저 보낸다(`reset_keyboard_flags`). 강제 종료(SIGKILL)된 예전 Ndir 가 플래그 스택에 항목을
+  남기면 새 실행이 그 위에 push → suspend 의 pop 한 번으로는 남은 플래그가 되살아나 nano 가
+  `CSI 120;5u` 를 그대로 받아 `0;5u` 를 찍었다. `apply_keyboard_flags` 는 항상 리셋 후 우리
+  것만 push, `pop_keyboard_flags`(suspend·종료·패닉 훅)는 리셋으로 비운다. PTY 하네스로
+  스택에 잔존 플래그(11·3)를 심어 두고 F3→자식이 0x18 을 받는 것 확인.
+- **F2 뷰어는 그 창 영역에만** — `App.local_view: Option<ViewState>` + `RemotePaneState.view`.
+  네트워크 창이 열려 있으면 로컬 F2/Enter(텍스트)는 `local_view`, 서버 F2/Ctrl-V/Enter 는
+  `net.view` 에 열고 `ui::draw` 가 각 창 영역에만 `draw_view` 로 그린다(다른 창은 그대로).
+  `handle_key` 가 창 뷰어에 먼저 키를 보내고(`key_pane_view`), `Tab` 은 좌우 전환(각 창이 자기
+  뷰어 유지), `Esc` 는 그 창 뷰어만 닫는다. 뷰어 키 처리는 `view_key_action` 으로 모달
+  뷰어(`key_view`)와 공유. 검색은 `InputKind::ViewSearch { pane: ViewPane }` 로 돌아갈 창을
+  기억한다. 네트워크 창이 닫혀 있으면 기존 `Modal::View` 그대로.
+- **서버 창 기능키 = 설정된 hotkey** — `net_function_key`/`run_net_hotkey`: F2=보기,
+  F1~F9·Shift/Ctrl 조합 = `run_hotkey` 와 같은 규칙(빈 슬롯이면 명령 입력창, `help`=도움말).
+  명령이 `%f`/`%F` 를 쓰고 원격 **파일**을 골랐으면 `RemoteCmd::ReadFile` 로 받아 임시 파일
+  (`/tmp/ndir-edit-<pid>/<이름>`)로 쓰고 `%f` 를 임시 경로로 확장해 실행 → 명령이 끝나면
+  `finish_remote_edit`(main 루프)가 내용 요약값(FNV-1a)을 비교해 바뀌었으면 `spawn_upload`
+  (`UploadPlan.overwrite_existing = true` — 충돌 질문 없이 덮어씀)로 되올린다. 바뀌지 않으면
+  `No changes: <이름>`. 폴더는 `%f` 에 원격 경로 문자열로 확장해 실행. F3 의 '다음 드라이브'는
+  없앴다(사용자 지시: 드라이브 변경은 Shift-D).
+- **서버 창 Shift-D** — `Modal::RemoteDrives`(서버 드라이브/볼륨 목록, 현재 드라이브 선택,
+  Enter → `remote_list`). **Shift-F** — `Modal::RemoteTreePick`: 옛 `RemoteTree`(지연 로딩
+  트리)를 되살려 폴더만 보여 주고 Right 펼침/Left 접기/Enter 그 폴더로 이동, `.` 숨김.
+  목록 응답은 `handle_remote_event` 의 `Listed` 에서 요청 번호가 맞을 때만 그 창에 반영.
+  `RemotePaneState::next_drive` 는 제거하고 `drive_index`(드라이브 목록 첫 선택)만 남겼다.
+- 테스트: `keyboard_flags_are_reset_not_just_popped`, `shift_d_opens_the_server_drive_list`,
+  `shift_f_opens_the_server_folder_tree_picker`, `f2_opens_a_viewer_in_its_own_pane_and_tab_switches`,
+  `server_pane_hotkey_edits_a_remote_file_and_uploads_the_change`,
+  `server_pane_empty_hotkey_prompts_for_a_command`,
+  `pane_viewer_draws_only_inside_its_own_pane`(렌더), `remote_pane_finds_the_current_drive_index`.
+  기존 `net_pane_creates_and_deletes_a_folder_with_keys` 는 Ctrl-N/Ctrl-D 로 갱신,
+  `remote_pane_views_a_file_with_f2` 는 서버 창 뷰어(`net.view`) 확인으로 갱신.
