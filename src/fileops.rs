@@ -36,7 +36,7 @@ impl App {
 
     /// 폴더 고르기 창의 처음 상태 — 현재 폴더에서 시작하는 트리, 포커스는 트리.
     /// 현재 폴더를 펼쳐 두어 그 아래 폴더가 바로 보이게 한다.
-    fn new_choose_dir(
+    pub fn new_choose_dir(
         &self,
         mode: ChooseDirMode,
         sources: Vec<PathBuf>,
@@ -112,6 +112,11 @@ impl App {
         let mode = st.mode.clone();
         if let ChooseDirMode::ExtractZip { archive, selected } = mode {
             self.extract_zip_to(&archive, &selected, &dest);
+            return;
+        }
+        if let ChooseDirMode::CompareFolder { source } = mode {
+            self.modal = Modal::None;
+            self.local_compare_folders(source, dest);
             return;
         }
         let move_mode = matches!(mode, ChooseDirMode::Move);

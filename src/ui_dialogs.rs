@@ -289,6 +289,14 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_remote_tree_pick(app, frame, area, &st);
             app.modal = Modal::RemoteTreePick(st);
         }
+        Modal::FileDiff(st) => {
+            draw_filediff(app, frame, area, &st);
+            app.modal = Modal::FileDiff(st);
+        }
+        Modal::LocalFilePick(st) => {
+            draw_local_file_pick(app, frame, area, &st);
+            app.modal = Modal::LocalFilePick(st);
+        }
         Modal::Menu(st) => {
             draw_menu(app, frame, area, &st);
             app.modal = Modal::Menu(st);
@@ -586,6 +594,7 @@ fn draw_choose_dir(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::app
     clear_padded(frame, app, rect);
     let verb = match &st.mode {
         crate::app::ChooseDirMode::ExtractZip { .. } => "extract",
+        crate::app::ChooseDirMode::CompareFolder { .. } => "compare",
         _ => "start",
     };
     let title = match &st.mode {
@@ -609,6 +618,10 @@ fn draw_choose_dir(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::app
                 )
             ),
             &[("Enter", verb), ("Tab", "target"), ("Esc", "back")],
+        ),
+        crate::app::ChooseDirMode::CompareFolder { .. } => popup_title(
+            "Compare Folder",
+            &[("Enter", "compare"), ("Tab", "target"), ("Esc", "cancel")],
         ),
     };
     frame.render_widget(frame_block(app, &title), rect);
@@ -734,6 +747,9 @@ fn draw_choose_dir(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::app
             }
             (DirFocus::Input, crate::app::ChooseDirMode::ExtractZip { .. }) => {
                 "Type a folder  Enter extract  Tab: tree  Esc back".to_string()
+            }
+            (DirFocus::Input, crate::app::ChooseDirMode::CompareFolder { .. }) => {
+                "Type a folder  Enter compare  Tab: tree  Esc cancel".to_string()
             }
             (DirFocus::Input, _) => "Type a folder  Enter start  Tab: tree  Esc cancel".to_string(),
         }
@@ -1526,6 +1542,206 @@ fn draw_remote_tree_pick(
     );
 }
 
+/// 차이 화면의 배경색(256색 팔레트 — 어두운 빨강/주황/회색).
+const DIFF_CHANGED_BG: Color = Color::Indexed(52);
+const DIFF_CURRENT_BG: Color = Color::Indexed(94);
+const DIFF_MISSING_BG: Color = Color::Indexed(236);
+
+/// 차이 화면 한쪽(왼쪽 또는 오른쪽)의 한 줄 스팬 — 줄 번호와 내용, 폭을 꼭 채운다.
+fn diff_side_spans(
+    cell: &Option<(usize, String)>,
+    width: usize,
+    gutter: usize,
+    changed: bool,
+    current: bool,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let (bg, fg) = if current {
+        (Some(DIFF_CURRENT_BG), Color::White)
+    } else if changed && cell.is_some() {
+        (Some(DIFF_CHANGED_BG), Color::White)
+    } else if changed {
+        (Some(DIFF_MISSING_BG), Color::Indexed(240))
+    } else {
+        (None, Color::White)
+    };
+    let mut style = Style::default().fg(fg);
+    if let Some(b) = bg {
+        style = style.bg(b);
+    }
+    let gutter_w = gutter.min(width);
+    let text_w = width.saturating_sub(gutter_w);
+    let num_w = gutter_w.saturating_sub(1);
+    let (num, text) = match cell {
+        Some((n, t)) => (format!("{:>num_w$} ", n + 1), trunc(t, text_w)),
+        None => (
+            format!("{:>num_w$} ", ""),
+            if text_w > 0 {
+                "░".repeat(text_w)
+            } else {
+                String::new()
+            },
+        ),
+    };
+    let mut out = Vec::new();
+    out.push(Span::styled(num, style));
+    let tw = text.width();
+    if tw > 0 {
+        out.push(Span::styled(text, style));
+    }
+    let pad = text_w.saturating_sub(tw);
+    if pad > 0 {
+        out.push(Span::styled(" ".repeat(pad), style));
+    }
+    out
+}
+
+/// 파일 비교 화면 — 좌우로 나눠 로컬/원격 파일을 나란히 보여 주고 다른 줄을 색으로 칠한다.
+fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff::DiffState) {
+    let rect = popup_rect(
+        area,
+        area.width.saturating_sub(2).max(40).min(area.width),
+        area.height.saturating_sub(1).max(10).min(area.height),
+    );
+    clear_padded(frame, app, rect);
+    let title = format!(
+        "Compare {} ↔ {}",
+        trunc(&st.left_title, 30),
+        trunc(&st.right_title, 30)
+    );
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(&title, &[("F3", "next"), ("F4", "prev"), ("Esc", "close")]),
+        ),
+        rect,
+    );
+    let inner = inner_of(rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let body_h = inner.height.saturating_sub(1).max(1) as usize;
+    app.hits.diff_h = body_h as u16;
+    let total = st.diff.rows.len();
+    let (lmax, rmax) = st.diff.max_lines();
+    let ldig = lmax.max(1).to_string().len().max(3);
+    let rdig = rmax.max(1).to_string().len().max(3);
+    let lgut = ldig + 1;
+    let rgut = rdig + 1;
+    let half = (inner.width as usize) / 2;
+    let left_w = half.saturating_sub(1);
+    let right_w = (inner.width as usize).saturating_sub(half + 1);
+    let (cur_start, cur_end) = if st.diff.hunks.is_empty() {
+        (0, 0)
+    } else {
+        st.diff.hunk_range(st.cur_hunk)
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, row) in st
+        .diff
+        .rows
+        .iter()
+        .enumerate()
+        .skip(st.top)
+        .take(body_h.min(total.saturating_sub(st.top)))
+    {
+        let changed = row.kind.is_diff();
+        let current = changed && i >= cur_start && i < cur_end;
+        let mut spans = diff_side_spans(&row.left, left_w, lgut, changed, current);
+        spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+        spans.extend(diff_side_spans(&row.right, right_w, rgut, changed, current));
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+    );
+    let diffs = st.diff.diff_count();
+    let foot = if diffs == 0 {
+        format!(" identical — no differences   ({total} lines)   Up/Down PgUp/PgDn  Esc close")
+    } else {
+        format!(
+            " {diffs} difference(s)   hunk {}/{}   rows {}-{} of {total}   F3 next  F4 prev  Up/Down PgUp/PgDn  Esc close",
+            st.cur_hunk + 1,
+            diffs,
+            st.top + 1,
+            (st.top + body_h).min(total)
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc(&foot, inner.width as usize),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+/// Alt-P(네트워크 창 닫힘) 파일 비교 — 비교할 다른 파일을 고르는 창.
+fn draw_local_file_pick(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &crate::app::LocalFilePickState,
+) {
+    let rows = st.items.len().clamp(3, 16) as u16;
+    let rect = popup_rect(area, 66.min(area.width), (rows + 3).min(area.height));
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(
+            app,
+            &popup_title(
+                &format!("Compare {} with", trunc(&st.source_name, 24)),
+                &[("Enter", "compare"), ("Esc", "cancel")],
+            ),
+        ),
+        rect,
+    );
+    let inner = Rect::new(
+        rect.x + 1,
+        rect.y + 1,
+        rect.width.saturating_sub(2),
+        rect.height.saturating_sub(2),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let body_h = (inner.height as usize).saturating_sub(1).max(1);
+    let off = st.sel.saturating_sub(body_h.saturating_sub(1));
+    let mut lines = Vec::new();
+    for (i, (name, _, size)) in st.items.iter().enumerate().skip(off).take(body_h) {
+        let selected = i == st.sel;
+        let size_text = crate::fsutil::size_with_unit(*size);
+        let w = inner.width as usize;
+        let tail_w = size_text.width();
+        let name_w = w.saturating_sub(tail_w + 4);
+        let text = format!(
+            " {} {}{} ",
+            pad_name(&trunc(name, name_w), name_w),
+            " ".repeat(4),
+            size_text
+        );
+        let style = if selected {
+            sel_style(app)
+        } else {
+            popup_style(app)
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            trunc("Up/Down Enter compare  Esc cancel", inner.width as usize),
+            Style::default().fg(Color::Gray),
+        ))
+        .style(popup_style(app)),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
 fn draw_qcd(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::QcdState) {
     let rect = popup_rect(area, 64.min(area.width), 15.min(area.height));
     clear_padded(frame, app, rect);
@@ -2037,7 +2253,8 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Ctrl-C copies the focused pane's selection to the other pane (upload / download)"
             .to_string(),
-        "  Ctrl-P compare the selected file/folder with one picked on the other side".to_string(),
+        "  Alt-P compare (net window open: pick the other side; closed: pick another local file/folder)".to_string(),
+        "  File compare: side-by-side diff, different lines highlighted, F3 next  F4 prev".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
         "  Alt-F  Find history: last 10 finds - Enter runs one again".to_string(),
         "  Ctrl-N new folder   Ctrl-T new file   Ctrl-V view   Ctrl-X quit".to_string(),
@@ -2108,7 +2325,10 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-M / Ctrl-W: move between the panes (delete the source only after it succeeds)"
             .to_string(),
         "  Compress (Ctrl-Z) / Extract (Ctrl-E) / Find (Ctrl-F): local list only".to_string(),
-        "  Ctrl-P: pick the counterpart on the other side, then compare (files or folders)"
+        "  Alt-P: pick the counterpart on the other side, then compare (files or folders)".to_string(),
+        "  File compare opens a side-by-side diff: different lines highlighted, F3 next / F4 prev"
+            .to_string(),
+        "  Folder compare colours: yellow size differs, green local newer, cyan remote newer"
             .to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
@@ -2930,7 +3150,7 @@ mod tests {
         assert!(!top_has_net, "좁은 화면에서는 아래에 붙는다");
         assert!(bottom_has_net, "하단에 네트워크 창이 보인다");
 
-        // Ctrl-P 로 반대쪽에서 고르는 중이면 제목이 바뀌고 Enter 안내가 나온다.
+        // Alt-P 로 반대쪽에서 고르는 중이면 제목이 바뀌고 Enter 안내가 나온다.
         let rows = render_modal(140, 30, |app| {
             make_net(app);
             app.compare_pick = Some(crate::remote_ui::ComparePick {
@@ -3574,7 +3794,7 @@ fn draw_server_auth(
 /// Alt-N 네트워크 창 — 화면 오른쪽 또는 하단에 붙는 패널(로컬 목록과 함께 보인다).
 ///
 /// 서버의 현재 폴더를 로컬 목록과 같은 모양(이름·크기·시각)의 파일 목록으로 보여 준다.
-/// 포커스가 이 창에 있으면 테두리를 밝게, 아니면 어둡게 그린다. Ctrl-P 로 반대쪽 항목을
+/// 포커스가 이 창에 있으면 테두리를 밝게, 아니면 어둡게 그린다. Alt-P 로 반대쪽 항목을
 /// 고르는 중이면 제목과 상태 줄에 그 안내를 보여 준다.
 pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
     let Some(st) = app.net.as_ref() else { return };
@@ -3591,10 +3811,23 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
     } else {
         Style::default().fg(Color::DarkGray)
     };
+    // 커서가 있는 항목의 이름을 제목(창의 윗줄)에 함께 보여 준다 — 로컬 목록의 경로 줄과
+    // 같은 규칙. 경로가 길어도 이름은 잘리지 않게 경로 쪽을 줄인다.
     let title_name = if picking {
         "Pick counterpart".to_string()
     } else {
-        format!("Network {} — {}", st.server_name, st.path)
+        let cursor_name = st.selected().map(|e| e.name.clone()).unwrap_or_default();
+        if cursor_name.is_empty() {
+            format!("Network {} — {}", st.server_name, st.path)
+        } else {
+            let head = format!("Network {} — ", st.server_name);
+            let room = (area.width as usize).saturating_sub(head.width() + cursor_name.width() + 8);
+            if room < 4 {
+                format!("{head}{cursor_name}")
+            } else {
+                format!("{head}{}  {cursor_name}", trunc(&st.path, room))
+            }
+        }
     };
     // 제목에는 짧게, 자세한 키 안내는 아래 상태 줄에 쓴다(좁은 창에서 제목이 잘리지 않게).
     let keys: &[(&str, &str)] = if picking {
@@ -3728,10 +3961,10 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
                     }
                 } else if st.status.is_empty() {
                     if focused {
-                        " Tab: local  Ctrl-C: copy  Ctrl-M: move  Ctrl-P: compare  Esc: close"
+                        " Tab: local  Ctrl-C: copy  Ctrl-M: move  Alt-P: compare  Esc: close"
                             .to_string()
                     } else {
-                        " Tab: network  Ctrl-C: copy  Ctrl-M: move  Ctrl-P: compare".to_string()
+                        " Tab: network  Ctrl-C: copy  Ctrl-M: move  Alt-P: compare".to_string()
                     }
                 } else {
                     format!(" {}", st.status)
@@ -3879,14 +4112,16 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
     for (i, row) in st.result.rows.iter().enumerate().skip(off).take(body_h) {
         let selected = i == st.sel;
         let mark = row.state.mark();
+        // 상태별 색 — 크기 다름(노랑) / 로컬이 새로움(초록) / 원격이 새로움(하늘) /
+        // 한쪽만 있음(진한 초록·진한 하늘) / 종류 다름(빨강)을 서로 다른 색으로 구분한다.
         let mark_color = match row.state {
             crate::ssh::compare::CompareState::Same => Color::DarkGray,
-            crate::ssh::compare::CompareState::LocalOnly
-            | crate::ssh::compare::CompareState::LocalNewer => Color::LightGreen,
-            crate::ssh::compare::CompareState::RemoteOnly
-            | crate::ssh::compare::CompareState::RemoteNewer => Color::LightCyan,
-            crate::ssh::compare::CompareState::SizeDiffers
-            | crate::ssh::compare::CompareState::TypeDiffers => Color::LightYellow,
+            crate::ssh::compare::CompareState::LocalOnly => Color::Green,
+            crate::ssh::compare::CompareState::LocalNewer => Color::LightGreen,
+            crate::ssh::compare::CompareState::RemoteOnly => Color::Cyan,
+            crate::ssh::compare::CompareState::RemoteNewer => Color::LightCyan,
+            crate::ssh::compare::CompareState::SizeDiffers => Color::LightYellow,
+            crate::ssh::compare::CompareState::TypeDiffers => Color::LightRed,
         };
         let local_size = row
             .local
@@ -3924,15 +4159,21 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
         } else {
             Style::default().fg(mark_color)
         };
+        // 줄 이름과 크기도 같은 색으로 칠해 한눈에 구분되게 한다(같은 줄은 기본색).
+        let name_style = if selected || row.state == crate::ssh::compare::CompareState::Same {
+            style
+        } else {
+            Style::default().fg(mark_color)
+        };
         let used = 1 + 1 + 1 + name.width();
         let rest = width.saturating_sub(used + tail_w + 1);
         lines.push(Line::from(vec![
             Span::styled(" ", style),
             Span::styled(mark, mark_style),
             Span::styled(" ", style),
-            Span::styled(name, style),
+            Span::styled(name, name_style),
             Span::styled(" ".repeat(rest), style),
-            Span::styled(format!("{tail} "), style),
+            Span::styled(format!("{tail} "), name_style),
         ]));
     }
     frame.render_widget(
@@ -3940,7 +4181,7 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
         Rect::new(inner.x, inner.y, inner.width, body_h as u16),
     );
     let foot = format!(
-        " {} changed, {} same, {} remote only   (row {}/{}) ",
+        " {} changed, {} same, {} remote only   (row {}/{})   L local newer  R remote newer  ≠ size differs  ! type differs ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,
@@ -4130,6 +4371,244 @@ mod pane_viewer_tests {
                 "뷰어 내용이 로컬 창 영역에 나오면 안 된다: {left}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod c26_ui_tests {
+    use crate::app::{App, Modal};
+    use crate::config::Config;
+    use crate::diff::DiffState;
+    use crate::ssh::compare::{CompareResult, CompareRow, CompareState as CS, TreeEntry};
+    use crate::ssh::sftp::RemoteEntry;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn draw_to_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn net_pane() -> crate::remote_ui::RemotePaneState {
+        let mut st = crate::remote_ui::RemotePaneState::new(
+            "nas",
+            "/home/kyle",
+            "/home/kyle",
+            &["/".to_string()],
+        );
+        st.pending = Some((0, "/home/kyle".to_string()));
+        st.apply_list(
+            0,
+            "/home/kyle",
+            Ok(vec![
+                RemoteEntry {
+                    name: "docs".into(),
+                    is_dir: true,
+                    is_symlink: false,
+                    size: 0,
+                    mtime: Some(1_700_000_000),
+                },
+                RemoteEntry {
+                    name: "report.txt".into(),
+                    is_dir: false,
+                    is_symlink: false,
+                    size: 2048,
+                    mtime: Some(1_700_000_000),
+                },
+            ]),
+        );
+        st.status.clear();
+        st
+    }
+
+    /// 네트워크 창이 열려 있으면 하단 바에 `Alt-P Compare` 가 보이고, 닫으면 사라진다.
+    #[test]
+    fn action_bar_shows_alt_p_compare_only_with_the_network_window() {
+        let dir = std::env::temp_dir().join(format!("ndir_bar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        // 창이 없을 때는 없다.
+        let rows = draw_to_rows(&mut app, 190, 30);
+        assert!(
+            !rows.iter().any(|r| r.contains("Alt-P Compare")),
+            "네트워크 창이 없으면 안내하지 않는다: {rows:?}"
+        );
+        // 창이 열리면 하단 바에 보인다.
+        app.net = Some(net_pane());
+        app.net_focus = true;
+        let rows = draw_to_rows(&mut app, 190, 30);
+        let bottom = rows.last().cloned().unwrap_or_default();
+        assert!(bottom.contains("Alt-P Compare"), "하단 바: {bottom}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 원격 창에서 커서를 옮기면 제목줄(창의 윗줄)에 선택한 파일 이름이 보인다.
+    #[test]
+    fn net_pane_title_shows_the_cursor_file_name() {
+        let dir = std::env::temp_dir().join(format!("ndir_nettitle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let mut st = net_pane();
+        st.sel = 2; // ..(0), docs(1), report.txt(2)
+        app.net = Some(st);
+        app.net_focus = true;
+        let rows = draw_to_rows(&mut app, 160, 30);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("report.txt") && text.contains("Network nas — /home/kyle"),
+            "제목줄에 커서 파일 이름: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 파일 비교 화면 — 좌우로 나눠 두 파일 내용을 보여 주고 다른 줄을 강조한다.
+    #[test]
+    fn file_diff_draws_both_sides_side_by_side() {
+        let dir = std::env::temp_dir().join(format!("ndir_drawdiff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        app.modal = Modal::FileDiff(DiffState::new(
+            "a.txt",
+            "b.txt",
+            "alpha\nbeta\ngamma\n",
+            "alpha\nBETA\ngamma\n",
+        ));
+        let rows = draw_to_rows(&mut app, 120, 30);
+        let text = rows.join("\n");
+        assert!(text.contains("Compare a.txt ↔ b.txt"), "제목: {text}");
+        assert!(text.contains("alpha"), "같은 줄: {text}");
+        assert!(
+            text.contains("beta") && text.contains("BETA"),
+            "양쪽 내용: {text}"
+        );
+        // 같은 행에 왼쪽(beta)과 오른쪽(BETA)이 함께 있다.
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("beta") && r.contains("BETA")),
+            "좌우 분할: {rows:?}"
+        );
+        assert!(
+            text.contains("F3 next") && text.contains("F4 prev"),
+            "키 안내: {text}"
+        );
+        assert!(text.contains("1 difference"), "차이 수: {text}");
+        // 다른 줄(beta/BETA)은 배경이 강조되어 있다.
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let y = rows
+            .iter()
+            .position(|r| r.contains("BETA"))
+            .expect("BETA 줄") as u16;
+        let x = rows[y as usize].find("BETA").unwrap() as u16;
+        let cell = &buf[(x, y)];
+        assert_ne!(
+            cell.bg,
+            ratatui::style::Color::Reset,
+            "다른 줄은 배경으로 강조된다: {:?}",
+            cell.bg
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 폴더 비교 — 사이즈 다름과 새로 수정됨을 서로 다른 색으로 보여 준다.
+    #[test]
+    fn folder_compare_uses_distinct_colors_for_size_and_newer() {
+        let dir = std::env::temp_dir().join(format!("ndir_drawcmp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let entry = |rel: &str, size: u64, mtime: u64| TreeEntry {
+            rel: rel.to_string(),
+            size,
+            mtime: Some(mtime),
+            is_dir: false,
+        };
+        let mut result = CompareResult::default();
+        result.rows.push(CompareRow {
+            rel: "size.txt".to_string(),
+            state: CS::SizeDiffers,
+            local: Some(entry("size.txt", 10, 100)),
+            remote: Some(entry("size.txt", 20, 100)),
+        });
+        result.changed += 1;
+        result.rows.push(CompareRow {
+            rel: "newer.txt".to_string(),
+            state: CS::LocalNewer,
+            local: Some(entry("newer.txt", 10, 200)),
+            remote: Some(entry("newer.txt", 10, 100)),
+        });
+        result.changed += 1;
+        // 선택은 맨 아래 'same.txt' 줄에 둔다 — 나머지 두 줄의 색을 그대로 볼 수 있게.
+        result.rows.push(CompareRow {
+            rel: "same.txt".to_string(),
+            state: CS::Same,
+            local: Some(entry("same.txt", 5, 100)),
+            remote: Some(entry("same.txt", 5, 100)),
+        });
+        result.same += 1;
+        app.modal = Modal::Compare(crate::remote_ui::CompareState {
+            result,
+            sel: 2,
+            choose_scope: false,
+            title: "Compare a ↔ b".to_string(),
+            upload: None,
+        });
+        let rows = draw_to_rows(&mut app, 140, 30);
+        let backend = TestBackend::new(140, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let color_of = |needle: &str| -> ratatui::style::Color {
+            let y = rows
+                .iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} 줄이 없다: {rows:?}"))
+                as u16;
+            let x = rows[y as usize].find(needle).unwrap() as u16;
+            buf[(x, y)].fg
+        };
+        let size_color = color_of("size.txt");
+        let newer_color = color_of("newer.txt");
+        assert_eq!(
+            color_of("≠"),
+            ratatui::style::Color::LightYellow,
+            "사이즈 다름 표시는 노랑"
+        );
+        assert_eq!(
+            color_of("L"),
+            ratatui::style::Color::LightGreen,
+            "로컬이 새로움 표시는 연초록"
+        );
+        assert_eq!(
+            size_color,
+            ratatui::style::Color::LightYellow,
+            "사이즈 다름 이름도 같은 색"
+        );
+        assert_eq!(
+            newer_color,
+            ratatui::style::Color::LightGreen,
+            "새로움 이름도 같은 색"
+        );
+        assert_ne!(size_color, newer_color, "두 상태가 다른 색");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

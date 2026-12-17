@@ -103,6 +103,10 @@ pub enum ChooseDirMode {
         archive: PathBuf,
         selected: Vec<String>,
     },
+    /// Alt-P 로컬 폴더 비교: 고른 폴더와 이 폴더를 비교한다.
+    CompareFolder {
+        source: PathBuf,
+    },
 }
 
 /// 폴더 고르기 창에서 지금 키를 받는 쪽.
@@ -273,6 +277,8 @@ pub enum ActionHit {
     Menu,
     Mcd,
     Qcd,
+    /// Alt-P Compare — 네트워크 창이 열려 있을 때만 하단 바에 보인다.
+    Compare,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -285,6 +291,8 @@ pub struct Hits {
     /// 창 영역 뷰어의 본문 높이(마지막으로 그린 값) — 로컬/서버 창 각각.
     pub view_h_local: u16,
     pub view_h_net: u16,
+    /// 파일 비교(차이 화면)의 본문 높이(마지막으로 그린 값) — F3/F4 이동에 쓴다.
+    pub diff_h: u16,
     /// 네트워크 창 목록의 한 열 행 수(마지막으로 그린 값) — Left/Right·PageUp/Down 이동에 쓴다.
     pub net_rows: u16,
     pub fkeys: Vec<(Rect, KeyHit)>,
@@ -302,6 +310,16 @@ pub struct QcdState {
 /// 이동 가능한 드라이브/볼륨 목록. Shift-D 로 열고 Enter 로 바로 이동한다.
 pub struct DrivesState {
     pub items: Vec<PathBuf>,
+    pub sel: usize,
+}
+
+/// Alt-P(네트워크 창 닫힘) 파일 비교 — 비교할 다른 파일 목록.
+pub struct LocalFilePickState {
+    /// 비교를 시작한 파일(왼쪽).
+    pub source_name: String,
+    pub source_path: PathBuf,
+    /// 같은 폴더의 다른 파일들(이름, 경로, 크기).
+    pub items: Vec<(String, PathBuf, u64)>,
     pub sel: usize,
 }
 
@@ -342,6 +360,10 @@ pub enum Modal {
     RemoteDrives(crate::remote_ui::RemoteDrivesState),
     /// 서버 창 Shift-F — 서버 폴더 트리 고르기.
     RemoteTreePick(crate::remote_ui::RemoteTreePickState),
+    /// Alt-P 파일 비교 — 좌우 분할 차이 화면(Beyond Compare 모양).
+    FileDiff(crate::diff::DiffState),
+    /// Alt-P (네트워크 창 닫힘) 파일 비교 — 비교할 다른 파일 고르기.
+    LocalFilePick(LocalFilePickState),
 }
 
 /// 찾기 기록 목록 상태.
@@ -426,7 +448,7 @@ pub struct App {
     pub net_focus: bool,
     /// 네트워크 연결 정보(서버·비밀번호). 연결이 끊겨도 다시 연결할 수 있게 남긴다.
     pub net_conn: Option<crate::remote_ui::NetConn>,
-    /// Ctrl-P 로 반대쪽에서 비교 짝을 고르는 중이면 Some.
+    /// Alt-P 로 반대쪽에서 비교 짝을 고르는 중이면 Some.
     pub compare_pick: Option<crate::remote_ui::ComparePick>,
     /// 네트워크 창 흐름의 전송이 끝나면 원격 목록을 다시 읽어야 하는지(작업 시작 때 세운다).
     pub net_refresh: bool,
@@ -434,6 +456,12 @@ pub struct App {
     pub local_view: Option<ViewState>,
     /// 서버 창 hotkey 로 원격 파일을 편집하려고 읽어 오는 중이면 그 정보.
     pub pending_edit: Option<crate::remote_flow::PendingEdit>,
+    /// 원격 목록 요청 번호 — 네트워크 창과 Shift-F 트리가 함께 쓴다(응답이 섞이지 않게).
+    pub remote_req_id: u64,
+    /// Alt-P 파일 비교로 원격 파일 내용을 읽어 오는 중이면 그 정보.
+    pub pending_diff: Option<crate::remote_flow::PendingDiff>,
+    /// 편집한 원격 파일의 되올리기 작업이 끝나면 임시 파일을 정리하기 위해 보관한다.
+    pub edit_upload: Option<crate::remote_flow::EditAfter>,
     /// 명령 실행이 끝나면 되올리기를 기다리는 편집 정보.
     pub edit_after: Option<crate::remote_flow::EditAfter>,
     /// 테스트용 — 같은 장비(localhost)로의 접속 거부를 건너뛴다(테스트 sshd 가 127.0.0.1 에
@@ -516,6 +544,9 @@ impl App {
             net_refresh: false,
             local_view: None,
             pending_edit: None,
+            remote_req_id: 0,
+            pending_diff: None,
+            edit_upload: None,
             edit_after: None,
             #[cfg(test)]
             allow_local_connect: true,
@@ -1487,6 +1518,12 @@ impl App {
                         if let Some(path) = self.net.as_ref().map(|p| p.path.clone()) {
                             self.remote_list(&path);
                         }
+                    }
+                    // 원격 파일 편집의 되올리기가 끝났으면 임시 파일을 정리하거나 보존한다.
+                    if self.edit_upload.is_some() {
+                        let summary = self.status.clone();
+                        self.finish_edit_upload(&summary);
+                        return;
                     }
                     if !info.is_empty() {
                         self.open_message("Task result", &info);

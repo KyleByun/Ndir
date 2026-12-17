@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod diff;
 mod fileops;
 mod find;
 mod fsutil;
@@ -673,7 +674,8 @@ fn run_pending(app: &mut App, terminal: &mut Tui) {
         return;
     }
     // GUI 프로그램(notepad 등)은 터미널을 넘기지 않고 기다리지도 않는다 — 바로 화면으로 돌아온다.
-    if fsutil::is_gui_command(&cmd, &cwd) {
+    // 다만 원격 편집(edit_after)은 편집기가 끝나야 변경을 확인할 수 있으므로 항상 기다린다.
+    if app.edit_after.is_none() && fsutil::is_gui_command(&cmd, &cwd) {
         let r = fsutil::spawn_gui_command(&cmd, &cwd);
         app.refresh();
         if !r.output.is_empty() {

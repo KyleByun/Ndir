@@ -282,6 +282,8 @@ impl App {
             Modal::Drives(st) => self.key_drives(st, key),
             Modal::RemoteDrives(st) => self.key_remote_drives(st, key),
             Modal::RemoteTreePick(st) => self.key_remote_tree_pick(st, key),
+            Modal::FileDiff(st) => self.key_filediff(st, key),
+            Modal::LocalFilePick(st) => self.key_local_file_pick(st, key),
             Modal::Menu(st) => self.key_menu(st, key),
             Modal::Settings(st) => self.key_settings(st, key),
             Modal::Help(st) => self.key_help(st, key),
@@ -299,7 +301,7 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        // Ctrl-P 비교 짝 고르기 — 이 창(로컬)에서 고른 항목과 반대쪽 항목을 비교한다.
+        // Alt-P 비교 짝 고르기 — 이 창(로컬)에서 고른 항목과 반대쪽 항목을 비교한다.
         if let Some(pick) = self.compare_pick.clone() {
             if pick.picker_is_local() {
                 match key.code {
@@ -327,6 +329,10 @@ impl App {
                     } else if c.eq_ignore_ascii_case(&'n') {
                         // Alt-N: 네트워크 창을 연다(이미 열려 있으면 그 창으로 포커스).
                         self.open_net_window();
+                    } else if c.eq_ignore_ascii_case(&'p') {
+                        // Alt-P: 비교 — 네트워크 창이 열려 있으면 반대쪽 선택과,
+                        // 닫혀 있으면 고른 파일/폴더와 다른 로컬 항목을 비교한다.
+                        self.start_compare();
                     }
                 }
             }
@@ -480,8 +486,6 @@ impl App {
                     self.start_transfer(false);
                 }
             }
-            // Ctrl-P: 네트워크 창이 있으면 반대쪽에서 비교 짝을 고르게 한다.
-            'p' => self.start_compare_pick(),
             // Ctrl-M(및 Ctrl-W): 평소에는 로컬 이동, 네트워크 창이 열려 있으면 서버로 이동.
             'm' => {
                 if self.net.is_some() {
@@ -1238,6 +1242,58 @@ impl App {
         Some(Modal::RemoteTreePick(st))
     }
 
+    /// 파일 비교(차이 화면) — F3 다음 차이, F4 이전 차이, 스크롤, Esc 닫기.
+    fn key_filediff(&mut self, mut st: crate::diff::DiffState, key: KeyEvent) -> Option<Modal> {
+        let h = self.hits.diff_h.max(1) as usize;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return None,
+            KeyCode::F(3) => {
+                if !st.jump_hunk(true, h) {
+                    self.status = "No differences".to_string();
+                }
+            }
+            KeyCode::F(4) => {
+                if !st.jump_hunk(false, h) {
+                    self.status = "No differences".to_string();
+                }
+            }
+            KeyCode::Up => st.scroll(-1, h),
+            KeyCode::Down => st.scroll(1, h),
+            KeyCode::PageUp => st.scroll(-(h as i32), h),
+            KeyCode::PageDown => st.scroll(h as i32, h),
+            KeyCode::Home => st.goto(false, h),
+            KeyCode::End => st.goto(true, h),
+            _ => {}
+        }
+        Some(Modal::FileDiff(st))
+    }
+
+    /// Alt-P(네트워크 창 닫힘) 비교할 파일 고르기.
+    fn key_local_file_pick(
+        &mut self,
+        mut st: crate::app::LocalFilePickState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        let last = st.items.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Up => st.sel = if st.sel == 0 { last } else { st.sel - 1 },
+            KeyCode::Down => st.sel = if st.sel >= last { 0 } else { st.sel + 1 },
+            KeyCode::Home => st.sel = 0,
+            KeyCode::End => st.sel = last,
+            KeyCode::PageUp => st.sel = st.sel.saturating_sub(10),
+            KeyCode::PageDown => st.sel = (st.sel + 10).min(last),
+            KeyCode::Enter => {
+                if let Some((_, path, _)) = st.items.get(st.sel).cloned() {
+                    self.begin_local_file_diff(&st.source_path, &path);
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        Some(Modal::LocalFilePick(st))
+    }
+
     fn key_qcd(&mut self, mut st: QcdState, key: KeyEvent) -> Option<Modal> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -1572,7 +1628,7 @@ impl App {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-        // Ctrl-P 비교 짝 고르기 — 반대쪽(원격)에서 고른 항목으로 비교한다.
+        // Alt-P 비교 짝 고르기 — 반대쪽(원격)에서 고른 항목으로 비교한다.
         if let Some(pick) = self.compare_pick.clone() {
             if !pick.picker_is_local() {
                 match key.code {
@@ -1612,6 +1668,12 @@ impl App {
                 if !ctrl && c.eq_ignore_ascii_case(&'n') {
                     self.net = Some(st);
                     self.net_focus = false;
+                    return;
+                }
+                if !ctrl && c.eq_ignore_ascii_case(&'p') {
+                    // Alt-P: 비교 — 반대쪽에서 짝을 고르게 한다.
+                    self.net = Some(st);
+                    self.start_compare_pick();
                     return;
                 }
             }
@@ -1664,7 +1726,7 @@ impl App {
             self.net = Some(st);
             return;
         }
-        // 조합키 — 복사/이동(Ctrl-C/M/W), 비교(Ctrl-P), 전체 표시(Ctrl-A), 열(Ctrl-Left/Right),
+        // 조합키 — 복사/이동(Ctrl-C/M/W), 전체 표시(Ctrl-A), 열(Ctrl-Left/Right),
         // 보기(Ctrl-V), 종료(Ctrl-X), QCD(Ctrl-Q), 메뉴(Ctrl-O), 불가능한 것 안내.
         if ctrl {
             match key.code {
@@ -1687,11 +1749,6 @@ impl App {
                     'm' | 'w' => {
                         self.net = Some(st);
                         self.begin_net_download(true);
-                        return;
-                    }
-                    'p' => {
-                        self.net = Some(st);
-                        self.start_compare_pick();
                         return;
                     }
                     'a' => {
@@ -2461,6 +2518,7 @@ impl App {
             ActionHit::Menu => self.open_menu(),
             ActionHit::Mcd => self.open_mcd(),
             ActionHit::Qcd => self.open_qcd(),
+            ActionHit::Compare => self.start_compare(),
         }
     }
 }

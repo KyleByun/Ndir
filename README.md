@@ -474,13 +474,22 @@ Register a server once, then copy files or folders to it over SFTP.
   be created or a cancelled move keeps its source). A source that is the same real file as
   the destination (same machine or a mount alias) is never removed, and the summary reports
   `source(s) kept`.
-- **`Ctrl-P`** compares the selected file or folder with one you pick on the **other side**:
-  press `Ctrl-P` in the focused pane, the focus moves to the other pane (its title turns
-  into `Pick counterpart`), select a file for a file (or a folder for a folder) and press
-  `Enter` — a mismatched kind is refused with a message, `Esc` cancels. A file–file compare
-  shows one row; a folder–folder compare runs the full tree compare. Each compare row shows
-  `=` same, `+` local only, `L` local newer, `≠` size differs, `-` remote only, `R` remote
-  newer, `!` type differs. For a folder compare `c` uploads the changed files and `a`
+- **`Alt-P`** compares. With the network window open (and in the bottom bar it shows as
+  `Alt-P Compare`) it compares the selected file or folder with one you pick on the **other
+  side**: press `Alt-P` in the focused pane, the focus moves to the other pane (its title
+  turns into `Pick counterpart`), select a file for a file (or a folder for a folder) and
+  press `Enter` — a mismatched kind is refused with a message, `Esc` cancels. With the
+  network window closed it compares the selected local item with another local item: a file
+  opens a `Compare <name> with` list of the other files in the folder, a folder opens the
+  folder picker (`Compare Folder`) and compares the two folders. A file–file compare opens
+  a **side-by-side diff view** (left = local, right = the other file; different lines are
+  highlighted in red, the current hunk in orange, lines present on one side only are
+  hatched; `F3` jumps to the next difference, `F4` to the previous one, `Up/Down/PgUp/PgDn`
+  scroll, `Esc` closes). Binary files show an identical/differ notice instead. A
+  folder–folder compare runs the full tree compare. Each compare row shows `=` same, `+`
+  local only, `L` local newer, `≠` size differs, `-` remote only, `R` remote newer, `!` type
+  differs, and the rows are colour-coded: `≠` yellow, `L` light green, `R` light cyan,
+  `+` green, `-` cyan, `!` light red. For a folder compare `c` uploads the changed files and `a`
   uploads every local file to the compared remote folder; `Esc` closes the window (and
   `Esc` while the compare is still running cancels it). Folders that could not be read are
   never dropped silently: the window shows a yellow `… could not be read — press w for
@@ -1020,12 +1029,19 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   목록을 자동으로 다시 읽어 새 파일·바뀐 크기가 바로 보입니다. 고른 파일 중
   읽을 수 없게 된 항목은 조용히 빠지지 않고 이름과 이유를 실패로 보고하며, 몇 개든 전부
   스크롤 가능한 창에 보여 줍니다.
-- **`Ctrl-P`** 는 선택한 파일·폴더를 **반대쪽에서 고른** 항목과 비교합니다: 포커스가 있는
-  창에서 `Ctrl-P` 를 누르면 포커스가 반대쪽 창으로 가고(제목이 `Pick counterpart` 로 바뀜)
-  파일이면 파일, 폴더면 폴더를 골라 `Enter` 를 누릅니다 — 종류가 다르면 안내를 띄우고
-  다시 고르게 하며, `Esc` 로 취소합니다. 파일 비교는 한 행, 폴더 비교는 트리 전체를
-  비교합니다. 행마다 `=` 같음, `+` 로컬만, `L` 로컬이 새로움, `≠` 크기 다름, `-` 원격만,
-  `R` 원격이 새로움, `!` 종류 다름. 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
+- **`Alt-P`** 는 비교입니다. 네트워크 창이 열려 있으면 하단 바에 `Alt-P Compare` 로 보이고,
+  선택한 파일·폴더를 **반대쪽에서 고른** 항목과 비교합니다: 포커스가 있는 창에서 `Alt-P` 를
+  누르면 포커스가 반대쪽 창으로 가고(제목이 `Pick counterpart` 로 바뀜) 파일이면 파일,
+  폴더면 폴더를 골라 `Enter` 를 누릅니다 — 종류가 다르면 안내를 띄우고 다시 고르게 하며,
+  `Esc` 로 취소합니다. 네트워크 창이 닫혀 있으면 고른 로컬 항목을 다른 로컬 항목과
+  비교합니다 — 파일이면 같은 폴더의 다른 파일 목록(`Compare <이름> with`)에서 고르고,
+  폴더면 폴더 고르기 창(`Compare Folder`)에서 비교할 폴더를 고릅니다. 파일 비교는 **좌우
+  분할 차이 화면**으로 열립니다(왼쪽 = 로컬, 오른쪽 = 비교 대상; 다른 줄은 빨간 배경, 지금
+  묶음은 주황 배경, 한쪽에만 있는 줄은 빗금; `F3` 다음 차이, `F4` 이전 차이,
+  `Up/Down/PgUp/PgDn` 스크롤, `Esc` 닫기). 바이너리 파일은 같음/다름만 알립니다. 폴더
+  비교는 트리 전체를 비교하며 행마다 `=` 같음, `+` 로컬만, `L` 로컬이 새로움, `≠` 크기
+  다름, `-` 원격만, `R` 원격이 새로움, `!` 종류 다름 표시에 색을 달리합니다(`≠` 노랑,
+  `L` 연초록, `R` 하늘, `+` 초록, `-` 하늘, `!` 빨강). 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
   파일을 비교한 원격 폴더로 올리고 `Esc` 로 닫습니다(비교가 도는 중 `Esc` 는 취소).
   읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽지 못함 — w 로 상세` 와 첫
   경로를 보여 주고 **`w`** 를 누르면 모든 경로와 원인을 전체 목록으로 보여 줍니다(그릴

@@ -619,3 +619,51 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   `pane_viewer_draws_only_inside_its_own_pane`(렌더), `remote_pane_finds_the_current_drive_index`.
   기존 `net_pane_creates_and_deletes_a_folder_with_keys` 는 Ctrl-N/Ctrl-D 로 갱신,
   `remote_pane_views_a_file_with_f2` 는 서버 창 뷰어(`net.view`) 확인으로 갱신.
+
+## 36. C26 리뷰 수정 + Alt-P 비교(차이 화면)·원격 커서 이름 (2026-12-17)
+
+- **리뷰 #1 (GUI 편집기 조기 삭제)** — `main.rs::run_pending` 은 원격 편집(`edit_after`) 명령을
+  GUI 바로가기로 돌리지 않고 항상 끝날 때까지 기다린다(터미널을 넘기고 suspend 로 실행).
+  `finish_remote_edit` 는 바뀐 내용이 없을 때: GUI 명령(`fsutil::is_gui_command`)이면 창이 아직
+  열려 있을 수 있으므로 **수정본을 보존**하고 `GUI editor: … not uploaded automatically — edited
+  copy kept at <path>` 를 알린다. 터미널 편집기(nano 등)는 끝난 것이 확실하므로 그 편집의
+  임시 폴더만 지우고 `No changes` 를 알린다.
+- **리뷰 #2 (임시 폴더 공유·실패 수정본 덮임)** — `write_edit_temp` 가 편집마다
+  `/tmp/ndir-edit-<pid>-<nanos>/<이름>` 로 **독립된 폴더**를 만든다. 되올리기를 시작할 때
+  `EditAfter` 를 `App.edit_upload` 에 보관하고, `TaskMsg::Done` 에서 `finish_edit_upload` 가
+  성공(`Upload done: 1 uploaded … 0 failed`)일 때만 그 임시 폴더를 지운다. 실패하면 수정본을
+  보존하고 `Upload failed` 창에 경로와 복구 방법(로컬 창에서 Ctrl-C 로 되올리기 등)을 적는다.
+- **리뷰 #3 (목록 요청 번호 충돌)** — 요청 번호를 세션 전체 공통 `App.remote_req_id`
+  (`next_remote_req_id`)로 바꿨다. `RemotePaneState::begin_list(path, id)` 와
+  `remote_tree_pick_list` 이 같은 수열을 쓴다. 트리 창을 Esc 로 닫은 뒤의 일반 목록 요청은
+  항상 새 번호이므로 늦게 온 트리 응답이 일반 목록에 섞이지 않는다.
+- **원격 창 제목의 커서 이름** — `draw_net_pane` 제목을 `Network <server> — <path>  <cursor>`
+  로 바꿔 커서를 옮길 때마다 선택한 파일 이름이 창 윗줄에 보인다(경로가 길면 경로를 줄이고
+  이름은 남긴다).
+- **파일 비교 = 좌우 분할 차이 화면** — 새 모듈 `src/diff.rs`: 줄 단위 Myers diff(한도
+  MAX_D=400, 그 이상은 앞뒤 공통 부분만 남기고 가운데 한 묶음으로) → `DiffRow`(Same/Changed/
+  LeftOnly/RightOnly), `hunks`(바뀐 묶음 시작 행). `DiffState`(제목·행·hunks·top·cur_hunk)를
+  `Modal::FileDiff` 로 띄우고 `draw_filediff` 가 반으로 나눠 왼쪽(로컬)/오른쪽(원격)에 줄
+  번호와 내용을 그리고 바뀐 줄은 빨간 배경(Indexed 52), 지금 묶음은 주황(94), 한쪽에만 있는
+  줄은 빗금으로 그린다. `F3` 다음 차이, `F4` 이전 차이(화면 밖이면 스크롤), `Up/Down/PgUp/
+  PgDn/Home/End`, `Esc` 닫기. 바이너리 파일은 `Compare` 안내 창에 같음/다름만 보여 준다.
+  원격 파일은 `session.read_file` 로 읽어 `RemoteEvent::Read` 에서(`pending_diff`) 로컬 파일과
+  함께 차이를 계산한다. 폴더 비교의 1행 `compare_single_file` 은 없앴다.
+- **폴더 비교 색 구분** — `draw_compare` 의 상태별 색: `≠` LightYellow, `L` LightGreen,
+  `R` LightCyan, `+` Green, `-` Cyan, `!` LightRed — 표시 기호뿐 아니라 이름·크기 칸도 같은
+  색으로 칠하고 하단에 기호 설명을 붙인다.
+- **Ctrl-P → Alt-P** — 로컬/원격 창 모두 `Alt-P`. 네트워크 창이 열려 있으면 하단 액션 바에
+  `Alt-P Compare` 항목(`ActionHit::Compare`, 클릭도 동작)이 나타난다. 네트워크 창이 닫혀 있으면
+  Alt-P 가 로컬 비교를 시작한다: 파일이면 같은 폴더의 다른 파일 목록(`Modal::LocalFilePick`,
+  `draw_local_file_pick`), 폴더면 폴더 고르기 창(`ChooseDirMode::CompareFolder`, `Compare
+  Folder` 제목)에서 고른 두 로컬 폴더를 `compare_trees` 로 비교(`local_compare_folders`,
+  업로드 선택 없음).
+- 테스트: `remote_edit_keeps_the_copy_for_a_gui_editor`,
+  `remote_edit_failure_keeps_the_copy_and_later_edits_use_their_own_folder`,
+  `tree_pick_and_pane_list_share_one_request_number_sequence`,
+  `file_diff_navigates_between_hunks_with_f3_f4`,
+  `alt_p_without_the_network_window_compares_local_files_and_folders`,
+  `ui_dialogs::c26_ui_tests` 4개(`action_bar_shows_alt_p_compare_only_with_the_network_window`,
+  `net_pane_title_shows_the_cursor_file_name`, `file_diff_draws_both_sides_side_by_side`,
+  `folder_compare_uses_distinct_colors_for_size_and_newer`), `diff` 모듈 단위 시험 6개.
+  기존 시험들의 Ctrl-P → Alt-P 와 파일 비교 → 차이 화면 기대값 갱신.

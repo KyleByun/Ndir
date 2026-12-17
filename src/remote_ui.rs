@@ -810,7 +810,7 @@ mod tests {
         assert_eq!(win.drive_index(), 1);
     }
 
-    /// 반대쪽에서 고르는 비교(Ctrl-P) 상태 — 파일·폴더 종류 확인.
+    /// 반대쪽에서 고르는 비교(Alt-P) 상태 — 파일·폴더 종류 확인.
     #[test]
     fn compare_pick_expects_the_same_kind_on_the_other_pane() {
         let pick = ComparePick {
@@ -960,7 +960,6 @@ pub struct RemotePaneState {
     pub sort: SortKey,
     /// 내림차순이면 true.
     pub desc: bool,
-    pub next_id: u64,
     /// 연결·목록·작업 중이면 키 입력을 잠근다.
     pub busy: bool,
 }
@@ -993,7 +992,6 @@ impl RemotePaneState {
             read_pending: None,
             sort: SortKey::Name,
             desc: false,
-            next_id: 1,
             busy: true,
         }
     }
@@ -1195,10 +1193,8 @@ impl RemotePaneState {
             .collect()
     }
 
-    /// 목록 요청을 보낸다(번호를 올리고 기다린다).
-    pub fn begin_list(&mut self, path: &str) -> (u64, String) {
-        self.next_id += 1;
-        let id = self.next_id;
+    /// 목록 요청을 보낸다(번호는 세션 전체가 함께 쓰는 값을 받는다 — 응답 섞임 방지).
+    pub fn begin_list(&mut self, path: &str, id: u64) -> (u64, String) {
         let path = crate::ssh::normalize_remote(path);
         self.pending = Some((id, path.clone()));
         self.busy = true;
@@ -1624,7 +1620,6 @@ pub struct RemoteTreePickState {
     pub status: String,
     /// 목록 응답을 기다리는 요청(요청 번호, 노드 번호, 경로).
     pub pending: Option<(u64, usize, String)>,
-    pub next_id: u64,
 }
 
 impl RemoteTreePickState {
@@ -1636,7 +1631,6 @@ impl RemoteTreePickState {
             tree,
             status: String::new(),
             pending: None,
-            next_id: 1,
         }
     }
 
@@ -1707,7 +1701,7 @@ pub struct CompareUpload {
     pub remote_root: String,
 }
 
-/// Ctrl-P — 반대쪽 창에서 짝을 고르는 중인 상태.
+/// Alt-P — 반대쪽 창에서 짝을 고르는 중인 상태.
 #[derive(Clone, Debug)]
 pub struct ComparePick {
     /// 고를 항목의 종류(시작한 쪽이 폴더면 true).

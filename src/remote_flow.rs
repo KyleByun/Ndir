@@ -1,4 +1,4 @@
-//! 네트워크 창(Alt-N) 흐름 — 서버 연결 → 원격 파일 목록 → 양방향 복사 → Ctrl-P 비교.
+//! 네트워크 창(Alt-N) 흐름 — 서버 연결 → 원격 파일 목록 → 양방향 복사 → Alt-P 비교.
 //!
 //! 상태 기계는 `App` 의 필드(`net`, `net_conn`, `remote`, `compare_job`, `compare_pick`,
 //! `compare_ctx`)에 있고, 여기에는 그 전이를 다루는 메서드만 둔다(App 의 다른 모듈과 같은 방식).
@@ -11,7 +11,7 @@ use crate::remote_ui::{
     ServerAuthState, ServerPickState,
 };
 use crate::servers::{AuthKind, ServerDef};
-use crate::ssh::compare::{self, TreeEntry, UploadScope};
+use crate::ssh::compare::{self, UploadScope};
 use crate::ssh::connect::{Credentials, Secret, Target, DEFAULT_TIMEOUT_MS};
 use crate::ssh::session::{RemoteEvent, RemoteSession};
 use crate::ssh::transfer::{
@@ -282,10 +282,32 @@ impl App {
             }
             RemoteEvent::Read(result) => {
                 // 읽어 온 바이트를 — 편집 요청이면 임시 파일로 저장해 명령을 실행하고,
-                // 아니면(F2/Ctrl-V) 서버 창 영역의 내부 뷰어로 연다.
+                // 파일 비교(Alt-P)면 차이 화면을 열고, 아니면(F2/Ctrl-V) 서버 창 영역의
+                // 내부 뷰어로 연다.
                 let path = self.net.as_mut().and_then(|st| st.read_pending.take());
                 if let Some(st) = self.net.as_mut() {
                     st.busy = st.pending.is_some() || st.refresh_path.is_some();
+                }
+                if let Some(pdiff) = self.pending_diff.take() {
+                    match result {
+                        Ok(remote_bytes) => match std::fs::read(&pdiff.local_path) {
+                            Ok(local_bytes) => self.open_file_diff(
+                                &pdiff.local_name,
+                                &pdiff.remote_name,
+                                &local_bytes,
+                                &remote_bytes,
+                            ),
+                            Err(e) => {
+                                self.status = format!("{}: {e}", pdiff.local_path.display());
+                            }
+                        },
+                        Err(e) => {
+                            if let Some(st) = self.net.as_mut() {
+                                st.status = e.to_string();
+                            }
+                        }
+                    }
+                    return;
                 }
                 if let Some(edit) = self.pending_edit.take() {
                     match result {
@@ -302,6 +324,7 @@ impl App {
                                     temp_root,
                                     temp_file,
                                     orig_digest: digest,
+                                    command: cmd.clone(),
                                 });
                                 self.run_request = Some(crate::app::RunRequest {
                                     cmd,
@@ -482,6 +505,10 @@ impl App {
     }
 
     /// 명령 실행이 끝난 뒤 — 편집용 임시 파일이 바뀌었으면 서버의 원래 경로로 되올린다.
+    ///
+    /// 바뀌지 않았을 때: 터미널 편집기(nano 등)는 끝난 것이 확실하므로 그 편집의 임시
+    /// 폴더만 지운다. GUI 편집기는 명령이 먼저 끝나도 창이 아직 열려 있을 수 있으므로
+    /// (저장이 나중에 일어남) 수정본을 보존하고 자동 업로드를 하지 않는다고 알린다.
     pub fn finish_remote_edit(&mut self) {
         let Some(after) = self.edit_after.take() else {
             return;
@@ -490,8 +517,16 @@ impl App {
             .map(|b| content_digest(&b) != after.orig_digest)
             .unwrap_or(false);
         if !changed {
-            self.status = format!("No changes: {}", after.name);
-            let _ = std::fs::remove_dir_all(&after.temp_root);
+            if crate::fsutil::is_gui_command(&after.command, &self.cwd) {
+                self.status = format!(
+                    "GUI editor: {} not uploaded automatically — edited copy kept at {}",
+                    after.name,
+                    after.temp_file.display()
+                );
+            } else {
+                self.status = format!("No changes: {}", after.name);
+                let _ = std::fs::remove_dir_all(&after.temp_root);
+            }
             return;
         }
         let Some(auth) = self.remote_auth() else {
@@ -525,7 +560,34 @@ impl App {
         if let Some(pane) = self.net.as_mut() {
             pane.status = format!("Uploading {}…", after.name);
         }
+        // 성공이 확인될 때까지 수정본(임시 폴더)을 보관한다 — 결과는 작업 완료 때 처리.
+        self.edit_upload = Some(after);
         self.task = Some(spawn_upload(auth, plan));
+    }
+
+    /// 편집한 원격 파일의 되올리기 작업이 끝났을 때 — 성공이면 임시 파일을 지우고,
+    /// 실패면 수정본을 보존하고 경로·복구 방법을 알린다.
+    pub fn finish_edit_upload(&mut self, summary: &str) {
+        let Some(after) = self.edit_upload.take() else {
+            return;
+        };
+        let ok = summary.starts_with("Upload done")
+            && summary.contains("1 uploaded")
+            && summary.contains("0 failed");
+        if ok {
+            let _ = std::fs::remove_dir_all(&after.temp_root);
+            self.status = format!("Uploaded {} to {}", after.name, after.remote_dir);
+        } else {
+            let path = after.temp_file.display().to_string();
+            self.status = format!("Upload failed — edited copy kept at {path}");
+            self.open_message(
+                "Upload failed",
+                &format!(
+                    "Could not upload {} to {}.\nThe edited copy is kept at:\n{}\n\nCopy it back manually (Ctrl-C from the local pane) or fix the connection and edit again.",
+                    after.name, after.remote_dir, path
+                ),
+            );
+        }
     }
 
     /// 서버 창의 Shift+글자 — 지금은 Shift-D(드라이브 목록)와 Shift-F(폴더 트리 고르기)만.
@@ -566,6 +628,12 @@ impl App {
         self.modal = Modal::RemoteTreePick(pick);
     }
 
+    /// 원격 목록 요청 번호(네트워크 창·트리 창이 함께 쓰는 하나의 수열).
+    fn next_remote_req_id(&mut self) -> u64 {
+        self.remote_req_id += 1;
+        self.remote_req_id
+    }
+
     /// 트리 고르기 창의 노드 목록을 요청한다(응답은 `poll_remote` 가 그 창에 반영한다).
     pub fn remote_tree_pick_list(
         &mut self,
@@ -573,8 +641,7 @@ impl App {
         node: usize,
         path: &str,
     ) {
-        let id = pick.next_id;
-        pick.next_id += 1;
+        let id = self.next_remote_req_id();
         pick.pending = Some((id, node, path.to_string()));
         if let Some(session) = self.remote.as_ref() {
             session.list(id, path);
@@ -583,8 +650,12 @@ impl App {
 
     /// 원격 폴더 목록을 요청한다(결과는 `poll_remote` 가 채운다).
     pub fn remote_list(&mut self, path: &str) {
+        if self.net.is_none() {
+            return;
+        }
+        let id = self.next_remote_req_id();
         let Some(st) = self.net.as_mut() else { return };
-        let (id, path) = st.begin_list(path);
+        let (id, path) = st.begin_list(path, id);
         if let Some(session) = self.remote.as_ref() {
             session.list(id, &path);
         }
@@ -793,7 +864,7 @@ impl App {
         ));
     }
 
-    /// Ctrl-P — 지금 포커스가 있는 쪽의 선택 항목과 짝을 **반대쪽에서 고르게** 한다.
+    /// Alt-P — 지금 포커스가 있는 쪽의 선택 항목과 짝을 **반대쪽에서 고르게** 한다.
     ///
     /// 고르기를 시작하는 순간 진행 중이던 비교는 취소·폐기한다 — 반대쪽 항목을 고르는 동안
     /// 이전 비교 결과 창이 끼어들어 선택을 방해하지 않게.
@@ -894,12 +965,11 @@ impl App {
             self.begin_compare_folders(e.path.clone(), normalize_remote(&pick.source_path));
         } else {
             let Some(r) = remote else { return };
-            self.finish_compare_files(
+            self.begin_compare_files(
                 e.name.clone(),
                 e.path.clone(),
                 r.name.clone(),
-                r.size,
-                r.mtime,
+                pick.source_path.clone(),
             );
         }
     }
@@ -931,12 +1001,11 @@ impl App {
             let local_dir = PathBuf::from(&pick.source_path);
             self.begin_compare_folders(local_dir, remote_path);
         } else {
-            self.finish_compare_files(
+            self.begin_compare_files(
                 pick.source_name.clone(),
                 PathBuf::from(&pick.source_path),
                 name,
-                e.size,
-                e.mtime,
+                remote_path,
             );
         }
     }
@@ -969,17 +1038,17 @@ impl App {
         self.compare_job = Some(spawn_compare(auth, local_dir, remote_dir, None));
     }
 
-    /// 파일과 파일을 비교한다(결과 창은 보기 전용).
+    /// 파일과 파일을 비교한다 — 좌우 분할 차이 화면으로 연다.
     ///
-    /// 폴더 비교가 아직 돌고 있으면 먼저 취소한다 — 늦게 도착한 폴더 비교 결과가 이 창을
-    /// 덮어쓰지 않게.
-    fn finish_compare_files(
+    /// 로컬 파일은 바로 읽을 수 있지만 원격 파일은 세션에 읽기를 요청한 뒤
+    /// (`RemoteEvent::Read`) 차이를 계산해 창을 연다. 진행 중이던 폴더 비교는 먼저
+    /// 취소해 늦게 도착한 결과가 이 창을 덮지 않게 한다.
+    fn begin_compare_files(
         &mut self,
         local_name: String,
         local_path: PathBuf,
         remote_name: String,
-        remote_size: u64,
-        remote_mtime: Option<u64>,
+        remote_path: String,
     ) {
         self.cancel_compare_job();
         let md = match std::fs::metadata(&local_path) {
@@ -989,30 +1058,157 @@ impl App {
                 return;
             }
         };
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
-        let local = TreeEntry {
-            rel: local_name.clone(),
-            size: md.len(),
-            mtime,
-            is_dir: false,
+        if md.len() > crate::viewer::VIEW_LIMIT {
+            self.status = format!("{}: file too large ({} bytes)", local_name, md.len());
+            return;
+        }
+        let Some(_) = self.remote.as_ref() else {
+            self.status = "Not connected".to_string();
+            return;
         };
-        let remote = TreeEntry {
-            rel: remote_name.clone(),
-            size: remote_size,
-            mtime: remote_mtime,
-            is_dir: false,
+        let remote_path = normalize_remote(&remote_path);
+        self.pending_diff = Some(PendingDiff {
+            local_name,
+            local_path,
+            remote_name: remote_name.clone(),
+        });
+        if let Some(pane) = self.net.as_mut() {
+            pane.read_pending = Some(remote_path.clone());
+            pane.status = format!("Reading {}…", remote_name);
+            pane.busy = true;
+        }
+        if let Some(session) = self.remote.as_ref() {
+            session.read_file(&remote_path);
+        }
+    }
+
+    /// Alt-P — 비교. 네트워크 창이 열려 있으면 반대쪽 선택과, 닫혀 있으면 로컬의 다른 항목과.
+    pub fn start_compare(&mut self) {
+        if self.net.is_some() {
+            self.start_compare_pick();
+        } else {
+            self.start_local_compare_pick();
+        }
+    }
+
+    /// Alt-P (네트워크 창 닫힘) — 선택 항목을 다른 로컬 파일/폴더와 비교한다.
+    pub fn start_local_compare_pick(&mut self) {
+        let Some(e) = self.current_entry().cloned() else {
+            self.status = "Select an item to compare".to_string();
+            return;
         };
-        let result = compare::compare_single_file(local, remote);
+        if e.is_parent {
+            self.status = "Select an item to compare".to_string();
+            return;
+        }
+        if e.is_dir {
+            // 폴더 — 폴더 고르기 창으로 비교할 다른 폴더를 고른다.
+            self.modal = Modal::ChooseDir(self.new_choose_dir(
+                crate::app::ChooseDirMode::CompareFolder {
+                    source: e.path.clone(),
+                },
+                Vec::new(),
+                None,
+            ));
+            self.return_modal = None;
+            return;
+        }
+        // 파일 — 같은 폴더의 다른 파일 목록에서 고른다.
+        let items: Vec<(String, PathBuf, u64)> = self
+            .view
+            .iter()
+            .filter_map(|&i| {
+                let ent = &self.all[i];
+                if ent.is_parent || ent.is_dir || ent.path == e.path {
+                    return None;
+                }
+                Some((ent.name.clone(), ent.path.clone(), ent.size))
+            })
+            .collect();
+        if items.is_empty() {
+            self.status = "No other files to compare".to_string();
+            return;
+        }
+        self.modal = Modal::LocalFilePick(crate::app::LocalFilePickState {
+            source_name: e.name.clone(),
+            source_path: e.path.clone(),
+            items,
+            sel: 0,
+        });
+    }
+
+    /// 두 파일 내용으로 차이 화면을 연다(바이너리 파일은 안내만 한다).
+    pub fn open_file_diff(&mut self, left_name: &str, right_name: &str, left: &[u8], right: &[u8]) {
+        if left.contains(&0) || right.contains(&0) {
+            let msg = if left == right {
+                format!(
+                    "{left_name} ↔ {right_name}\nBinary files are identical ({} bytes)",
+                    left.len()
+                )
+            } else {
+                format!(
+                    "{left_name} ↔ {right_name}\nBinary files differ ({} vs {} bytes)",
+                    left.len(),
+                    right.len()
+                )
+            };
+            self.open_message("Compare", &msg);
+            return;
+        }
+        let l = String::from_utf8_lossy(left);
+        let r = String::from_utf8_lossy(right);
+        self.status.clear();
+        self.modal = Modal::FileDiff(crate::diff::DiffState::new(left_name, right_name, &l, &r));
+    }
+
+    /// Alt-P (네트워크 창 닫힘) — 로컬 파일 두 개를 차이 화면으로 비교한다.
+    pub fn begin_local_file_diff(&mut self, left: &std::path::Path, right: &std::path::Path) {
+        let read = |p: &std::path::Path| -> Result<Vec<u8>, String> {
+            let md = std::fs::metadata(p).map_err(|e| e.to_string())?;
+            if md.len() > crate::viewer::VIEW_LIMIT {
+                return Err(format!("file too large ({} bytes)", md.len()));
+            }
+            std::fs::read(p).map_err(|e| e.to_string())
+        };
+        let name = |p: &std::path::Path| -> String {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        let (left_name, right_name) = (name(left), name(right));
+        let (lb, rb) = match (read(left), read(right)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) => {
+                self.status = format!("{left_name}: {e}");
+                return;
+            }
+            (_, Err(e)) => {
+                self.status = format!("{right_name}: {e}");
+                return;
+            }
+        };
+        self.open_file_diff(&left_name, &right_name, &lb, &rb);
+    }
+
+    /// Alt-P (네트워크 창 닫힘) — 로컬 폴더 두 개를 비교한다(업로드 없음).
+    pub fn local_compare_folders(&mut self, left: PathBuf, right: PathBuf) {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (le, lw) = compare::walk_local(&left, &cancel);
+        let (re, rw) = compare::walk_local(&right, &cancel);
+        let mut result = compare::compare_trees(&le, &re);
+        result.warnings.extend(lw);
+        result.warnings.extend(rw);
+        let title = format!(
+            "Compare {} ↔ {}",
+            crate::fsutil::short_path(&left),
+            crate::fsutil::short_path(&right)
+        );
         self.status.clear();
         self.modal = Modal::Compare(CompareState {
             result,
             sel: 0,
             choose_scope: false,
-            title: format!("Compare {local_name} ↔ {remote_name}"),
+            title,
             upload: None,
         });
     }
@@ -1248,6 +1444,14 @@ impl App {
     }
 }
 
+/// Alt-P 파일 비교로 원격 파일 내용을 읽어 오는 중이면 그 정보.
+#[derive(Clone, Debug)]
+pub struct PendingDiff {
+    pub local_name: String,
+    pub local_path: PathBuf,
+    pub remote_name: String,
+}
+
 /// 서버 창 hotkey 로 원격 파일을 편집할 때의 진행 상태 — 받아 온 뒤 임시 파일로 실행한다.
 #[derive(Clone, Debug)]
 pub struct PendingEdit {
@@ -1268,11 +1472,20 @@ pub struct EditAfter {
     pub temp_file: PathBuf,
     /// 받은 직후 내용의 요약값 — 바뀌었는지 판단한다.
     pub orig_digest: u64,
+    /// 실제로 실행한 명령(임시 경로로 확장한 것) — GUI 편집기인지 판단한다.
+    pub command: String,
 }
 
-/// 편집용 임시 파일을 만든다 — 임시 폴더(실행마다 하나) 아래에 원래 이름으로 쓴다.
+/// 편집용 임시 파일을 만든다 — 편집마다 **따로** 만든 임시 폴더에 원래 이름으로 쓴다.
+///
+/// 폴더를 편집마다 새로 만들어, 실패해 보존한 수정본이 다음 편집이나 다른 파일의 정리에
+/// 덮이거나 지워지지 않게 한다.
 fn write_edit_temp(edit: &PendingEdit, bytes: &[u8]) -> std::io::Result<(PathBuf, PathBuf, u64)> {
-    let root = std::env::temp_dir().join(format!("ndir-edit-{}", std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("ndir-edit-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&root)?;
     let file = root.join(&edit.name);
     std::fs::write(&file, bytes)?;

@@ -659,30 +659,6 @@ pub fn compare_trees(local: &[TreeEntry], remote: &[TreeEntry]) -> CompareResult
     result
 }
 
-/// 파일 하나와 파일 하나를 비교한다(Ctrl-P 파일 비교). 표시용 `rel` 은 두 이름을 잇는다.
-pub fn compare_single_file(local: TreeEntry, remote: TreeEntry) -> CompareResult {
-    let state = classify(Some(&local), Some(&remote));
-    let mut result = CompareResult::default();
-    match state {
-        CompareState::Same => result.same += 1,
-        CompareState::RemoteOnly => result.remote_only += 1,
-        s if s.is_change() => result.changed += 1,
-        _ => {}
-    }
-    let rel = if local.rel == remote.rel {
-        local.rel.clone()
-    } else {
-        format!("{}  ↔  {}", local.rel, remote.rel)
-    };
-    result.rows.push(CompareRow {
-        rel,
-        state,
-        local: Some(local),
-        remote: Some(remote),
-    });
-    result
-}
-
 /// 한 항목의 상태 판정.
 fn classify(local: Option<&TreeEntry>, remote: Option<&TreeEntry>) -> CompareState {
     match (local, remote) {

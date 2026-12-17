@@ -758,12 +758,17 @@ fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     } else {
         "Hidden"
     };
-    let hints: [(ActionHit, &str, &str); 4] = [
+    // 네트워크 창이 열려 있으면 하단 바에 `Alt-P Compare` 를 더한다(두 창을 오가며 비교).
+    let mut hints: Vec<(ActionHit, &str, &str)> = Vec::new();
+    if app.net.is_some() {
+        hints.push((ActionHit::Compare, "Alt-P", "Compare"));
+    }
+    hints.extend([
         (ActionHit::Hidden, ".", hidden_label),
         (ActionHit::Mcd, "F10", "NCD"),
         (ActionHit::Qcd, qcd.0, qcd.1),
         (ActionHit::Menu, menu.0, menu.1),
-    ];
+    ]);
     let hint_text = hints
         .iter()
         .map(|(_, key, label)| format!(" {key} {label} "))

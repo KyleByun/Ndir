@@ -1262,7 +1262,7 @@ fn remote_folder_selection_downloads_the_whole_folder() {
     std::fs::remove_dir_all(&local).ok();
 }
 
-/// Ctrl-P: 파일을 고르고 누르면 반대쪽에서 파일을 고르게 하고, 두 파일을 비교한다.
+/// Alt-P: 파일을 고르고 누르면 반대쪽에서 파일을 고르게 하고, 두 파일을 차이 화면으로 비교한다.
 #[test]
 fn ctrl_p_compares_two_files_after_picking_the_other_side() {
     let Some(sshd) = TestSshd::start() else {
@@ -1280,7 +1280,7 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
     wait_for(&mut app, |a| a.net.is_some(), "network window");
     wait_for(&mut app, net_ready, "root listing");
 
-    // 로컬 목록(Tab)에서 a.txt 를 고르고 Ctrl-P → 원격 창이 고르기 모드로 바뀐다.
+    // 로컬 목록(Tab)에서 a.txt 를 고르고 Alt-P → 원격 창이 고르기 모드로 바뀐다.
     press(
         &mut app,
         crossterm::event::KeyCode::Tab,
@@ -1290,7 +1290,7 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
     press(
         &mut app,
         crossterm::event::KeyCode::Char('p'),
-        crossterm::event::KeyModifiers::CONTROL,
+        crossterm::event::KeyModifiers::ALT,
     );
     let pick = app.compare_pick.clone().expect("고르기 모드");
     assert!(pick.from_local && !pick.want_dir);
@@ -1318,7 +1318,7 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
         net_status(&app)
     );
 
-    // b.txt 를 고르고 Enter → 두 파일 비교 창.
+    // b.txt 를 고르고 Enter → 두 파일을 좌우 분할 차이 화면으로 비교한다.
     select_remote(&mut app, "b.txt");
     press(
         &mut app,
@@ -1326,15 +1326,23 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
         crossterm::event::KeyModifiers::NONE,
     );
     assert!(app.compare_pick.is_none());
-    let (state, title) = match &app.modal {
-        Modal::Compare(st) => (st.result.rows[0].state, st.title.clone()),
-        other => panic!("비교 창이 떠야 한다: {}", modal_name(other)),
-    };
-    assert_eq!(state, crate::ssh::compare::CompareState::SizeDiffers);
-    assert!(
-        title.contains("a.txt") && title.contains("b.txt"),
-        "제목: {title}"
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::FileDiff(_)),
+        "file diff",
     );
+    let (left, right, hunks, rows) = match &app.modal {
+        Modal::FileDiff(st) => (
+            st.left_title.clone(),
+            st.right_title.clone(),
+            st.diff.hunks.len(),
+            st.diff.rows.len(),
+        ),
+        _ => unreachable!(),
+    };
+    assert_eq!((left.as_str(), right.as_str()), ("a.txt", "b.txt"));
+    assert_eq!(hunks, 1, "한 줄이 다르다");
+    assert_eq!(rows, 1, "한 줄짜리 파일 두 개");
     // Esc 로 닫고 다시 Enter — 고르기 모드가 아니라 창이 유지된다(복사가 다시 시작되지 않는다).
     press(
         &mut app,
@@ -1350,11 +1358,11 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
     press(
         &mut app,
         crossterm::event::KeyCode::Char('p'),
-        crossterm::event::KeyModifiers::CONTROL,
+        crossterm::event::KeyModifiers::ALT,
     );
     assert!(
         app.compare_pick.is_some(),
-        "Ctrl-P 는 다시 고르기 모드로 들어간다"
+        "Alt-P 는 다시 고르기 모드로 들어간다"
     );
     press(
         &mut app,
@@ -1366,7 +1374,7 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
     std::fs::remove_dir_all(&local).ok();
 }
 
-/// Ctrl-P: 폴더에서 누르면 반대쪽에서도 폴더를 고르게 하고, 두 폴더를 비교한다(올리기 선택 포함).
+/// Alt-P: 폴더에서 누르면 반대쪽에서도 폴더를 고르게 하고, 두 폴더를 비교한다(올리기 선택 포함).
 #[test]
 fn ctrl_p_compares_two_folders_after_picking_the_other_side() {
     let Some(sshd) = TestSshd::start() else {
@@ -1387,12 +1395,12 @@ fn ctrl_p_compares_two_folders_after_picking_the_other_side() {
     wait_for(&mut app, |a| a.net.is_some(), "network window");
     wait_for(&mut app, net_ready, "root listing");
 
-    // 원격 창에서 rproj 를 고르고 Ctrl-P → 로컬 목록에서 폴더를 고르게 한다.
+    // 원격 창에서 rproj 를 고르고 Alt-P → 로컬 목록에서 폴더를 고르게 한다.
     select_remote(&mut app, "rproj");
     press(
         &mut app,
         crossterm::event::KeyCode::Char('p'),
-        crossterm::event::KeyModifiers::CONTROL,
+        crossterm::event::KeyModifiers::ALT,
     );
     let pick = app.compare_pick.clone().expect("고르기 모드");
     assert!(!pick.from_local && pick.want_dir);
@@ -1596,7 +1604,7 @@ fn upload_refreshes_the_remote_list() {
     std::fs::remove_dir_all(&local).ok();
 }
 
-/// 폴더 비교가 도는 중 새 파일 비교(Ctrl-P)를 시작하면 이전 비교가 취소되고,
+/// 폴더 비교가 도는 중 새 파일 비교(Alt-P)를 시작하면 이전 비교가 취소되고,
 /// 늦게 도착한 결과가 새 비교 창을 덮지 않는다.
 #[test]
 fn new_file_compare_cancels_a_running_folder_compare() {
@@ -1647,12 +1655,12 @@ fn new_file_compare_cancels_a_running_folder_compare() {
         title: "Compare folder".to_string(),
     });
 
-    // 원격 창에서 a.txt 를 고르고 Ctrl-P → 로컬에서 a.txt 를 고르고 Enter.
+    // 원격 창에서 a.txt 를 고르고 Alt-P → 로컬에서 a.txt 를 고르고 Enter.
     select_remote(&mut app, "a.txt");
     press(
         &mut app,
         crossterm::event::KeyCode::Char('p'),
-        crossterm::event::KeyModifiers::CONTROL,
+        crossterm::event::KeyModifiers::ALT,
     );
     assert!(app.compare_pick.is_some(), "고르기 모드");
     assert!(!app.net_focus, "고르는 쪽(로컬)으로 포커스");
@@ -1670,35 +1678,31 @@ fn new_file_compare_cancels_a_running_folder_compare() {
     );
     assert!(app.compare_job.is_none(), "이전 비교 작업을 버린다");
     assert!(app.compare_ctx.is_none());
-    let title = match &app.modal {
-        Modal::Compare(st) => {
-            assert!(!st.choose_scope, "파일 비교는 보기 전용");
-            st.title.clone()
-        }
-        other => panic!("파일 비교 창이어야 한다: {}", modal_name(other)),
-    };
-    assert!(title.contains("a.txt"), "제목: {title}");
+    // 이 시험에는 원격 세션이 없으므로 차이 화면을 열지 않고 안내만 한다.
+    assert!(
+        matches!(app.modal, Modal::None),
+        "세션이 없으면 창을 열지 않는다: {}",
+        modal_name(&app.modal)
+    );
+    assert!(app.status.contains("Not connected"), "{}", app.status);
 
-    // 이전 폴더 비교 결과가 늦게 도착해도 새 창을 덮지 않는다.
+    // 이전 폴더 비교 결과가 늦게 도착해도 창이 열리지 않는다.
     let stale = crate::ssh::compare::CompareResult {
         changed: 5,
         ..Default::default()
     };
     let _ = tx.send(Ok(stale));
     assert!(!app.poll_compare(), "버린 작업의 결과는 무시한다");
-    match &app.modal {
-        Modal::Compare(st) => {
-            assert_eq!(st.title, title);
-            assert!(!st.choose_scope, "폴더 비교 결과로 바뀌지 않는다");
-            assert_eq!(st.result.rows.len(), 1, "파일 비교 한 행");
-        }
-        other => panic!("파일 비교 창이 유지돼야 한다: {}", modal_name(other)),
-    }
+    assert!(
+        matches!(app.modal, Modal::None),
+        "폴더 비교 결과로 창이 열리지 않는다: {}",
+        modal_name(&app.modal)
+    );
     drop(app);
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Ctrl-P 로 짝을 고르기 시작하는 순간 이전 폴더 비교를 취소한다 —
+/// Alt-P 로 짝을 고르기 시작하는 순간 이전 폴더 비교를 취소한다 —
 /// 반대쪽 항목을 아직 고르는 중에 이전 결과가 와도 비교 창이 열리지 않는다.
 #[test]
 fn ctrl_p_pick_cancels_the_running_compare_immediately() {
@@ -1753,12 +1757,12 @@ fn ctrl_p_pick_cancels_the_running_compare_immediately() {
         p.status = "Comparing…".to_string();
     }
 
-    // 로컬 a.txt 에서 Ctrl-P — 고르기 시작과 동시에 이전 비교가 취소된다.
+    // 로컬 a.txt 에서 Alt-P — 고르기 시작과 동시에 이전 비교가 취소된다.
     select(&mut app, "a.txt");
     press(
         &mut app,
         crossterm::event::KeyCode::Char('p'),
-        crossterm::event::KeyModifiers::CONTROL,
+        crossterm::event::KeyModifiers::ALT,
     );
     assert!(app.compare_pick.is_some(), "고르기 모드");
     assert!(
@@ -1784,7 +1788,8 @@ fn ctrl_p_pick_cancels_the_running_compare_immediately() {
     let pick = app.compare_pick.clone().expect("고르기 모드 유지");
     assert!(pick.from_local && !pick.want_dir);
 
-    // 그대로 반대쪽(원격)에서 a.txt 를 고르고 Enter 하면 파일 비교 창이 뜬다.
+    // 그대로 반대쪽(원격)에서 a.txt 를 고르고 Enter — 세션이 없으면 안내만 하고 창은
+    // 열지 않는다(실제 차이 화면은 sshd 시험에서 확인한다).
     select_remote(&mut app, "a.txt");
     press(
         &mut app,
@@ -1792,18 +1797,17 @@ fn ctrl_p_pick_cancels_the_running_compare_immediately() {
         crossterm::event::KeyModifiers::NONE,
     );
     assert!(app.compare_pick.is_none());
-    match &app.modal {
-        Modal::Compare(st) => {
-            assert!(!st.choose_scope, "파일 비교는 보기 전용");
-            assert_eq!(st.result.rows.len(), 1);
-        }
-        other => panic!("파일 비교 창이어야 한다: {}", modal_name(other)),
-    }
+    assert!(
+        matches!(app.modal, Modal::None),
+        "세션이 없으면 창을 열지 않는다: {}",
+        modal_name(&app.modal)
+    );
+    assert!(app.status.contains("Not connected"), "{}", app.status);
     drop(app);
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// 원격 창의 폴더 작업(F7 등)이 응답을 기다리는 동안 Ctrl-P 와 고르기 취소(Esc)를 해도
+/// 원격 창의 폴더 작업(F7 등)이 응답을 기다리는 동안 Alt-P 와 고르기 취소(Esc)를 해도
 /// 그 작업의 잠금(busy)은 그대로 유지된다 — 비교 취소는 비교가 소유한 잠금만 푼다.
 #[test]
 fn ctrl_p_during_a_pending_remote_op_keeps_its_busy_lock() {
@@ -1842,12 +1846,12 @@ fn ctrl_p_during_a_pending_remote_op_keeps_its_busy_lock() {
     app.net = Some(st);
     app.net_focus = true;
 
-    // 원격 창에서 Ctrl-P — 고르기 시작이 이전 비교를 취소하지만 이 작업 잠금은 유지.
+    // 원격 창에서 Alt-P — 고르기 시작이 이전 비교를 취소하지만 이 작업 잠금은 유지.
     select_remote(&mut app, "a.txt");
     press(
         &mut app,
         crossterm::event::KeyCode::Char('p'),
-        crossterm::event::KeyModifiers::CONTROL,
+        crossterm::event::KeyModifiers::ALT,
     );
     assert!(app.compare_pick.is_some(), "고르기 모드로 들어간다");
     assert!(
@@ -3254,6 +3258,455 @@ fn server_pane_empty_hotkey_prompts_for_a_command() {
         other => panic!("명령 입력창이 열려야 한다: {}", modal_name(other)),
     }
     assert!(app.status.contains("F5 has no command"), "{}", app.status);
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// GUI 편집기(완료를 확인할 수 없는 명령)로 편집하면 수정본을 보존하고 자동 업로드를
+/// 하지 않는다고 알린다 — 예전에는 명령이 바로 끝나 임시 파일을 지워 버렸다.
+#[test]
+fn remote_edit_keeps_the_copy_for_a_gui_editor() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_editgui_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(sshd.dir.join("note.txt"), b"original").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.cfg.hotkeys[2] = "xdg-open %f".to_string();
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    select_remote(&mut app, "note.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(3),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, |a| a.run_request.is_some(), "edit request");
+    let _req = app.run_request.take().expect("명령 요청");
+    let temp_file = app
+        .edit_after
+        .as_ref()
+        .expect("편집 대기 상태")
+        .temp_file
+        .clone();
+    assert!(temp_file.is_file(), "임시 파일이 만들어진다");
+    // GUI 명령은 편집기가 창을 열어 둔 채 명령만 먼저 끝난다 — 변경이 없다고 임시 파일을
+    // 지우면 안 된다.
+    app.finish_remote_edit();
+    assert!(
+        temp_file.is_file(),
+        "GUI 편집기에서는 수정본을 보존한다: {}",
+        temp_file.display()
+    );
+    assert!(
+        app.status.contains("GUI editor") && app.status.contains("kept at"),
+        "안내: {}",
+        app.status
+    );
+    assert!(app.task.is_none(), "자동 업로드를 시작하지 않는다");
+    let _ = std::fs::remove_dir_all(temp_file.parent().unwrap());
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 되올리기에 실패하면 수정본을 보존하고 경로를 알린다 — 다음 편집은 자기만의 임시 폴더를
+/// 쓰고, 다른 파일을 변경 없이 닫아도 보존한 수정본이 지워지지 않는다.
+#[cfg(unix)]
+#[test]
+fn remote_edit_failure_keeps_the_copy_and_later_edits_use_their_own_folder() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_editfail_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(sshd.dir.join("a.txt"), b"a original").unwrap();
+    std::fs::write(sshd.dir.join("b.txt"), b"b original").unwrap();
+    // 원격 폴더를 읽기 전용으로 만들어 되올리기가 실패하게 한다.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sshd.dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let mut app = setup(&sshd, &local);
+    app.cfg.hotkeys[2] = "printf edited > %f".to_string();
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // 1) a.txt 편집 → 되올리기 실패 → 수정본 보존 + 경로 안내.
+    select_remote(&mut app, "a.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(3),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, |a| a.run_request.is_some(), "edit request a");
+    let req = app.run_request.take().expect("명령 요청 a");
+    assert!(std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&req.cmd)
+        .status()
+        .unwrap()
+        .success());
+    let first_temp = app.edit_after.as_ref().unwrap().temp_file.clone();
+    app.finish_remote_edit();
+    assert!(app.task.is_some(), "되올리기를 시작한다");
+    wait_task(&mut app);
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::Message(_)),
+        "upload failed report",
+    );
+    assert!(
+        app.status.contains("kept at") && app.status.contains(&first_temp.display().to_string()),
+        "실패 안내: {}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read(&first_temp).unwrap(),
+        b"edited",
+        "실패한 수정본이 보존된다"
+    );
+
+    // 2) 같은 이름 a.txt 를 다시 편집해도 첫 수정본이 덮이지 않는다(편집마다 다른 폴더).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, net_ready, "refresh after failed upload");
+    app.cfg.hotkeys[2] = "true %f".to_string();
+    select_remote(&mut app, "a.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(3),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, |a| a.run_request.is_some(), "edit request a2");
+    let req = app.run_request.take().expect("명령 요청 a2");
+    assert!(std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&req.cmd)
+        .status()
+        .unwrap()
+        .success());
+    let second_temp = app.edit_after.as_ref().unwrap().temp_file.clone();
+    assert_ne!(first_temp, second_temp, "편집마다 독립된 임시 위치");
+    assert_eq!(
+        std::fs::read(&first_temp).unwrap(),
+        b"edited",
+        "같은 이름을 다시 열어도 첫 수정본이 덮이지 않는다"
+    );
+    // 바꾸지 않고 닫는다 → 이 편집의 임시 파일만 지워진다.
+    app.finish_remote_edit();
+    assert!(app.status.contains("No changes"), "{}", app.status);
+    assert!(!second_temp.exists(), "그 편집의 임시 파일은 정리된다");
+    assert!(
+        first_temp.is_file(),
+        "보존한 실패 수정본은 다른 편집의 정리로 지워지지 않는다"
+    );
+
+    // 3) 다른 파일 b.txt 를 변경 없이 닫아도 보존한 수정본은 그대로다.
+    select_remote(&mut app, "b.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(3),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, |a| a.run_request.is_some(), "edit request b");
+    let req = app.run_request.take().expect("명령 요청 b");
+    assert!(std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&req.cmd)
+        .status()
+        .unwrap()
+        .success());
+    let third_temp = app.edit_after.as_ref().unwrap().temp_file.clone();
+    app.finish_remote_edit();
+    assert!(app.status.contains("No changes"), "{}", app.status);
+    assert!(!third_temp.exists(), "b.txt 편집의 임시 파일만 정리");
+    assert!(
+        first_temp.is_file(),
+        "다른 파일을 닫아도 보존한 수정본은 남는다"
+    );
+    let _ = std::fs::remove_dir_all(first_temp.parent().unwrap());
+    let _ = std::fs::remove_dir_all(third_temp.parent().unwrap());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sshd.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 목록 요청 번호는 세션 전체가 함께 쓴다 — 트리 창을 닫은 뒤의 일반 목록 갱신이 트리
+/// 요청과 같은 번호를 쓰지 않아, 늦게 온 트리 응답이 일반 목록에 섞이지 않는다.
+#[test]
+fn tree_pick_and_pane_list_share_one_request_number_sequence() {
+    use crate::ssh::session::RemoteEvent;
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_reqid_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::create_dir_all(sshd.dir.join("realdir")).unwrap();
+    std::fs::write(sshd.dir.join("real.txt"), b"x").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // Shift-F — 트리 창이 목록을 요청한다(아직 응답 전).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('F'),
+        crossterm::event::KeyModifiers::SHIFT,
+    );
+    let tree_id = match &app.modal {
+        Modal::RemoteTreePick(st) => st.pending.as_ref().expect("트리 목록 요청").0,
+        other => panic!("트리 창이어야 한다: {}", modal_name(other)),
+    };
+    // 응답이 오기 전에 Esc 로 닫고, 곧바로 일반 목록을 다시 요청한다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None), "트리를 닫았다");
+    let path = app.net.as_ref().unwrap().path.clone();
+    app.remote_list(&path);
+    let pane_id = app
+        .net
+        .as_ref()
+        .unwrap()
+        .pending
+        .as_ref()
+        .expect("일반 목록 요청")
+        .0;
+    assert_ne!(
+        pane_id, tree_id,
+        "트리 요청과 일반 목록 요청이 같은 번호를 쓰면 응답이 섞인다"
+    );
+
+    // 세션 이벤트를 직접 주입한다(늦게 온 트리 응답 → 무시, 일반 응답 → 반영).
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.remote.as_mut().unwrap().rx = rx;
+    let _ = tx.send(RemoteEvent::Listed {
+        id: tree_id,
+        result: Ok(vec![crate::ssh::sftp::RemoteEntry {
+            name: "tree_only_dir".into(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            mtime: None,
+        }]),
+    });
+    app.poll_remote();
+    {
+        let st = app.net.as_ref().unwrap();
+        assert!(
+            !st.entries.iter().any(|e| e.name == "tree_only_dir"),
+            "늦게 온 트리 응답은 일반 목록에 반영되지 않는다: {:?}",
+            st.entries
+        );
+        assert!(
+            st.pending.is_some(),
+            "일반 목록 요청은 아직 응답을 기다린다"
+        );
+        assert!(st.busy, "잠금 유지");
+    }
+    let _ = tx.send(RemoteEvent::Listed {
+        id: pane_id,
+        result: Ok(vec![crate::ssh::sftp::RemoteEntry {
+            name: "real.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 1,
+            mtime: None,
+        }]),
+    });
+    app.poll_remote();
+    {
+        let st = app.net.as_ref().unwrap();
+        assert!(
+            st.entries.iter().any(|e| e.name == "real.txt"),
+            "일반 목록 응답이 반영된다: {:?}",
+            st.entries
+        );
+        assert!(!st.busy, "응답 뒤 잠금 해제");
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 파일 비교(차이 화면): F3 다음 차이, F4 이전 차이로 옮겨 다니고 Esc 로 닫는다.
+#[test]
+fn file_diff_navigates_between_hunks_with_f3_f4() {
+    let local = std::env::temp_dir().join(format!("ndir_diffnav_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.txt"), b"1\n2\n3\n4\n5\n").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(local.clone()));
+    app.refresh();
+    app.modal = Modal::FileDiff(crate::diff::DiffState::new(
+        "a.txt",
+        "b.txt",
+        "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+        "alpha\nBETA\ngamma\ndelta\nEPSILON\n",
+    ));
+    app.hits.diff_h = 10;
+    assert!(
+        matches!(app.modal, Modal::FileDiff(_)),
+        "차이 화면이 열려 있다"
+    );
+    // 처음엔 첫 묶음(0). F3 → 다음 묶음.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(3),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::FileDiff(st) => assert_eq!(st.cur_hunk, 1, "F3 는 다음 차이로"),
+        other => panic!("차이 화면이어야 한다: {}", modal_name(other)),
+    }
+    // F4 → 이전 묶음.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(4),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::FileDiff(st) => assert_eq!(st.cur_hunk, 0, "F4 는 이전 차이로"),
+        other => panic!("차이 화면이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        matches!(app.modal, Modal::None),
+        "Esc 는 차이 화면을 닫는다"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 네트워크 창이 닫혀 있을 때 Alt-P — 파일이면 다른 파일 선택 창, 폴더면 폴더 고르기 창.
+/// 고르면 로컬 파일/폴더끼리 비교한다(업로드 선택 없음).
+#[test]
+fn alt_p_without_the_network_window_compares_local_files_and_folders() {
+    let local = std::env::temp_dir().join(format!("ndir_altplocal_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(local.join("dirA")).unwrap();
+    std::fs::create_dir_all(local.join("dirB")).unwrap();
+    std::fs::write(local.join("a.txt"), b"a1\na2\n").unwrap();
+    std::fs::write(local.join("b.txt"), b"b1\nb2\n").unwrap();
+    std::fs::write(local.join("dirA/x.txt"), b"x").unwrap();
+    std::fs::write(local.join("dirB/x.txt"), b"xx").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(local.clone()));
+    app.refresh();
+
+    // 파일 a.txt 에서 Alt-P → 비교할 다른 파일 목록 창(a.txt 자신은 빠진다).
+    select(&mut app, "a.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    match &app.modal {
+        Modal::LocalFilePick(st) => {
+            assert_eq!(st.source_name, "a.txt");
+            assert!(
+                st.items.iter().all(|(n, _, _)| n != "a.txt"),
+                "자기 자신은 목록에 없다: {:?}",
+                st.items
+            );
+            assert!(st.items.iter().any(|(n, _, _)| n == "b.txt"));
+        }
+        other => panic!("파일 고르기 창이어야 한다: {}", modal_name(other)),
+    }
+    // b.txt 를 골라 Enter → 차이 화면.
+    let pos = match &app.modal {
+        Modal::LocalFilePick(st) => st.items.iter().position(|(n, _, _)| n == "b.txt").unwrap(),
+        _ => unreachable!(),
+    };
+    if let Modal::LocalFilePick(st) = &mut app.modal {
+        st.sel = pos;
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::FileDiff(st) => {
+            assert_eq!(st.left_title, "a.txt");
+            assert_eq!(st.right_title, "b.txt");
+            assert_eq!(st.diff.hunks.len(), 1, "두 줄 모두 다르다(한 묶음)");
+            assert_eq!(st.diff.rows.len(), 2);
+        }
+        other => panic!("차이 화면이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None));
+
+    // 폴더 dirA 에서 Alt-P → 폴더 고르기 창(Compare Folder) → dirB 를 고르면 두 폴더 비교.
+    select(&mut app, "dirA");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    match &app.modal {
+        Modal::ChooseDir(st) => assert!(
+            matches!(st.mode, crate::app::ChooseDirMode::CompareFolder { .. }),
+            "폴더 비교 고르기 창"
+        ),
+        other => panic!("폴더 고르기 창이어야 한다: {}", modal_name(other)),
+    }
+    // 트리에서 dirB 를 골라 Enter(현재 폴더가 펼쳐져 있어 dirB 가 보인다).
+    if let Modal::ChooseDir(st) = &mut app.modal {
+        let rows = st.tree.visible();
+        if let Some(pos) = rows.iter().position(|r| r.path.ends_with("dirB")) {
+            st.tree.sel = pos;
+        }
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::Compare(st) => {
+            assert!(!st.choose_scope, "로컬끼리 비교는 업로드 선택이 없다");
+            assert!(st.upload.is_none(), "업로드 스냅샷 없음");
+            assert!(st.result.changed >= 1, "x.txt 크기가 다르다");
+            assert!(
+                st.title.contains("dirA") && st.title.contains("dirB"),
+                "{}",
+                st.title
+            );
+        }
+        other => panic!("폴더 비교 창이어야 한다: {}", modal_name(other)),
+    }
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
