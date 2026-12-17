@@ -107,6 +107,10 @@ pub enum ChooseDirMode {
     CompareFolder {
         source: PathBuf,
     },
+    /// Alt-P 로컬 파일 비교: 고른 폴더에서 파일을 골라 이 파일과 비교한다.
+    ComparePickFile {
+        source: PathBuf,
+    },
 }
 
 /// 폴더 고르기 창에서 지금 키를 받는 쪽.
@@ -313,13 +317,15 @@ pub struct DrivesState {
     pub sel: usize,
 }
 
-/// Alt-P(네트워크 창 닫힘) 파일 비교 — 비교할 다른 파일 목록.
+/// Alt-P(네트워크 창 닫힘) 파일 비교 — 고른 폴더의 파일에서 비교 대상을 고른다.
 pub struct LocalFilePickState {
     /// 비교를 시작한 파일(왼쪽).
     pub source_name: String,
     pub source_path: PathBuf,
-    /// 같은 폴더의 다른 파일들(이름, 경로, 크기).
+    /// 고른 폴더의 파일들(이름, 경로, 크기).
     pub items: Vec<(String, PathBuf, u64)>,
+    /// 목록을 보여 주는 폴더(제목에 쓴다).
+    pub folder: PathBuf,
     pub sel: usize,
 }
 

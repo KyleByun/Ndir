@@ -1289,6 +1289,17 @@ impl App {
                     return None;
                 }
             }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // 글자를 누르면 그 글자로 시작하는 파일로 커서를 옮긴다.
+                let lower = c.to_lowercase().next().unwrap_or(c);
+                if let Some(pos) = st
+                    .items
+                    .iter()
+                    .position(|(n, _, _)| n.to_lowercase().starts_with(lower))
+                {
+                    st.sel = pos;
+                }
+            }
             _ => {}
         }
         Some(Modal::LocalFilePick(st))

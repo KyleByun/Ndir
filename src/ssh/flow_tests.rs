@@ -3604,8 +3604,8 @@ fn file_diff_navigates_between_hunks_with_f3_f4() {
     std::fs::remove_dir_all(&local).ok();
 }
 
-/// 네트워크 창이 닫혀 있을 때 Alt-P — 파일이면 다른 파일 선택 창, 폴더면 폴더 고르기 창.
-/// 고르면 로컬 파일/폴더끼리 비교한다(업로드 선택 없음).
+/// 네트워크 창이 닫혀 있을 때 Alt-P — 파일/폴더 모두 NCD(폴더 고르기)가 먼저 열린다.
+/// 파일이면 고른 폴더의 파일 목록에서 파일을 골라 비교하고, 폴더면 고른 폴더와 바로 비교한다.
 #[test]
 fn alt_p_without_the_network_window_compares_local_files_and_folders() {
     let local = std::env::temp_dir().join(format!("ndir_altplocal_{}", std::process::id()));
@@ -3620,7 +3620,7 @@ fn alt_p_without_the_network_window_compares_local_files_and_folders() {
     let mut app = App::new(Config::load(), Some(local.clone()));
     app.refresh();
 
-    // 파일 a.txt 에서 Alt-P → 비교할 다른 파일 목록 창(a.txt 자신은 빠진다).
+    // 파일 a.txt 에서 Alt-P → NCD(폴더 고르기, ComparePickFile 모드)가 열린다.
     select(&mut app, "a.txt");
     press(
         &mut app,
@@ -3628,8 +3628,22 @@ fn alt_p_without_the_network_window_compares_local_files_and_folders() {
         crossterm::event::KeyModifiers::ALT,
     );
     match &app.modal {
+        Modal::ChooseDir(st) => assert!(
+            matches!(st.mode, crate::app::ChooseDirMode::ComparePickFile { .. }),
+            "파일 비교용 폴더 고르기 창이어야 한다"
+        ),
+        other => panic!("폴더 고르기 창이어야 한다: {}", modal_name(other)),
+    }
+    // 현재 폴더(lo)를 Enter 로 고르면 그 폴더의 파일 목록에서 대상 파일을 고른다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
         Modal::LocalFilePick(st) => {
             assert_eq!(st.source_name, "a.txt");
+            assert_eq!(st.folder, local, "고른 폴더");
             assert!(
                 st.items.iter().all(|(n, _, _)| n != "a.txt"),
                 "자기 자신은 목록에 없다: {:?}",
@@ -3668,7 +3682,7 @@ fn alt_p_without_the_network_window_compares_local_files_and_folders() {
     );
     assert!(matches!(app.modal, Modal::None));
 
-    // 폴더 dirA 에서 Alt-P → 폴더 고르기 창(Compare Folder) → dirB 를 고르면 두 폴더 비교.
+    // 폴더 dirA 에서 Alt-P → NCD(폴더 고르기, CompareFolder) → dirB 를 고르면 두 폴더 비교.
     select(&mut app, "dirA");
     press(
         &mut app,
@@ -3804,6 +3818,76 @@ fn alt_p_remote_diff_keeps_line_endings_and_invalid_utf8() {
         }
         _ => unreachable!(),
     }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// Alt-P 파일 비교 — NCD 에서 **다른 폴더**를 열면 그 폴더의 파일 목록이 나오고,
+/// 그 파일을 골라 Enter 하면 원래 파일과 그 파일을 비교한다.
+#[test]
+fn alt_p_file_compare_can_pick_a_file_in_another_folder() {
+    let local = std::env::temp_dir().join(format!("ndir_altpother_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(local.join("sub")).unwrap();
+    std::fs::write(local.join("a.txt"), b"one\ntwo\n").unwrap();
+    std::fs::write(local.join("sub/other.txt"), b"one\nTWO\n").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(local.clone()));
+    app.refresh();
+
+    select(&mut app, "a.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    assert!(
+        matches!(&app.modal, Modal::ChooseDir(st) if matches!(st.mode, crate::app::ChooseDirMode::ComparePickFile { .. })),
+        "NCD(폴더 고르기)가 열려야 한다: {}",
+        modal_name(&app.modal)
+    );
+    // 트리에서 sub 폴더를 골라 Enter → 그 폴더의 파일 목록.
+    if let Modal::ChooseDir(st) = &mut app.modal {
+        let rows = st.tree.visible();
+        if let Some(pos) = rows.iter().position(|r| r.path.ends_with("sub")) {
+            st.tree.sel = pos;
+        }
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::LocalFilePick(st) => {
+            assert_eq!(st.folder, local.join("sub"), "고른 폴더의 파일 목록");
+            assert_eq!(st.items.len(), 1, "그 폴더의 파일 하나: {:?}", st.items);
+            assert_eq!(st.items[0].0, "other.txt");
+        }
+        other => panic!("파일 고르기 창이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::FileDiff(st) => {
+            assert_eq!(st.left_title, "a.txt");
+            assert_eq!(st.right_title, "other.txt");
+            assert_eq!(st.diff.hunks.len(), 1);
+            assert_eq!(st.diff.rows[1].left.as_ref().unwrap().1, "two");
+            assert_eq!(st.diff.rows[1].right.as_ref().unwrap().1, "TWO");
+        }
+        other => panic!("차이 화면이어야 한다: {}", modal_name(other)),
+    }
+    // Esc 로 닫으면 목록으로 돌아온다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None));
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }

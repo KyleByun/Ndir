@@ -119,6 +119,11 @@ impl App {
             self.local_compare_folders(source, dest);
             return;
         }
+        if let ChooseDirMode::ComparePickFile { source } = mode {
+            // 고른 폴더의 파일 목록에서 비교 대상을 고르게 한다(그 폴더를 연다).
+            self.open_file_compare_pick(&source, &dest);
+            return;
+        }
         let move_mode = matches!(mode, ChooseDirMode::Move);
         // 같은 폴더로의 복사는 허용하고 _1, _2 이름을 자동으로 붙인다.
         // 이동은 자기 자신을 옮길 수 없으므로 제외하고, 디렉토리를 자기 하위로 옮기는 것도 막는다.

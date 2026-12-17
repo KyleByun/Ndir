@@ -1092,6 +1092,9 @@ impl App {
     }
 
     /// Alt-P (네트워크 창 닫힘) — 선택 항목을 다른 로컬 파일/폴더와 비교한다.
+    ///
+    /// 두 경우 모두 **폴더 고르기(NCD)** 를 먼저 연다: 폴더면 고른 폴더와 바로 비교하고,
+    /// 파일이면 고른 폴더의 파일 목록에서 파일을 골라 비교한다.
     pub fn start_local_compare_pick(&mut self) {
         let Some(e) = self.current_entry().cloned() else {
             self.status = "Select an item to compare".to_string();
@@ -1101,38 +1104,45 @@ impl App {
             self.status = "Select an item to compare".to_string();
             return;
         }
-        if e.is_dir {
-            // 폴더 — 폴더 고르기 창으로 비교할 다른 폴더를 고른다.
-            self.modal = Modal::ChooseDir(self.new_choose_dir(
-                crate::app::ChooseDirMode::CompareFolder {
-                    source: e.path.clone(),
-                },
-                Vec::new(),
-                None,
-            ));
-            self.return_modal = None;
-            return;
-        }
-        // 파일 — 같은 폴더의 다른 파일 목록에서 고른다.
-        let items: Vec<(String, PathBuf, u64)> = self
-            .view
-            .iter()
-            .filter_map(|&i| {
-                let ent = &self.all[i];
-                if ent.is_parent || ent.is_dir || ent.path == e.path {
-                    return None;
-                }
-                Some((ent.name.clone(), ent.path.clone(), ent.size))
-            })
-            .collect();
+        let mode = if e.is_dir {
+            crate::app::ChooseDirMode::CompareFolder {
+                source: e.path.clone(),
+            }
+        } else {
+            crate::app::ChooseDirMode::ComparePickFile {
+                source: e.path.clone(),
+            }
+        };
+        self.modal = Modal::ChooseDir(self.new_choose_dir(mode, Vec::new(), None));
+        self.return_modal = None;
+    }
+
+    /// Alt-P 파일 비교 — 고른 폴더의 파일 목록에서 비교할 파일을 고르게 한다.
+    pub fn open_file_compare_pick(&mut self, source: &std::path::Path, folder: &std::path::Path) {
+        let items: Vec<(String, PathBuf, u64)> = match crate::fsutil::scan_dir(folder, false) {
+            Ok(list) => list
+                .into_iter()
+                .filter(|ent| !ent.is_parent && !ent.is_dir && ent.path != source)
+                .map(|ent| (ent.name, ent.path, ent.size))
+                .collect(),
+            Err(err) => {
+                self.status = format!("{}: {err}", folder.display());
+                return;
+            }
+        };
         if items.is_empty() {
-            self.status = "No other files to compare".to_string();
+            self.status = format!("No files to compare in {}", folder.display());
             return;
         }
+        let source_name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         self.modal = Modal::LocalFilePick(crate::app::LocalFilePickState {
-            source_name: e.name.clone(),
-            source_path: e.path.clone(),
+            source_name,
+            source_path: source.to_path_buf(),
             items,
+            folder: folder.to_path_buf(),
             sel: 0,
         });
     }

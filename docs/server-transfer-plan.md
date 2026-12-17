@@ -688,3 +688,21 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 - `line_ops(a, b, budget)` 로 예산을 인자로 받게 하고 `FileDiff::build_bytes_with_budget`(비공개)를 추가 — 시험에서 한도 초과 경로를 싸게(예산 2000) 검증.
 - 테스트(diff::display_tests): `distinct_bytes_render_as_distinct_text`(탭/공백, 0x80 vs `\x80`, CRLF vs `␍` 글자, `∎` vs 개행 없음), `limited_diff_never_labels_a_one_sided_row_as_certain`(4000/4001줄 A 블록 입력, 예산 2000 → limited, LeftOnly/RightOnly 없음, 짝 없는 Uncertain 존재).
 - 테스트(ui_dialogs::c26_ui_tests): `limited_diff_shows_its_warning_and_uncertain_colors_at_80_columns`(80열 렌더에서 `comparison limited` 와 `?` 보임, 불확정 현재 묶음 배경 246·나머지 238, 일반 변경 주황 94·빨강 52 아님).
+
+## 39. Alt-P 로컬 비교 흐름: 항상 NCD 먼저 + 하단 바 상시 표시 (2026-12-17)
+
+- **하단 바**: `Alt-P Compare` 힌트를 네트워크 창 유무와 관계없이 **항상** 오른쪽 힌트 줄에 둔다
+  (`ui.rs` hints 고정 목록, `ActionHit::Compare` 클릭도 동작). 80열에서도 보인다.
+- **로컬 파일 Alt-P**: 예전에는 같은 폴더의 파일 목록을 바로 열었지만, 이제 **NCD(폴더 고르기)가
+  먼저** 열린다. `ChooseDirMode::ComparePickFile { source }` — 제목 `Compare <이름> — pick
+  folder`, `Enter open folder`. 폴더를 고르면(`choose_dir_accept`) `open_file_compare_pick` 이
+  그 폴더의 파일들(`fsutil::scan_dir` — 파일만, 원래 파일 자신 제외)을 `Modal::LocalFilePick`
+  으로 보여 준다(제목 `Compare <이름> with — <폴더>`). 파일을 고르고 `Enter` → `begin_local_file_diff`.
+  파일 목록에서 글자를 누르면 그 글자로 시작하는 파일로 커서가 옮겨 간다.
+- **로컬 폴더 Alt-P**: 기존처럼 `ChooseDirMode::CompareFolder` 로 NCD 가 열리고 고른 폴더와
+  `local_compare_folders` 로 비교한다(변경 없음).
+- 테스트: `action_bar_always_shows_alt_p_compare`(창 닫힘/열림/80열 모두 보임),
+  `alt_p_without_the_network_window_compares_local_files_and_folders`(갱신 — 파일 → NCD →
+  현재 폴더 Enter → 파일 목록 → b.txt → 차이 화면; 폴더 → NCD → dirB → 폴더 비교),
+  `alt_p_file_compare_can_pick_a_file_in_another_folder`(NCD 에서 sub 폴더를 열어 그 폴더의
+  other.txt 와 비교).

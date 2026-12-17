@@ -594,7 +594,8 @@ fn draw_choose_dir(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::app
     clear_padded(frame, app, rect);
     let verb = match &st.mode {
         crate::app::ChooseDirMode::ExtractZip { .. } => "extract",
-        crate::app::ChooseDirMode::CompareFolder { .. } => "compare",
+        crate::app::ChooseDirMode::CompareFolder { .. }
+        | crate::app::ChooseDirMode::ComparePickFile { .. } => "open",
         _ => "start",
     };
     let title = match &st.mode {
@@ -622,6 +623,23 @@ fn draw_choose_dir(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::app
         crate::app::ChooseDirMode::CompareFolder { .. } => popup_title(
             "Compare Folder",
             &[("Enter", "compare"), ("Tab", "target"), ("Esc", "cancel")],
+        ),
+        crate::app::ChooseDirMode::ComparePickFile { source } => popup_title(
+            &format!(
+                "Compare {} — pick folder",
+                trunc(
+                    &source
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    (w as usize).saturating_sub(32)
+                )
+            ),
+            &[
+                ("Enter", "open folder"),
+                ("Tab", "target"),
+                ("Esc", "cancel"),
+            ],
         ),
     };
     frame.render_widget(frame_block(app, &title), rect);
@@ -750,6 +768,9 @@ fn draw_choose_dir(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::app
             }
             (DirFocus::Input, crate::app::ChooseDirMode::CompareFolder { .. }) => {
                 "Type a folder  Enter compare  Tab: tree  Esc cancel".to_string()
+            }
+            (DirFocus::Input, crate::app::ChooseDirMode::ComparePickFile { .. }) => {
+                "Type a folder  Enter open folder  Tab: tree  Esc cancel".to_string()
             }
             (DirFocus::Input, _) => "Type a folder  Enter start  Tab: tree  Esc cancel".to_string(),
         }
@@ -1723,13 +1744,15 @@ fn draw_local_file_pick(
     let rows = st.items.len().clamp(3, 16) as u16;
     let rect = popup_rect(area, 66.min(area.width), (rows + 3).min(area.height));
     clear_padded(frame, app, rect);
+    let title = format!(
+        "Compare {} with — {}",
+        trunc(&st.source_name, 18),
+        trunc(&crate::fsutil::short_path(&st.folder), 24)
+    );
     frame.render_widget(
         frame_block(
             app,
-            &popup_title(
-                &format!("Compare {} with", trunc(&st.source_name, 24)),
-                &[("Enter", "compare"), ("Esc", "cancel")],
-            ),
+            &popup_title(&title, &[("Enter", "compare"), ("Esc", "cancel")]),
         ),
         rect,
     );
@@ -1767,7 +1790,10 @@ fn draw_local_file_pick(
     frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
     frame.render_widget(
         Paragraph::new(Span::styled(
-            trunc("Up/Down Enter compare  Esc cancel", inner.width as usize),
+            trunc(
+                "Up/Down Enter compare  Esc cancel  (another folder: Esc then Alt-P again)",
+                inner.width as usize,
+            ),
             Style::default().fg(Color::Gray),
         ))
         .style(popup_style(app)),
@@ -2286,7 +2312,8 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Ctrl-C copies the focused pane's selection to the other pane (upload / download)"
             .to_string(),
-        "  Alt-P compare (net window open: pick the other side; closed: pick another local file/folder)".to_string(),
+        "  Alt-P compare (bottom bar: Alt-P Compare): net window open -> pick the other side;".to_string(),
+        "  net window closed -> NCD opens: pick a folder (folder: compare it; file: open it, then pick a file)".to_string(),
         "  File compare: side-by-side diff (line endings/bytes exact; tab=\\t, backslash=\\\\), F3/F4".to_string(),
         "  Limited compare: grey ? rows are uncertain, yellow \"comparison limited\" line above the footer".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
@@ -4465,26 +4492,35 @@ mod c26_ui_tests {
         st
     }
 
-    /// 네트워크 창이 열려 있으면 하단 바에 `Alt-P Compare` 가 보이고, 닫으면 사라진다.
+    /// 하단 바에 `Alt-P Compare` 가 항상 보인다 — 네트워크 창이 닫혀 있을 때도(로컬 비교),
+    /// 열려 있을 때도(창 사이 비교) 같은 자리에 있다.
     #[test]
-    fn action_bar_shows_alt_p_compare_only_with_the_network_window() {
+    fn action_bar_always_shows_alt_p_compare() {
         let dir = std::env::temp_dir().join(format!("ndir_bar_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = App::new(Config::default(), Some(dir.clone()));
         app.refresh();
-        // 창이 없을 때는 없다.
+        // 네트워크 창이 없어도 하단 바에 보인다.
         let rows = draw_to_rows(&mut app, 190, 30);
+        let bottom = rows.last().cloned().unwrap_or_default();
         assert!(
-            !rows.iter().any(|r| r.contains("Alt-P Compare")),
-            "네트워크 창이 없으면 안내하지 않는다: {rows:?}"
+            bottom.contains("Alt-P Compare"),
+            "하단 바(창 닫힘): {bottom}"
         );
-        // 창이 열리면 하단 바에 보인다.
+        // 창이 열려 있어도 같은 자리에 보인다.
         app.net = Some(net_pane());
         app.net_focus = true;
         let rows = draw_to_rows(&mut app, 190, 30);
         let bottom = rows.last().cloned().unwrap_or_default();
-        assert!(bottom.contains("Alt-P Compare"), "하단 바: {bottom}");
+        assert!(
+            bottom.contains("Alt-P Compare"),
+            "하단 바(창 열림): {bottom}"
+        );
+        // 80열처럼 좁은 화면에서도 보인다.
+        let rows = draw_to_rows(&mut app, 80, 24);
+        let bottom = rows.last().cloned().unwrap_or_default();
+        assert!(bottom.contains("Alt-P Compare"), "80열 하단 바: {bottom}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
