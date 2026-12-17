@@ -282,6 +282,23 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Ctrl-P 비교 짝 고르기 — 이 창(로컬)에서 고른 항목과 반대쪽 항목을 비교한다.
+        if let Some(pick) = self.compare_pick.clone() {
+            if pick.picker_is_local() {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.cancel_compare_pick(true);
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        self.accept_compare_pick_local(pick);
+                        return;
+                    }
+                    KeyCode::Tab | KeyCode::BackTab => return,
+                    _ => {}
+                }
+            }
+        }
         // Alt+글자: Alt-F = 찾기 기록, Alt-R = 새로 읽기. 다른 Alt 조합은 무시한다.
         if alt {
             if let KeyCode::Char(c) = key.code {
@@ -350,7 +367,9 @@ impl App {
             KeyCode::Enter => self.open_current(),
             // Tab: 네트워크 창이 열려 있으면 그 창으로 포커스를 옮기고, 아니면 두 폴더를 오간다.
             KeyCode::Tab | KeyCode::BackTab => {
-                if self.net.is_some() {
+                if self.compare_pick.is_some() {
+                    // 비교 짝을 고르는 중에는 창을 바꾸지 않는다(Enter/Esc 로만 끝난다).
+                } else if self.net.is_some() {
                     self.net_focus = true;
                 } else {
                     self.toggle_dir();
@@ -442,6 +461,8 @@ impl App {
                     self.start_transfer(false);
                 }
             }
+            // Ctrl-P: 네트워크 창이 있으면 반대쪽에서 비교 짝을 고르게 한다.
+            'p' => self.start_compare_pick(),
             'm' => self.start_transfer(true),
             'r' => {
                 if let Some(p) = self.current_path() {
@@ -1344,7 +1365,7 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => {
-                self.flow = None;
+                self.net_conn = None;
                 return None;
             }
             KeyCode::Up => st.sel = st.sel.saturating_sub(1),
@@ -1413,7 +1434,7 @@ impl App {
         Some(Modal::ServerAuth(st))
     }
 
-    /// 네트워크 창(오른쪽/하단 패널)의 키 처리 — 트리 이동·관리, Ctrl-C 목적지 고르기.
+    /// 네트워크 창(오른쪽/하단 패널)의 키 처리 — 원격 파일 목록 탐색·관리, Ctrl-C/Ctrl-P.
     ///
     /// 창 상태는 `self.net` 에 있다가 처리 동안만 꺼내고 끝나면 다시 넣는다. 목록·작업
     /// 응답을 기다리는 동안(`busy`)은 Esc 로 비교만 취소할 수 있다.
@@ -1421,12 +1442,45 @@ impl App {
         use crate::remote_ui::RemotePrompt;
         let Some(mut st) = self.net.take() else { return };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // 조합키 — Ctrl-C 로 다시 복사 시작, Ctrl-X 종료.
+
+        // Ctrl-P 비교 짝 고르기 — 반대쪽(원격)에서 고른 항목으로 비교한다.
+        if let Some(pick) = self.compare_pick.clone() {
+            if !pick.picker_is_local() {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.net = Some(st);
+                        self.cancel_compare_pick(false);
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        self.net = Some(st);
+                        self.accept_compare_pick_remote(pick);
+                        return;
+                    }
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        self.net = Some(st);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 조합키 — Ctrl-C 원격→로컬 복사, Ctrl-P 비교, Ctrl-A 전체 표시, Ctrl-X 종료.
         if ctrl {
             match key.code {
                 KeyCode::Char('c') | KeyCode::Char('C') => {
                     self.net = Some(st);
-                    self.begin_net_copy();
+                    self.begin_net_download();
+                    return;
+                }
+                KeyCode::Char('p') | KeyCode::Char('P') => {
+                    self.net = Some(st);
+                    self.start_compare_pick();
+                    return;
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    st.toggle_all_marks();
+                    self.net = Some(st);
                     return;
                 }
                 KeyCode::Char('x') | KeyCode::Char('X') => {
@@ -1439,13 +1493,13 @@ impl App {
         }
         if st.busy {
             // 비교 중 Esc — 비교를 취소하고 창을 다시 쓸 수 있게 한다(멈춘 것처럼 보이지 않게).
-            if key.code == KeyCode::Esc {
-                if let Some(job) = self.compare_job.take() {
-                    job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                    st.busy = false;
-                    st.pending_list = None;
-                    st.status = "Compare cancelled".to_string();
+            if key.code == KeyCode::Esc && self.compare_job.is_some() {
+                self.net = Some(st);
+                self.cancel_compare_job();
+                if let Some(p) = self.net.as_mut() {
+                    p.status = "Compare cancelled".to_string();
                 }
+                return;
             }
             self.net = Some(st);
             return;
@@ -1455,14 +1509,7 @@ impl App {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     st.confirm = None;
-                    // 삭제한 폴더의 부모 노드를 다시 읽는다(같은 경로의 드라이브 행과 구분).
-                    let parent = crate::remote_flow::parent_of(&path);
-                    let node = st
-                        .tree
-                        .selected_id()
-                        .and_then(|id| st.tree.parent_id(id))
-                        .unwrap_or_else(|| st.tree.root_node());
-                    st.refresh_path = Some((node, parent));
+                    st.refresh_path = Some(crate::remote_flow::parent_of(&path));
                     st.status = format!("Deleting {}…", crate::remote_flow::name_of(&path));
                     st.busy = true;
                     if let Some(session) = self.remote.as_ref() {
@@ -1474,11 +1521,12 @@ impl App {
             self.net = Some(st);
             return;
         }
-        // 이름 입력 중(F7 새 폴더 / F6 이름 변경)
+        // 이름·경로 입력 중(F7 새 폴더 / F6 이름 변경 / `t` 경로 이동)
         if let Some(prompt) = st.prompt.clone() {
             let mut text = match &prompt {
-                RemotePrompt::Mkdir { text } => text.clone(),
-                RemotePrompt::Rename { text, .. } => text.clone(),
+                RemotePrompt::Mkdir { text }
+                | RemotePrompt::Rename { text, .. }
+                | RemotePrompt::Go { text } => text.clone(),
             };
             match key.code {
                 KeyCode::Esc => st.prompt = None,
@@ -1492,130 +1540,94 @@ impl App {
                 }
                 KeyCode::Enter => {
                     st.prompt = None;
-                    self.execute_remote_prompt(&mut st, prompt, text.trim().to_string());
-                }
-                _ => {}
-            }
-            self.net = Some(st);
-            return;
-        }
-        // Target 입력줄(직접 경로 입력) — `t` 로 열고 Enter 로 확정한다.
-        if st.focus_target {
-            match key.code {
-                KeyCode::Esc => st.focus_target = false,
-                KeyCode::Backspace => {
-                    st.target_text.pop();
-                }
-                KeyCode::Char(c) if !ctrl => st.target_text.push(c),
-                KeyCode::Enter => {
-                    let target = crate::ssh::normalize_remote(st.target_text.trim());
-                    st.focus_target = false;
-                    if self.net_pick_target {
+                    let text = text.trim().to_string();
+                    if matches!(prompt, RemotePrompt::Go { .. }) {
                         self.net = Some(st);
-                        self.accept_remote_target(&target);
+                        if !text.is_empty() {
+                            self.remote_list(&text);
+                        }
                         return;
                     }
-                    // 보기 모드 — 그 경로를 기준으로 트리를 다시 만든다.
-                    st.tree.reset(&target);
-                    let node = st.tree.root_node();
-                    let path = st.tree.nodes[node].path.clone();
-                    self.remote_send_list(&mut st, node, &path);
+                    self.execute_remote_prompt(&mut st, prompt, text);
                 }
                 _ => {}
             }
             self.net = Some(st);
             return;
         }
-        // 공통: Tab = 로컬 목록으로, Esc = 목적지 고르기 취소 / 창 닫기
+        // 공통: Tab = 로컬 목록으로, Esc = 창 닫기
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
-                self.net_focus = false;
                 self.net = Some(st);
+                self.net_focus = false;
                 return;
             }
             KeyCode::Esc => {
-                if self.net_pick_target {
-                    self.net_pick_target = false;
-                    st.status.clear();
-                    self.net = Some(st);
-                    return;
-                }
                 self.net = Some(st);
                 self.close_net_window();
                 return;
             }
             _ => {}
         }
-        // 트리 조작
+        // 파일 목록 탐색·관리
         match key.code {
-            KeyCode::Up => st.tree.move_sel(-1),
-            KeyCode::Down => st.tree.move_sel(1),
-            KeyCode::PageUp => st.tree.move_sel(-10),
-            KeyCode::PageDown => st.tree.move_sel(10),
-            KeyCode::Home => st.tree.sel = 0,
-            KeyCode::End => {
-                let n = st.tree.visible_rows().len();
-                st.tree.sel = n.saturating_sub(1);
-            }
-            KeyCode::Left => st.tree.collapse(),
-            KeyCode::Right => {
-                if let Some((node, path)) = st.tree.expand() {
-                    self.remote_send_list(&mut st, node, &path);
+            KeyCode::Up => st.move_sel(-1),
+            KeyCode::Down => st.move_sel(1),
+            KeyCode::PageUp => st.move_sel(-10),
+            KeyCode::PageDown => st.move_sel(10),
+            KeyCode::Home => st.sel = 0,
+            KeyCode::End => st.sel = st.row_count().saturating_sub(1),
+            KeyCode::Left | KeyCode::Backspace => {
+                if st.has_parent() {
+                    let up = crate::remote_flow::parent_of(&st.path);
+                    self.net = Some(st);
+                    self.remote_list(&up);
+                    return;
                 }
             }
             KeyCode::Enter => {
-                if self.net_pick_target {
-                    if let Some(target) = st.tree.selected_path() {
+                if st.parent_selected() {
+                    let up = crate::remote_flow::parent_of(&st.path);
+                    self.net = Some(st);
+                    self.remote_list(&up);
+                    return;
+                }
+                if let Some(e) = st.selected().cloned() {
+                    if e.is_dir {
+                        let dir = crate::ssh::remote_join(&st.path, &e.name);
                         self.net = Some(st);
-                        self.accept_remote_target(&target);
+                        self.remote_list(&dir);
                         return;
                     }
                 }
-                // 보기 모드 — 펼쳐진 폴더는 접고, 아니면 펼친다.
-                let expanded = st
-                    .tree
-                    .selected_id()
-                    .is_some_and(|id| st.tree.nodes[id].expanded);
-                if expanded {
-                    st.tree.collapse();
-                } else if let Some((node, path)) = st.tree.expand() {
-                    self.remote_send_list(&mut st, node, &path);
-                }
             }
-            // `t`: Target 입력줄에 경로를 직접 입력한다(Tab 은 로컬 목록으로 간다).
+            KeyCode::Char('.') => st.toggle_hidden(),
+            KeyCode::Char(' ') => st.toggle_mark(),
             KeyCode::Char('t') => {
-                st.focus_target = true;
-                st.target_text = st.tree.selected_path().unwrap_or_default();
+                st.prompt = Some(RemotePrompt::Go { text: String::new() });
             }
-            KeyCode::Char('.') => st.tree.show_hidden = !st.tree.show_hidden,
             KeyCode::F(2) => {
-                // 다시 읽기 — 지금 위치(없으면 기준 폴더)에서 트리를 새로 만든다. 드라이브 목록은 유지.
-                let cur = st.tree.selected_path().unwrap_or_else(|| st.root.clone());
-                st.tree.reset(&cur);
-                let node = st.tree.root_node();
-                let path = st.tree.nodes[node].path.clone();
-                self.remote_send_list(&mut st, node, &path);
+                let cur = st.path.clone();
+                self.net = Some(st);
+                self.remote_list(&cur);
+                return;
             }
             KeyCode::F(3) => {
-                // 다음 드라이브/볼륨으로 — 아직 안 읽은 드라이브면 목록을 요청한다.
-                if let Some((node, path)) = st.tree.cycle_drive() {
-                    self.remote_send_list(&mut st, node, &path);
-                } else if st.tree.drives_len() >= 2 {
-                    st.status = format!(
-                        "Drive: {}",
-                        crate::remote_ui::drive_label(
-                            &st.tree.selected_path().unwrap_or_default()
-                        )
-                    );
+                if let Some(next) = st.next_drive() {
+                    self.net = Some(st);
+                    self.remote_list(&next);
+                    return;
                 }
+                st.status = "Only one drive".to_string();
             }
             KeyCode::F(6) => {
-                if let Some(path) = st.tree.selected_path() {
-                    if st.tree.is_drive_root(&path) || path == st.root || path == st.home || path == "/" {
-                        st.status = "Cannot rename this folder".to_string();
+                if let Some(e) = st.selected().cloned() {
+                    let path = crate::ssh::remote_join(&st.path, &e.name);
+                    if path == st.home {
+                        st.status = "Cannot rename the home folder".to_string();
                     } else {
                         st.prompt = Some(RemotePrompt::Rename {
-                            text: crate::remote_flow::name_of(&path),
+                            text: e.name.clone(),
                             from: path,
                         });
                     }
@@ -1627,19 +1639,16 @@ impl App {
                 });
             }
             KeyCode::F(8) => {
-                if let Some(path) = st.tree.selected_path() {
-                    if st.tree.is_drive_root(&path) || path == st.root || path == st.home || path == "/" {
-                        st.status = "Cannot delete this folder".to_string();
+                if let Some(e) = st.selected().cloned() {
+                    let path = crate::ssh::remote_join(&st.path, &e.name);
+                    if path == st.home {
+                        st.status = "Cannot delete the home folder".to_string();
                     } else {
                         st.confirm = Some(path);
                     }
                 }
             }
             _ => {}
-        }
-        // 목적지 고르기 중이면 Target 줄을 지금 선택한 경로로 맞춘다.
-        if self.net_pick_target && !st.focus_target {
-            st.target_text = st.tree.selected_path().unwrap_or_default();
         }
         self.net = Some(st);
     }
@@ -1653,14 +1662,9 @@ impl App {
         let len = st.result.rows.len();
         match key.code {
             KeyCode::Esc => {
-                // 목적지 고르기로 돌아간다 — 네트워크 창은 열린 채로 남는다(포커스는 창으로).
-                if st.choose_scope {
-                    self.net_pick_target = false;
-                    self.net_focus = self.net.is_some();
-                    if let Some(net) = self.net.as_mut() {
-                        net.busy = false;
-                        net.status.clear();
-                    }
+                // 비교 창만 닫는다 — 네트워크 창과 로컬 목록은 그대로 남는다.
+                if let Some(net) = self.net.as_mut() {
+                    net.status.clear();
                 }
                 return None;
             }
@@ -2378,5 +2382,6 @@ fn prompt_with_text(prompt: &crate::remote_ui::RemotePrompt, text: String) -> cr
             from: from.clone(),
             text,
         },
+        crate::remote_ui::RemotePrompt::Go { .. } => crate::remote_ui::RemotePrompt::Go { text },
     }
 }

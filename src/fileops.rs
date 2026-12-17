@@ -361,10 +361,8 @@ impl App {
                 }
                 self.return_modal = None;
                 self.modal = Modal::None;
-                if let Some(flow) = self.flow.as_mut() {
-                    if let Some(def) = flow.server.as_mut() {
-                        def.host_key = Some(fingerprint);
-                    }
+                if let Some(conn) = self.net_conn.as_mut() {
+                    conn.server.host_key = Some(fingerprint);
                 }
                 self.retry_remote_connect();
             }

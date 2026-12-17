@@ -7,7 +7,7 @@
 //! - 덮어쓸 때는 `posix-rename@openssh.com` 이 있으면 한 번에 원자적 교체, 없으면
 //!   기존 → 백업 → part → 이름 → 백업 삭제 순서(중간 실패 시 백업을 되돌린다).
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc::channel, Arc};
@@ -177,15 +177,17 @@ fn run_upload(
     conn.close();
     match result {
         Ok((stats, errors, cancelled)) => {
-            summarize(title, &stats, &errors, &plan.warnings, cancelled, &tx)
+            summarize(title, "uploaded", &stats, &errors, &plan.warnings, cancelled, &tx)
         }
         Err(e) => format!("{title} failed: {e}"),
     }
 }
 
 /// 오류·경고와 통계로 요약 문장을 만들고, 있으면 앞부분을 `Info` 로 보낸다.
+#[allow(clippy::too_many_arguments)]
 fn summarize(
     title: &str,
+    done_word: &str,
     stats: &Stats,
     errors: &[String],
     warnings: &[String],
@@ -194,7 +196,7 @@ fn summarize(
 ) -> String {
     let verb = if cancelled { "cancelled" } else { "done" };
     let mut summary = format!(
-        "{title} {verb}: {} uploaded, {} skipped, {} failed",
+        "{title} {verb}: {} {done_word}, {} skipped, {} failed",
         stats.uploaded,
         stats.skipped,
         errors.len()
@@ -364,7 +366,7 @@ async fn upload_file(
     {
         let choice = match rules.decide() {
             Some(c) => c,
-            None => ask_conflict(tx, local_path.clone(), remote_path.clone()).await,
+            None => ask_conflict(tx, local_path.clone(), PathBuf::from(&remote_path)).await,
         };
         rules.record(choice);
         match choice {
@@ -682,12 +684,12 @@ async fn replace_three_step(
 async fn ask_conflict(
     tx: &std::sync::mpsc::Sender<TaskMsg>,
     src: PathBuf,
-    dst: String,
+    dst: PathBuf,
 ) -> ConflictChoice {
     let (reply_tx, reply_rx) = channel();
     let _ = tx.send(TaskMsg::Conflict {
         src,
-        dst: PathBuf::from(dst),
+        dst,
         reply: reply_tx,
     });
     loop {
@@ -706,6 +708,573 @@ fn local_path_of(root: &Path, rel: &str) -> PathBuf {
         p.push(part);
     }
     p
+}
+
+/// 로컬 선택(파일·폴더)을 원격 폴더로 올린다 — 워커가 로컬 트리를 훑어 계획을 만든다.
+///
+/// `names` 가 None 이면 `local_root` 전체, Some 이면 그 최상위 이름들만 올린다.
+pub fn spawn_upload_selection(
+    auth: UploadAuth,
+    local_root: PathBuf,
+    names: Option<Vec<String>>,
+    remote_root: String,
+) -> TaskHandle {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let title = "Upload".to_string();
+    let title2 = title.clone();
+    std::thread::spawn(move || {
+        let (mut entries, warnings) = super::compare::walk_local(&local_root, &worker_cancel);
+        let mut missing: Vec<String> = Vec::new();
+        if let Some(names) = &names {
+            let mut tops: Vec<String> = entries
+                .iter()
+                .map(|e| e.rel.split('/').next().unwrap_or("").to_string())
+                .collect();
+            for n in names {
+                if tops.iter().any(|t| t == n) {
+                    continue;
+                }
+                // 빈 폴더는 자식이 없어 entries 에 안 보인다 — 존재를 확인해 폴더로 넣는다.
+                match std::fs::metadata(local_root.join(n)) {
+                    Ok(md) if md.is_dir() => {
+                        entries.push(super::compare::TreeEntry {
+                            rel: n.clone(),
+                            size: 0,
+                            mtime: None,
+                            is_dir: true,
+                        });
+                        tops.push(n.clone());
+                    }
+                    Ok(_) => missing.push(format!("{n}: not a regular file")),
+                    Err(e) => missing.push(format!("{n}: {e}")),
+                }
+            }
+            entries = super::compare::filter_top_names(entries, names);
+        }
+        let mut files: Vec<UploadFile> = Vec::new();
+        let mut dirs: Vec<String> = Vec::new();
+        for e in &entries {
+            if e.is_dir {
+                dirs.push(e.rel.clone());
+            } else {
+                files.push(UploadFile {
+                    rel: e.rel.clone(),
+                    size: e.size,
+                    mtime: e.mtime,
+                });
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        let plan = UploadPlan {
+            local_root,
+            remote_root,
+            files,
+            dirs,
+            warnings: warnings.iter().map(|w| w.display_line()).collect(),
+            missing,
+        };
+        let summary = run_upload(auth, plan, tx.clone(), worker_cancel, &title2);
+        let _ = tx.send(TaskMsg::Done { summary });
+    });
+    TaskHandle {
+        title,
+        rx,
+        cancel,
+        done: 0,
+        total: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        current: "Connecting…".to_string(),
+    }
+}
+
+/// 내려받을 계획 — 원격 기준 폴더와 상대 경로들.
+#[derive(Clone, Debug)]
+struct DownloadPlan {
+    local_root: PathBuf,
+    remote_root: String,
+    files: Vec<UploadFile>,
+    dirs: Vec<String>,
+    warnings: Vec<String>,
+    /// 내려받기로 고른 항목 중 원격에서 찾지 못한 것.
+    missing: Vec<String>,
+}
+
+/// 원격 선택(파일·폴더)을 로컬 폴더로 내려받는다(워커가 원격 트리를 훑어 계획을 만든다).
+///
+/// `names` 가 None 이면 `remote_root` 전체, Some 이면 그 최상위 이름들만 받는다.
+pub fn spawn_download(
+    auth: UploadAuth,
+    remote_root: String,
+    names: Option<Vec<String>>,
+    local_root: PathBuf,
+) -> TaskHandle {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let title = "Download".to_string();
+    let title2 = title.clone();
+    std::thread::spawn(move || {
+        let summary = run_download(auth, &remote_root, names, &local_root, tx.clone(), worker_cancel, &title2);
+        let _ = tx.send(TaskMsg::Done { summary });
+    });
+    TaskHandle {
+        title,
+        rx,
+        cancel,
+        done: 0,
+        total: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        current: "Connecting…".to_string(),
+    }
+}
+
+/// 다운로드 워커 — 연결 → 원격 트리 수집 → 파일 내려받기 → 요약.
+fn run_download(
+    auth: UploadAuth,
+    remote_root: &str,
+    names: Option<Vec<String>>,
+    local_root: &Path,
+    tx: std::sync::mpsc::Sender<TaskMsg>,
+    cancel: Arc<AtomicBool>,
+    title: &str,
+) -> String {
+    let _ = tx.send(TaskMsg::Progress {
+        done: 0,
+        total: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        current: "Connecting…".to_string(),
+    });
+    let conn = match Connection::open(&auth.target, &auth.cred, auth.timeout_ms) {
+        Ok(c) => c,
+        Err(e) => return format!("{title} failed: {e}"),
+    };
+    let session = match conn.open_sftp() {
+        Ok(s) => s,
+        Err(e) => {
+            conn.close();
+            return format!("{title} failed: {e}");
+        }
+    };
+    let walked = conn.block_on(super::compare::walk_remote(&session, remote_root, &cancel));
+    let (mut entries, warnings) = match walked {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = conn.block_on(session.close());
+            conn.close();
+            return format!("{title} failed: {e}");
+        }
+    };
+    let mut missing: Vec<String> = Vec::new();
+    if let Some(names) = &names {
+        let mut tops: Vec<String> = entries
+            .iter()
+            .map(|e| e.rel.split('/').next().unwrap_or("").to_string())
+            .collect();
+        for n in names {
+            if tops.iter().any(|t| t == n) {
+                continue;
+            }
+            // 빈 폴더는 자식이 없어 트리에 안 보인다 — 원격 메타로 확인한다.
+            let path = remote_join(remote_root, n);
+            match conn.block_on(sftp::metadata(&session, &path)) {
+                Ok(Some(m)) if m.is_dir => {
+                    entries.push(super::compare::TreeEntry {
+                        rel: n.clone(),
+                        size: 0,
+                        mtime: None,
+                        is_dir: true,
+                    });
+                    tops.push(n.clone());
+                }
+                Ok(Some(_)) => missing.push(format!("{n}: not a regular file")),
+                Ok(None) => missing.push(format!("{n}: no such file or directory")),
+                Err(e) => missing.push(format!("{n}: {e}")),
+            }
+        }
+        entries = super::compare::filter_top_names(entries, names);
+    }
+    let mut files: Vec<UploadFile> = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    for e in &entries {
+        if e.is_dir {
+            dirs.push(e.rel.clone());
+        } else {
+            files.push(UploadFile {
+                rel: e.rel.clone(),
+                size: e.size,
+                mtime: e.mtime,
+            });
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    let plan = DownloadPlan {
+        local_root: local_root.to_path_buf(),
+        remote_root: remote_root.to_string(),
+        files,
+        dirs,
+        warnings: warnings.iter().map(|w| w.display_line()).collect(),
+        missing,
+    };
+    let total = plan.files.len() as u64;
+    let total_bytes: u64 = plan.files.iter().map(|f| f.size).sum();
+    let result = conn.block_on(download_all(&session, &plan, &tx, &cancel, total, total_bytes));
+    let _ = conn.block_on(session.close());
+    conn.close();
+    match result {
+        Ok((stats, errors, cancelled)) => {
+            summarize(title, "downloaded", &stats, &errors, &plan.warnings, cancelled, &tx)
+        }
+        Err(e) => format!("{title} failed: {e}"),
+    }
+}
+
+/// 폴더를 만들고 원격 파일을 차례로 내려받는다.
+async fn download_all(
+    sftp: &SftpSession,
+    plan: &DownloadPlan,
+    tx: &std::sync::mpsc::Sender<TaskMsg>,
+    cancel: &AtomicBool,
+    total: u64,
+    total_bytes: u64,
+) -> Result<(Stats, Vec<String>, bool), SshError> {
+    let mut stats = Stats {
+        uploaded: 0,
+        skipped: 0,
+        uploaded_bytes: 0,
+    };
+    let mut errors: Vec<String> = plan.missing.clone();
+    let mut rules = ConflictRules::default();
+    let mut cancelled = false;
+
+    if let Err(e) = std::fs::create_dir_all(&plan.local_root) {
+        errors.push(format!("{}: {e}", plan.local_root.display()));
+    }
+    for rel in &plan.dirs {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let path = local_path_of(&plan.local_root, rel);
+        if let Err(e) = std::fs::create_dir_all(&path) {
+            errors.push(format!("{rel}: {e}"));
+        }
+    }
+
+    let mut last_report = Instant::now() - PROGRESS_INTERVAL;
+    for (index, file) in plan.files.iter().enumerate() {
+        if cancelled || cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        report(
+            tx,
+            &mut last_report,
+            index as u64,
+            total,
+            stats.uploaded_bytes,
+            total_bytes,
+            &file.rel,
+            false,
+        );
+        match download_file(
+            sftp,
+            plan,
+            file,
+            &mut rules,
+            tx,
+            cancel,
+            &mut stats,
+            index as u64,
+            total,
+            total_bytes,
+            &mut last_report,
+        )
+        .await
+        {
+            Ok(FileOutcome::Uploaded) => stats.uploaded += 1,
+            Ok(FileOutcome::Skipped) => stats.skipped += 1,
+            Ok(FileOutcome::Cancelled) => {
+                cancelled = true;
+                break;
+            }
+            Err(UploadErr::Cancelled) => {
+                cancelled = true;
+                break;
+            }
+            Err(UploadErr::Failed(e)) => errors.push(format!("{}: {}", file.rel, e)),
+        }
+        report(
+            tx,
+            &mut last_report,
+            (index + 1) as u64,
+            total,
+            stats.uploaded_bytes,
+            total_bytes,
+            &file.rel,
+            true,
+        );
+    }
+    Ok((stats, errors, cancelled))
+}
+
+/// 파일 하나를 내려받는다(충돌 확인 → 이어받기 → 로컬 part 쓰기 → 크기 확인 → 교체).
+#[allow(clippy::too_many_arguments)]
+async fn download_file(
+    sftp: &SftpSession,
+    plan: &DownloadPlan,
+    file: &UploadFile,
+    rules: &mut ConflictRules,
+    tx: &std::sync::mpsc::Sender<TaskMsg>,
+    cancel: &AtomicBool,
+    stats: &mut Stats,
+    index: u64,
+    total: u64,
+    total_bytes: u64,
+    last_report: &mut Instant,
+) -> Result<FileOutcome, UploadErr> {
+    let remote_path = remote_join(&plan.remote_root, &file.rel);
+    let local_path = local_path_of(&plan.local_root, &file.rel);
+    let name = local_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let dir = local_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| plan.local_root.clone());
+
+    // 1) 충돌 확인 — 로컬에 이미 있으면 묻는다(또는 모두 결정을 따른다).
+    if local_path.exists() {
+        let choice = match rules.decide() {
+            Some(c) => c,
+            None => ask_conflict(tx, PathBuf::from(&remote_path), local_path.clone()).await,
+        };
+        rules.record(choice);
+        match choice {
+            ConflictChoice::Skip | ConflictChoice::SkipAll => {
+                stats.uploaded_bytes += file.size;
+                return Ok(FileOutcome::Skipped);
+            }
+            ConflictChoice::Cancel => return Ok(FileOutcome::Cancelled),
+            _ => {}
+        }
+    }
+
+    // 2) 이어받기 — meta(size·mtime)가 맞고, part 내용이 원격 원본 앞부분과 같을 때만.
+    let part = dir.join(sftp::part_name(&name));
+    let meta_path = dir.join(sftp::part_meta_name(&name));
+    let part_size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut offset: u64 = 0;
+    if part_size > 0 && part_size <= file.size {
+        let meta_ok = std::fs::read(&meta_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<PartMeta>(&b).ok())
+            .map(|m| m.size == file.size && m.mtime == file.mtime)
+            .unwrap_or(false);
+        if meta_ok && part_matches_remote(sftp, &remote_path, &part, part_size, cancel).await? {
+            offset = part_size;
+        } else {
+            let _ = std::fs::remove_file(&part);
+        }
+    } else if part_size > 0 {
+        let _ = std::fs::remove_file(&part);
+    }
+    let meta = PartMeta {
+        size: file.size,
+        mtime: file.mtime,
+    };
+    std::fs::write(&meta_path, serde_json::to_string(&meta).unwrap_or_default())
+        .map_err(|e| format!("meta: {e}"))?;
+
+    // 3) part 파일에 쓴다.
+    if offset < file.size {
+        write_local_part(
+            sftp,
+            &remote_path,
+            &part,
+            offset,
+            file,
+            cancel,
+            tx,
+            index,
+            total,
+            total_bytes,
+            stats,
+            last_report,
+        )
+        .await?;
+    } else if !part.exists() {
+        std::fs::File::create(&part).map_err(|e| format!("create part: {e}"))?;
+    }
+
+    // 4) 크기 확인 — 다 받은 뒤에만 교체한다.
+    let written = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if written != file.size {
+        return Err(UploadErr::Failed(format!(
+            "incomplete download kept as part file ({} of {} bytes)",
+            written, file.size
+        )));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UploadErr::Cancelled);
+    }
+    replace_local(&part, &local_path, &name)?;
+    let _ = std::fs::remove_file(&meta_path);
+    stats.uploaded_bytes += file.size;
+    Ok(FileOutcome::Uploaded)
+}
+
+/// 로컬 part 앞 `len` 바이트가 원격 원본의 같은 구간과 같은지 비교한다(이어받기 전 검증).
+async fn part_matches_remote(
+    sftp: &SftpSession,
+    remote_path: &str,
+    part: &Path,
+    len: u64,
+    cancel: &AtomicBool,
+) -> Result<bool, UploadErr> {
+    if len == 0 {
+        return Ok(true);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UploadErr::Cancelled);
+    }
+    let Ok(mut local) = std::fs::File::open(part) else {
+        return Ok(false);
+    };
+    let Ok(mut remote) = sftp.open(remote_path).await else {
+        return Ok(false);
+    };
+    let mut local_buf = vec![0u8; COPY_CHUNK];
+    let mut remote_buf = vec![0u8; COPY_CHUNK];
+    let mut remaining = len;
+    let mut same = true;
+    while remaining > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = remote.close().await;
+            return Err(UploadErr::Cancelled);
+        }
+        let want = (remaining as usize).min(COPY_CHUNK);
+        if local.read_exact(&mut local_buf[..want]).is_err()
+            || remote.read_exact(&mut remote_buf[..want]).await.is_err()
+            || local_buf[..want] != remote_buf[..want]
+        {
+            same = false;
+            break;
+        }
+        remaining -= want as u64;
+    }
+    let _ = remote.close().await;
+    Ok(same)
+}
+
+/// 원격 원본을 읽어 로컬 part 파일에 offset 부터 끝까지 쓴다.
+#[allow(clippy::too_many_arguments)]
+async fn write_local_part(
+    sftp: &SftpSession,
+    remote_path: &str,
+    part: &Path,
+    offset: u64,
+    file: &UploadFile,
+    cancel: &AtomicBool,
+    tx: &std::sync::mpsc::Sender<TaskMsg>,
+    index: u64,
+    total: u64,
+    total_bytes: u64,
+    stats: &Stats,
+    last_report: &mut Instant,
+) -> Result<(), UploadErr> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UploadErr::Cancelled);
+    }
+    let mut remote = sftp.open(remote_path).await.map_err(|e| e.to_string())?;
+    if offset > 0 {
+        remote
+            .seek(SeekFrom::Start(offset))
+            .await
+            .map_err(|e| format!("remote seek: {e}"))?;
+    }
+    let mut local = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .read(true)
+        .open(part)
+        .map_err(|e| format!("open part: {e}"))?;
+    if offset > 0 {
+        local
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek: {e}"))?;
+    }
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut written = offset;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = local.flush();
+            let _ = remote.close().await;
+            return Err(UploadErr::Cancelled);
+        }
+        let n = remote
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("read remote: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        local
+            .write_all(&buf[..n])
+            .map_err(|e| format!("write: {e}"))?;
+        written += n as u64;
+        let done_bytes = stats
+            .uploaded_bytes
+            .saturating_add(written.saturating_sub(offset));
+        report(
+            tx,
+            last_report,
+            index,
+            total,
+            done_bytes,
+            total_bytes,
+            &file.rel,
+            false,
+        );
+    }
+    local.flush().map_err(|e| format!("flush: {e}"))?;
+    let _ = remote.close().await;
+    Ok(())
+}
+
+/// 로컬 part 를 실제 이름으로 바꾼다 — 기존 파일이 있으면 백업으로 옮겼다 되돌린다.
+fn replace_local(part: &Path, dest: &Path, name: &str) -> Result<(), UploadErr> {
+    let existed = dest.exists();
+    let mut backup: Option<PathBuf> = None;
+    if existed {
+        let bak = dest.with_file_name(sftp::backup_name(name));
+        std::fs::rename(dest, &bak).map_err(|e| format!("backup: {e}"))?;
+        backup = Some(bak);
+    }
+    if let Err(e) = std::fs::rename(part, dest) {
+        if let Some(bak) = &backup {
+            return match std::fs::rename(bak, dest) {
+                Ok(()) => Err(format!("replace failed ({e}); the old file was restored").into()),
+                Err(re) => Err(format!(
+                    "replace failed ({e}) and restoring the old file failed ({re}); the old file is kept at {}",
+                    bak.display()
+                )
+                .into()),
+            };
+        }
+        return Err(format!("replace: {e}").into());
+    }
+    if let Some(bak) = backup {
+        let _ = std::fs::remove_file(&bak);
+    }
+    Ok(())
 }
 
 /// 비교 작업 결과를 UI 로 보내는 채널.

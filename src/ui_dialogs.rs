@@ -1755,7 +1755,8 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-E  Extract the selected .zip (pick the target folder)".to_string(),
         "  Ctrl-F  Find files below this folder (name and text)".to_string(),
         "  Alt-N  Network window (SFTP): server -> right/bottom pane; Tab switches focus".to_string(),
-        "  Ctrl-C while the network window is open: copy the selection to the server".to_string(),
+        "  Ctrl-C copies the focused pane's selection to the other pane (upload / download)".to_string(),
+        "  Ctrl-P compare the selected file/folder with one picked on the other side".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
         "  Alt-F  Find history: last 10 finds - Enter runs one again".to_string(),
         "  Ctrl-N new folder   Ctrl-T new file   Ctrl-V view   Ctrl-X quit".to_string(),
@@ -1799,9 +1800,11 @@ fn help_lines() -> Vec<String> {
         "[Server (SFTP)]".to_string(),
         "  F12 > Tools > Network servers: register servers (Settings > Network tab)".to_string(),
         "  Alt-N: network window (right/bottom pane) - server -> login (password auth)".to_string(),
-        "  Tab switches local list <-> network window; Ctrl-C copies the local selection there".to_string(),
-        "  Network window: Enter fold/unfold  t Target  F6 rename  F7 mkdir  F8 delete  F2 rescan".to_string(),
-        "  Compare: c uploads changed files only, a uploads every file, Esc goes back".to_string(),
+        "  Tab switches local list <-> remote file list (same look; Enter opens a folder)".to_string(),
+        "  Remote list: Enter open  Left/Backspace parent  t path  F6 rename  F7 mkdir  F8 delete".to_string(),
+        "  Ctrl-C: local pane -> upload to the remote folder, remote pane -> download to local".to_string(),
+        "  Ctrl-P: pick the counterpart on the other side, then compare (files or folders)".to_string(),
+        "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
         String::new(),
         "[Folder picker (copy / move / extract)]".to_string(),
@@ -2502,6 +2505,7 @@ mod tests {
                 sel: 0,
                 choose_scope: false,
                 title: "Compare — nothing to upload".to_string(),
+                upload: None,
             });
         });
         let text: String = rows.iter().map(|r| r.concat()).collect();
@@ -2520,15 +2524,37 @@ mod tests {
     }
 
     /// 네트워크 창이 열려 있으면 로컬 목록 옆(넓을 때) 또는 아래(좁을 때)에 그려지고
-    /// 제목·목적지 고르기 안내가 보인다.
+    /// 서버 폴더의 파일 목록(이름·크기·시각)이 보인다.
     #[test]
     fn net_pane_is_drawn_alongside_the_local_list() {
+        use crate::ssh::sftp::RemoteEntry;
         let make_net = |app: &mut App| {
-            let mut st = crate::remote_ui::RemotePickState::new(
+            let mut st = crate::remote_ui::RemotePaneState::new(
                 "nas",
                 "/home/kyle",
                 "/home/kyle",
                 &["/".to_string()],
+            );
+            st.pending = Some((0, "/home/kyle".to_string()));
+            st.apply_list(
+                0,
+                "/home/kyle",
+                Ok(vec![
+                    RemoteEntry {
+                        name: "docs".into(),
+                        is_dir: true,
+                        is_symlink: false,
+                        size: 0,
+                        mtime: Some(1_700_000_000),
+                    },
+                    RemoteEntry {
+                        name: "report.txt".into(),
+                        is_dir: false,
+                        is_symlink: false,
+                        size: 2048,
+                        mtime: Some(1_700_000_000),
+                    },
+                ]),
             );
             st.status.clear();
             app.net = Some(st);
@@ -2537,12 +2563,12 @@ mod tests {
         // 넓은 화면 → 오른쪽에 붙는다(같은 줄에 로컬 목록과 네트워크 창이 함께).
         let rows = render_modal(140, 30, make_net);
         let text: String = rows.iter().map(|r| r.concat()).collect();
-        assert!(text.contains("Network nas"), "제목: {text}");
+        assert!(text.contains("Network nas — /home/kyle"), "제목: {text}");
         assert!(text.contains("Tab: local"), "키 안내: {text}");
-        let local_and_net_row = rows
-            .iter()
-            .any(|r| r.concat().contains("Network nas") && r.concat().contains("[ "));
-        assert!(local_and_net_row || text.contains("kyle"), "창 내용: {text}");
+        assert!(text.contains("docs"), "폴더 행: {text}");
+        assert!(text.contains("report.txt"), "파일 행: {text}");
+        assert!(text.contains("<DIR>"), "폴더 크기 표시: {text}");
+        assert!(text.contains("2.0K"), "파일 크기 표시: {text}");
 
         // 좁은 화면 → 하단에 붙는다(네트워크 창이 아래쪽 줄에만 있다).
         let rows = render_modal(90, 24, make_net);
@@ -2551,17 +2577,22 @@ mod tests {
         assert!(!top_has_net, "좁은 화면에서는 아래에 붙는다");
         assert!(bottom_has_net, "하단에 네트워크 창이 보인다");
 
-        // 목적지 고르기 중이면 제목이 바뀌고 Enter 안내가 나온다.
+        // Ctrl-P 로 반대쪽에서 고르는 중이면 제목이 바뀌고 Enter 안내가 나온다.
         let rows = render_modal(140, 30, |app| {
             make_net(app);
-            app.net_pick_target = true;
+            app.compare_pick = Some(crate::remote_ui::ComparePick {
+                want_dir: false,
+                source_name: "a.txt".to_string(),
+                source_path: "/local/a.txt".to_string(),
+                from_local: true,
+            });
             if let Some(st) = app.net.as_mut() {
-                st.status = "Choose the target folder — Enter: copy here  Esc: cancel".to_string();
+                st.status = "Select the file to compare with a.txt".to_string();
             }
         });
         let text: String = rows.iter().map(|r| r.concat()).collect();
-        assert!(text.contains("Target folder"), "제목: {text}");
-        assert!(text.contains("Enter: copy here"), "안내: {text}");
+        assert!(text.contains("Pick counterpart"), "제목: {text}");
+        assert!(text.contains("Enter: compare"), "안내: {text}");
         assert!(text.contains("Esc: cancel"), "안내: {text}");
     }
 }
@@ -3194,7 +3225,8 @@ fn draw_server_auth(
 
 /// Alt-N 네트워크 창 — 화면 오른쪽 또는 하단에 붙는 패널(로컬 목록과 함께 보인다).
 ///
-/// 포커스가 이 창에 있으면 테두리를 밝게, 아니면 어둡게 그린다. Ctrl-C 로 목적지 폴더를
+/// 서버의 현재 폴더를 로컬 목록과 같은 모양(이름·크기·시각)의 파일 목록으로 보여 준다.
+/// 포커스가 이 창에 있으면 테두리를 밝게, 아니면 어둡게 그린다. Ctrl-P 로 반대쪽 항목을
 /// 고르는 중이면 제목과 상태 줄에 그 안내를 보여 준다.
 pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
     let Some(st) = app.net.as_ref() else { return };
@@ -3202,29 +3234,32 @@ pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
         return;
     }
     let focused = app.net_focus;
-    let picking = app.net_pick_target;
+    let picking = app
+        .compare_pick
+        .as_ref()
+        .is_some_and(|p| !p.picker_is_local());
     let border = if picking || focused {
         Style::default().fg(Color::Cyan)
     } else {
         Style::default().fg(Color::DarkGray)
     };
     let title_name = if picking {
-        format!("Target folder — {}", trunc(&st.server_name, 18))
+        "Pick counterpart".to_string()
     } else {
-        format!("Network {}", trunc(&st.server_name, 20))
+        format!("Network {} — {}", st.server_name, st.path)
     };
+    // 제목에는 짧게, 자세한 키 안내는 아래 상태 줄에 쓴다(좁은 창에서 제목이 잘리지 않게).
     let keys: &[(&str, &str)] = if picking {
-        &[("Enter", "copy here"), ("Tab", "local"), ("Esc", "cancel")]
-    } else if focused {
-        &[("t", "path"), ("Tab", "local"), ("Esc", "close")]
+        &[("Enter", "compare"), ("Esc", "cancel")]
     } else {
-        &[("Tab", "network"), ("Ctrl-C", "copy")]
+        &[]
     };
+    let title = trunc(&popup_title(&title_name, keys), area.width as usize);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border)
         .title(Span::styled(
-            format!(" {} ", popup_title(&title_name, keys)),
+            format!(" {title} "),
             Style::default()
                 .fg(color(app.cfg.theme.fkey_key))
                 .add_modifier(Modifier::BOLD),
@@ -3235,107 +3270,113 @@ pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
         return;
     }
     let width = inner.width as usize;
-    // 아래쪽: Target 줄(높이가 4줄 이상이면) + 상태 줄.
-    let (tree_h, target_y) = if inner.height >= 4 {
-        (inner.height - 2, Some(inner.y + inner.height - 2))
-    } else {
-        (inner.height - 1, None)
-    };
+    let list_h = inner.height.saturating_sub(1).max(1) as usize;
     let status_y = inner.y + inner.height - 1;
-    let tree_h = tree_h.max(1) as usize;
-    // 트리
-    let rows = st.tree.visible_rows();
-    let off = st.tree.sel.saturating_sub(tree_h.saturating_sub(1));
+
+    let visible = st.visible();
+    let off = st.sel.saturating_sub(list_h.saturating_sub(1));
     let mut lines: Vec<Line> = Vec::new();
-    for (i, row) in rows.iter().enumerate().skip(off).take(tree_h) {
-        let selected = i == st.tree.sel;
-        let node = &st.tree.nodes[row.id];
-        let marker = if row.has_children {
-            if row.expanded {
-                "▾ "
+    let mut row_i = 0usize;
+    // `..` 행
+    if st.has_parent() {
+        if row_i >= off && row_i < off + list_h {
+            let selected = st.sel == row_i;
+            let text = pad_name(&trunc(&format!(" {}  ..", mark_cell(false)), width), width);
+            let style = if selected {
+                sel_style(app)
             } else {
-                "▸ "
-            }
-        } else {
-            "  "
-        };
-        let prefix_w = row.prefix.width() + 2;
-        let name = trunc(&node.name, width.saturating_sub(prefix_w));
-        let name_style = if selected {
-            sel_style(app)
-        } else {
-            Style::default().fg(color(app.cfg.theme.dir))
-        };
-        let line_style = if selected {
-            sel_style(app)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        let marker_style = if selected {
-            sel_style(app)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        let used = row.prefix.width() + 2 + name.width();
-        let rest = width.saturating_sub(used);
-        lines.push(Line::from(vec![
-            Span::styled(row.prefix.clone(), line_style),
-            Span::styled(marker, marker_style),
-            Span::styled(name, name_style),
-            Span::styled(" ".repeat(rest), name_style),
-        ]));
+                Style::default()
+                    .fg(color(app.cfg.theme.dir))
+                    .add_modifier(Modifier::BOLD)
+            };
+            lines.push(Line::from(Span::styled(text, style)));
+        }
+        row_i += 1;
+    }
+    for e in visible.iter() {
+        if row_i >= off + list_h {
+            break;
+        }
+        if row_i >= off {
+            let selected = st.sel == row_i;
+            let marked = st.marked.contains(&e.name);
+            let size = if e.is_dir {
+                "<DIR>".to_string()
+            } else {
+                crate::fsutil::size_with_unit(e.size)
+            };
+            let time = e
+                .mtime
+                .map(format_epoch)
+                .unwrap_or_else(|| "-".to_string());
+            let tail = format!("{:>9} {} ", size, time);
+            let tail_w = tail.width();
+            let name_w = width.saturating_sub(tail_w + 3);
+            let name = trunc(&e.name, name_w);
+            let style = if selected {
+                sel_style(app)
+            } else if e.is_dir {
+                Style::default()
+                    .fg(color(app.cfg.theme.dir))
+                    .add_modifier(Modifier::BOLD)
+            } else if e.name.starts_with('.') {
+                Style::default().fg(color(app.cfg.theme.hidden))
+            } else {
+                popup_style(app)
+            };
+            let mark = if marked { "*" } else { " " };
+            let used = 2 + name.width();
+            let rest = width.saturating_sub(used + tail_w);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {mark}"), style),
+                Span::styled(name, style),
+                Span::styled(" ".repeat(rest), style),
+                Span::styled(tail, style),
+            ]));
+        }
+        row_i += 1;
     }
     frame.render_widget(
         Paragraph::new(lines).style(popup_style(app)),
-        Rect::new(inner.x, inner.y, inner.width, tree_h as u16),
+        Rect::new(inner.x, inner.y, inner.width, list_h as u16),
     );
-    // Target 줄
-    let target_raw = format!(" Target: {}", st.target_text);
-    if let Some(y) = target_y {
-        let target_style = if st.focus_target {
-            input_field_style(app)
-        } else {
-            popup_style(app)
-        };
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                pad_name(&trunc(&target_raw, width), width),
-                target_style,
-            ))
-            .style(popup_style(app)),
-            Rect::new(inner.x, y, inner.width, 1),
-        );
-    }
-    // 입력 프롬프트 / 삭제 확인 / 상태
-    let (status_text, status_style, cursor_x) = match (&st.prompt, &st.confirm) {
-        (Some(prompt), _) => {
+
+    // 입력 프롬프트 / 삭제 확인 / 상태·도움말 한 줄
+    let (status_text, status_style) = match &st.prompt {
+        Some(prompt) => {
             let text = match prompt {
                 crate::remote_ui::RemotePrompt::Mkdir { text } => text.clone(),
                 crate::remote_ui::RemotePrompt::Rename { text, .. } => text.clone(),
+                crate::remote_ui::RemotePrompt::Go { text } => text.clone(),
             };
             let label = crate::remote_flow::prompt_title(prompt);
-            let raw = format!(" {} : {}", label, text);
-            let cx = inner.x + raw.width().min(width.saturating_sub(1)) as u16;
-            (raw, input_field_style(app), Some((cx, status_y)))
+            (format!(" {} : {}", label, text), input_field_style(app))
         }
-        (None, Some(path)) => (
-            format!(" Delete {} … (y/n)", path),
-            Style::default().fg(Color::LightRed),
-            None,
-        ),
-        (None, None) => (
-            format!(
-                " {}",
-                if st.status.is_empty() {
-                    "Up/Down: move  Left/Right: fold  .: hidden  F2: rescan  F3: drive  F6: rename  F7: mkdir  F8: delete"
-                        .to_string()
-                } else {
-                    st.status.clone()
-                }
+        None => match &st.confirm {
+            Some(path) => (
+                format!(" Delete {} … (y/n)", path),
+                Style::default().fg(Color::LightRed),
             ),
-            Style::default().fg(Color::Gray),
-            None,
-        ),
+            None => {
+                let text = if st.busy {
+                    if st.status.is_empty() {
+                        " Loading…".to_string()
+                    } else {
+                        format!(" {}", st.status)
+                    }
+                } else if st.status.is_empty() {
+                    if focused {
+                        " Tab: local  Ctrl-C: copy  Ctrl-P: compare  Esc: close"
+                            .to_string()
+                    } else {
+                        " Tab: network  Ctrl-C: copy  Ctrl-P: compare".to_string()
+                    }
+                } else {
+                    format!(" {}", st.status)
+                };
+                (text, Style::default().fg(Color::Gray))
+            }
+        },
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
@@ -3345,13 +3386,27 @@ pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
         .style(popup_style(app)),
         Rect::new(inner.x, status_y, inner.width, 1),
     );
-    if let Some((cx, cy)) = cursor_x {
-        paint_cursor(app, frame, cx, cy);
-    } else if st.focus_target {
-        if let Some(y) = target_y {
-            let cx = inner.x + target_raw.width().min(width.saturating_sub(1)) as u16;
-            paint_cursor(app, frame, cx, y);
+    // 입력 중이면 커서를 글자 끝에 둔다.
+    if let Some(prompt) = &st.prompt {
+        if focused {
+            let text = match prompt {
+                crate::remote_ui::RemotePrompt::Mkdir { text } => text.clone(),
+                crate::remote_ui::RemotePrompt::Rename { text, .. } => text.clone(),
+                crate::remote_ui::RemotePrompt::Go { text } => text.clone(),
+            };
+            let raw = format!(" {} : {}", crate::remote_flow::prompt_title(prompt), text);
+            let cx = inner.x + raw.width().min(width.saturating_sub(1)) as u16;
+            paint_cursor(app, frame, cx, status_y);
         }
+    }
+}
+
+/// 표시 칸(`*` 또는 공백)을 만든다.
+fn mark_cell(marked: bool) -> &'static str {
+    if marked {
+        "*"
+    } else {
+        " "
     }
 }
 

@@ -436,3 +436,39 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   `alt_n_opens_a_docked_network_window_with_the_local_list_usable`,
   `ctrl_c_is_local_copy_without_the_window_and_network_copy_with_it`,
   `accept_target_without_ctrl_c_does_not_upload`.
+
+## 26. 양방향 파일 목록 + Ctrl-P 비교 (2026-12-17)
+
+- **원격 창 = 파일 목록** — NCD 트리를 버리고 로컬 목록과 같은 모양의 원격 폴더 파일 목록으로
+  바꿨다(`RemotePaneState`: path·entries·sel·marked·show_hidden·drives). 행 0 은 `..`(루트가
+  아니면). `Enter` 로 폴더 열기, `Left`/`Backspace` 부모, `.` 숨김, `Space` 표시,
+  `Ctrl-A` 전체 표시, `F2` 다시 읽기, `F3` 다음 드라이브, `F6`/`F7`/`F8` 관리, `t` 경로 이동,
+  `Esc` 창 닫기. 목록 응답은 요청 번호가 맞을 때만 반영한다(`apply_list`).
+- **양방향 복사(Ctrl-C)** — 포커스가 있는 창의 선택(표시한 것 또는 커서 항목)을 반대쪽 창의
+  현재 폴더로 복사한다. 로컬 → 원격은 `spawn_upload_selection`(워커가 walk_local 로 계획),
+  원격 → 로컬은 `spawn_download`(워커가 walk_remote 로 계획) — 다운로드 엔진 추가:
+  part 파일 + `.meta` + 이어받기(원격 원본 앞부분과 바이트 비교) + 로컬 백업 3단계 교체,
+  충돌 창은 업로드와 같은 `TaskMsg::Conflict` 를 쓴다. 폴더 하나만 고르면 같은 이름으로.
+- **Ctrl-P 비교** — 포커스 창의 선택 항목(파일/폴더)을 `ComparePick` 으로 기억하고 반대쪽 창을
+  고르기 모드(`Pick counterpart`)로 바꾼다. 반대쪽에서 같은 종류를 골라 `Enter` 하면
+  파일-파일은 `compare_single_file`(크기·시각 규칙, 보기 전용), 폴더-폴더는 `spawn_compare`
+  (결과 창에서 `c`/`a` 업로드). 종류가 다르면 안내만 하고 계속 고르게 하며 `Esc` 로 취소.
+- **C16 리뷰 반영** — 비교 입력은 `CompareCtx`(진행 중)·`CompareState.upload`(완료 후)에
+  스냅샷으로 고정해 복사 원본이 바뀌어도 섞이지 않는다. 새 복사/비교는 진행 중 비교를
+  취소하고 결과를 버린다(`cancel_compare_job`). 목적지 선택 상태(`net_pick_target`/`armed`)를
+  없애 업로드 뒤 Enter 로 같은 복사가 다시 시작되는 문제도 사라졌다.
+- 제거: `RemoteTree`/`RemoteNode`/`RemoteVisibleRow`, `RemotePickState`, `TransferFlow`,
+  `Modal::RemotePick`, `CompareState.back`.
+- 테스트: `remote_pane_lists_files_and_dirs_with_a_parent_row`,
+  `remote_pane_hidden_toggle_marks_and_copy_names`,
+  `remote_pane_applies_only_its_own_list_response`, `remote_pane_cycles_drives`,
+  `compare_pick_expects_the_same_kind_on_the_other_pane`,
+  `net_pane_is_drawn_alongside_the_local_list`(파일 목록 렌더),
+  `ctrl_c_copies_between_the_panes`, `remote_folder_selection_downloads_the_whole_folder`,
+  `ctrl_p_compares_two_files_after_picking_the_other_side`,
+  `ctrl_p_compares_two_folders_after_picking_the_other_side`,
+  `starting_a_copy_cancels_the_running_compare`,
+  `download_writes_files_including_empty_ones`, `download_conflict_can_skip_or_overwrite`,
+  `download_reports_missing_remote_names`.
+
+검증: `cargo test --locked` 255 passed, 3타깃 `cargo check` 경고 0, 0.16.6 빌드.

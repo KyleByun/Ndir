@@ -2,6 +2,7 @@
 //!
 //! 서버 목록 자체는 `servers.rs`(servers.json)에 있고, 여기에는 창을 다루는 상태만 둔다.
 
+use std::collections::HashSet;
 use std::sync::mpsc::Receiver;
 
 use crate::servers::{AuthKind, ServerDef};
@@ -492,11 +493,6 @@ pub struct ProbeJob {
 mod tests {
     use super::*;
 
-    /// 응답 요청 결과에서 경로만 꺼낸다(노드 번호는 별도로 확인).
-    fn req_path(r: Option<(usize, String)>) -> Option<String> {
-        r.map(|(_, p)| p)
-    }
-
     #[test]
     fn edit_applies_text_to_the_right_field() {
         let mut st = ServerEditState::new(ServerDef::blank(), String::new(), true);
@@ -628,301 +624,179 @@ mod tests {
         assert!(agent.label(&KeyChoice::Manual).contains("path"));
     }
 
+    fn dir_entry(name: &str) -> RemoteEntry {
+        RemoteEntry {
+            name: name.to_string(),
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            mtime: None,
+        }
+    }
+
+    fn file_entry(name: &str, size: u64, mtime: u64) -> RemoteEntry {
+        RemoteEntry {
+            name: name.to_string(),
+            is_dir: false,
+            is_symlink: false,
+            size,
+            mtime: Some(mtime),
+        }
+    }
+
+    /// 목록 응답을 받은 원격 창(테스트용).
+    fn loaded_pane(path: &str, entries: Vec<RemoteEntry>) -> RemotePaneState {
+        let mut st = RemotePaneState::new("nas", "/home/kyle", path, &["/".to_string()]);
+        st.pending = Some((1, path.to_string()));
+        assert!(st.apply_list(1, path, Ok(entries)));
+        st
+    }
+
+    /// 원격 창은 폴더 내용을 파일 목록으로 보여 준다 — `..` 행과 폴더·파일 행.
     #[test]
-    fn remote_tree_lists_drives_like_ncd() {
-        let drives = vec!["C:/".to_string(), "D:/".to_string()];
-        let tree = RemoteTree::new(&drives, "D:/Users/kyle");
-        let rows = tree.visible_rows();
-        let names: Vec<String> = rows
-            .iter()
-            .map(|r| tree.nodes[r.id].name.clone())
-            .collect();
-        // 드라이브 두 개가 최상위 행이고, D: 가 펼쳐져 Users/kyle 사슬이 보인다.
-        assert_eq!(
-            names,
+    fn remote_pane_lists_files_and_dirs_with_a_parent_row() {
+        let mut st = loaded_pane(
+            "/home/kyle",
+            vec![dir_entry("docs"), file_entry("a.txt", 10, 100)],
+        );
+        assert!(st.has_parent());
+        assert_eq!(st.path, "/home/kyle");
+        assert!(!st.busy);
+        // 행 0 은 `..`, 그 다음이 목록 항목.
+        assert_eq!(st.row_count(), 3);
+        assert!(st.parent_selected());
+        assert_eq!(st.selected_path().as_deref(), Some("/home"));
+        assert!(st.selected().is_none(), "부모 행은 항목이 아니다");
+
+        st.sel = 1;
+        let e = st.selected().expect("docs");
+        assert_eq!((e.name.as_str(), e.is_dir), ("docs", true));
+        assert_eq!(st.selected_path().as_deref(), Some("/home/kyle/docs"));
+        st.sel = 2;
+        assert_eq!(st.selected().unwrap().name, "a.txt");
+        assert_eq!(st.selected().unwrap().size, 10);
+
+        // 루트에는 `..` 행이 없다.
+        let root = RemotePaneState::new("nas", "/home/kyle", "/", &["/".to_string()]);
+        assert!(!root.has_parent());
+        let win = RemotePaneState::new("nas", "C:/Users/k", "C:/", &["C:/".to_string()]);
+        assert!(!win.has_parent(), "Windows 드라이브 루트에도 `..` 없음");
+    }
+
+    /// 숨김 토글과 마크(복사 대상) 동작.
+    #[test]
+    fn remote_pane_hidden_toggle_marks_and_copy_names() {
+        let mut st = loaded_pane(
+            "/data",
             vec![
-                "C:".to_string(),
-                "D:".to_string(),
-                "Users".to_string(),
-                "kyle".to_string()
-            ]
+                dir_entry("docs"),
+                file_entry("a.txt", 1, 1),
+                file_entry(".hidden", 2, 2),
+            ],
         );
-        // C: 는 아직 안 읽었으므로 자식이 있다고 표시(로딩 전), 열려 있지 않다.
-        assert!(!tree.nodes[tree.drives[0]].expanded);
-        assert_eq!(tree.selected_path().as_deref(), Some("D:/Users/kyle"));
-        assert!(tree.is_drive_root("C:/"));
-        assert!(tree.is_drive_root("D:/"));
-        assert!(!tree.is_drive_root("D:/Users"));
+        assert_eq!(st.row_count(), 3, "`..` + docs + a.txt (.hidden 은 숨김)");
+        assert!(st.visible().iter().all(|e| e.name != ".hidden"));
 
-        // F3 — 다음 드라이브로 옮기고, 아직 전체 목록을 안 읽었으면 노드 번호·경로를 돌려준다.
-        let mut tree = tree;
-        let (node, want) = tree.cycle_drive().expect("C: 요청");
-        assert_eq!(want, "C:/");
-        assert_eq!(node, tree.drives[0]);
-        assert_eq!(tree.selected_path().as_deref(), Some("C:/"));
-        // 다시 누르면 D: 로 돌아오며, D: 도 사슬만 있는 상태라 전체 목록을 요청한다.
-        let back = req_path(tree.cycle_drive());
-        assert_eq!(back.as_deref(), Some("D:/"));
-        assert!(tree.selected_path().unwrap().starts_with("D:/"));
-        // 세 번째는 C: 로 가지만 이미 목록을 기다리는 중이라 다시 요청하지 않는다.
-        assert!(tree.cycle_drive().is_none());
+        // 마크가 없으면 선택 항목이 복사 대상.
+        st.sel = 2; // a.txt
+        assert_eq!(st.copy_names(), vec!["a.txt".to_string()]);
+
+        // Space 로 표시하면 표시한 것만 대상이 된다.
+        st.toggle_mark();
+        assert!(st.marked.contains("a.txt"));
+        st.sel = 1; // docs
+        st.toggle_mark();
+        assert_eq!(st.copy_names(), vec!["a.txt".to_string(), "docs".to_string()]);
+        let items = st.selected_items();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|(n, d)| n == "docs" && *d));
+
+        // 부모 행만 선택했고 마크도 없으면 복사 대상 없음.
+        st.marked.clear();
+        st.sel = 0;
+        assert!(st.copy_names().is_empty());
+        assert!(st.parent_selected());
+
+        // Ctrl-A: 보이는 항목 모두 표시 / 모두 해제.
+        st.toggle_all_marks();
+        assert_eq!(st.marked.len(), 2, "보이는 항목만 표시(숨김 제외)");
+        st.toggle_all_marks();
+        assert!(st.marked.is_empty());
+
+        // 숨김 토글 — `.hidden` 이 보인다.
+        st.toggle_hidden();
+        assert!(st.visible().iter().any(|e| e.name == ".hidden"));
+        // 표시한 이름 중 지금 폴더에 없는 것은 복사 대상에서 빠진다.
+        st.marked.clear();
+        st.marked.insert("a.txt".to_string());
+        st.marked.insert("gone.txt".to_string());
+        assert_eq!(st.copy_names(), vec!["a.txt".to_string()]);
     }
 
-    /// 사슬 노드는 실제 목록을 읽은 것이 아니므로 펼치면 원격의 전체 자식을 읽는다.
+    /// 목록 응답은 요청 번호가 맞을 때만 반영하고 실패하면 상태만 알린다.
     #[test]
-    fn remote_tree_chain_nodes_list_their_real_children() {
-        let dir_entry = |name: &str| RemoteEntry {
-            name: name.to_string(),
-            is_dir: true,
-            is_symlink: false,
-            size: 0,
-            mtime: None,
-        };
-        let mut tree = RemoteTree::new(&["/".to_string()], "/home/user");
-        let id_of = |tree: &RemoteTree, path: &str| -> usize {
-            tree.nodes.iter().position(|n| n.path == path).unwrap()
-        };
-        let root_id = id_of(&tree, "/");
-        let home_id = id_of(&tree, "/home");
-        assert!(!tree.nodes[root_id].loaded, "사슬 노드는 목록을 안 읽었다");
-        assert!(!tree.nodes[home_id].loaded);
-        assert!(tree.nodes[home_id].expanded, "사슬은 펼쳐진 채로 보인다");
+    fn remote_pane_applies_only_its_own_list_response() {
+        let mut st = RemotePaneState::new("nas", "/home/kyle", "/home/kyle", &["/".to_string()]);
+        st.pending = Some((7, "/home/kyle/docs".to_string()));
+        st.busy = true;
+        // 다른 요청 번호는 무시.
+        assert!(!st.apply_list(6, "/other", Ok(vec![dir_entry("x")])));
+        assert!(st.busy);
+        assert_eq!(st.path, "/home/kyle");
+        // 맞는 응답이 오면 경로·목록·선택을 바꾼다.
+        assert!(st.apply_list(7, "/home/kyle/docs", Ok(vec![file_entry("b.txt", 5, 50)])));
+        assert_eq!(st.path, "/home/kyle/docs");
+        assert!(!st.busy);
+        assert_eq!(st.sel, 0);
+        assert_eq!(st.selected_path().as_deref(), Some("/home/kyle"), "`..` 행이 먼저");
 
-        // /home 을 펼치면(이미 펼쳐져 있어도) 목록 요청 경로를 돌려준다.
-        let rows = tree.visible();
-        tree.sel = rows.iter().position(|&id| id == home_id).unwrap();
-        let (node, want) = tree.expand().expect("목록 요청");
-        assert_eq!(node, home_id);
-        assert_eq!(want, "/home");
-        assert!(tree.nodes[home_id].loading);
-        tree.set_children(node, &[dir_entry("user"), dir_entry("other")]);
-        let names: Vec<String> = tree
-            .visible_rows()
-            .iter()
-            .map(|r| tree.nodes[r.id].name.clone())
-            .collect();
-        assert!(
-            names.contains(&"other".to_string()),
-            "형제 폴더가 보인다: {names:?}"
-        );
-        let user_id = id_of(&tree, "/home/user");
-        assert!(tree.nodes[user_id].expanded, "원래 사슬 노드의 펼침 유지");
-
-        // 루트 "/" 도 같은 방식 — /etc 같은 형제가 보인다.
-        let rows = tree.visible();
-        tree.sel = rows.iter().position(|&id| id == root_id).unwrap();
-        let (node, want) = tree.expand().expect("목록 요청");
-        assert_eq!(node, root_id);
-        assert_eq!(want, "/");
-        tree.set_children(node, &[dir_entry("home"), dir_entry("etc")]);
-        let names: Vec<String> = tree
-            .visible_rows()
-            .iter()
-            .map(|r| tree.nodes[r.id].name.clone())
-            .collect();
-        assert!(names.contains(&"etc".to_string()), "루트 형제: {names:?}");
-        assert!(tree.nodes[root_id].expanded);
+        // 실패하면 경로는 그대로, 상태만 알린다.
+        st.pending = Some((8, "/nope".to_string()));
+        st.busy = true;
+        assert!(st.apply_list(8, "/nope", Err("no such dir".to_string())));
+        assert_eq!(st.path, "/home/kyle/docs");
+        assert!(!st.busy);
+        assert!(st.status.contains("no such dir"));
     }
 
-    /// 화면에 붙은 순서(먼저 `/`, 다음 `/home`)로 펼쳐도 응답이 화면의 노드에 쌓인다.
-    ///
-    /// 예전에는 `/` 응답이 새 `/home` 노드를 만들어 화면에 붙이고, 뒤이은 `/home` 응답이
-    /// 화면 밖 옛 사슬 노드에 들어가 형제 폴더가 영원히 안 보였다.
+    /// F3 — 소속 드라이브를 가장 긴 일치로 찾아 다음 드라이브로 간다.
     #[test]
-    fn remote_tree_responses_land_on_the_visible_node() {
-        let dir = |name: &str| RemoteEntry {
-            name: name.to_string(),
-            is_dir: true,
-            is_symlink: false,
-            size: 0,
-            mtime: None,
-        };
-        let mut tree = RemoteTree::new(&["/".to_string()], "/home/user");
-        let id_of = |tree: &RemoteTree, path: &str| -> Option<usize> {
-            tree.nodes.iter().position(|n| n.path == path)
-        };
-        let select = |tree: &mut RemoteTree, path: &str| {
-            let rows = tree.visible();
-            let id = tree.nodes.iter().position(|n| n.path == path).unwrap();
-            tree.sel = rows.iter().position(|&r| r == id).unwrap();
-        };
-
-        // 1) 먼저 `/` 를 펼친다.
-        select(&mut tree, "/");
-        let (node, _) = tree.expand().expect("목록 요청");
-        tree.set_children(node, &[dir("home"), dir("etc")]);
-        let root_home = id_of(&tree, "/home").unwrap();
-        let root_id = id_of(&tree, "/").unwrap();
-        assert!(
-            tree.nodes[root_id].children.contains(&root_home),
-            "같은 경로의 사슬 `/home` 노드를 새로 만들지 않고 다시 쓴다"
-        );
-        let home_nodes = tree.nodes.iter().filter(|n| n.path == "/home").count();
-        assert_eq!(home_nodes, 1, "같은 경로 노드는 하나만");
-
-        // 2) 이어서 보이는 `/home` 을 펼친다 — 응답이 화면의 노드에 들어간다.
-        select(&mut tree, "/home");
-        let (node, want) = tree.expand().expect("목록 요청");
-        assert_eq!(node, root_home);
-        assert_eq!(want, "/home");
-        tree.set_children(node, &[dir("user"), dir("other")]);
-        let names: Vec<String> = tree
-            .visible_rows()
-            .iter()
-            .map(|r| tree.nodes[r.id].name.clone())
-            .collect();
-        assert!(
-            names.contains(&"other".to_string()),
-            "형제 폴더가 화면에 보인다: {names:?}"
-        );
-        assert!(!tree.nodes[root_home].loading);
-        assert!(tree.nodes[root_home].loaded);
-
-        // 3) 실패하면 화면의 노드가 다시 요청 가능 상태가 된다(재시도).
-        let other = id_of(&tree, "/home/other").unwrap();
-        select(&mut tree, "/home/other");
-        assert_eq!(req_path(tree.expand()).as_deref(), Some("/home/other"));
-        assert!(tree.expand().is_none(), "기다리는 동안 재요청 안 함");
-        tree.mark_failed(other);
-        assert!(!tree.nodes[other].expanded, "실패하면 접힌다");
-        assert!(!tree.nodes[other].loading);
-        select(&mut tree, "/home/other");
-        assert!(
-            req_path(tree.expand()).as_deref() == Some("/home/other"),
-            "실패 뒤 다시 펼치면 다시 요청한다"
-        );
-        assert!(tree.nodes[other].loading);
+    fn remote_pane_cycles_drives() {
+        let drives = vec!["/".to_string(), "/mnt/a".to_string(), "/mnt/b".to_string()];
+        let st = RemotePaneState::new("nas", "/home/kyle", "/mnt/a/data", &drives);
+        assert_eq!(st.next_drive().as_deref(), Some("/mnt/b"));
+        let st = RemotePaneState::new("nas", "/home/kyle", "/mnt/b", &drives);
+        assert_eq!(st.next_drive().as_deref(), Some("/"));
+        let st = RemotePaneState::new("nas", "/home/kyle", "/home/kyle", &drives);
+        assert_eq!(st.next_drive().as_deref(), Some("/mnt/a"));
+        // 드라이브가 하나면 순환 없음.
+        let one = RemotePaneState::new("nas", "/", "/", &["/".to_string()]);
+        assert_eq!(one.next_drive(), None);
+        // Windows 드라이브.
+        let win = RemotePaneState::new("win", "C:/Users/k", "C:/Users/k", &["C:/".to_string(), "D:/".to_string()]);
+        assert_eq!(win.next_drive().as_deref(), Some("D:/"));
     }
 
-    /// 최상위 드라이브 행과 같은 경로의 하위 폴더 행은 별개 노드로 유지된다.
-    ///
-    /// `/` 아래 `/mnt` 를 읽어 `/mnt/a` 를 만들 때 드라이브 행 `/mnt/a` 를 재사용하면
-    /// 그 행의 이름·깊이가 하위 폴더 값으로 덮여 최상위 드라이브 표시가 망가진다.
+    /// 반대쪽에서 고르는 비교(Ctrl-P) 상태 — 파일·폴더 종류 확인.
     #[test]
-    fn remote_tree_keeps_drive_rows_separate_from_child_rows() {
-        let dir = |name: &str| RemoteEntry {
-            name: name.to_string(),
-            is_dir: true,
-            is_symlink: false,
-            size: 0,
-            mtime: None,
+    fn compare_pick_expects_the_same_kind_on_the_other_pane() {
+        let pick = ComparePick {
+            want_dir: false,
+            source_name: "a.txt".to_string(),
+            source_path: "/local/a.txt".to_string(),
+            from_local: true,
         };
-        let drives = vec![
-            "/".to_string(),
-            "/mnt/a".to_string(),
-            "/mnt/b".to_string(),
-        ];
-        let mut tree = RemoteTree::new(&drives, "/home/user");
-        let root_drive = tree.drives[0];
-        let drive_a = tree.drives[1];
-        assert_eq!(tree.nodes[drive_a].name, "/mnt/a");
-        assert_eq!(tree.nodes[drive_a].depth, 0);
-
-        let select_id = |tree: &mut RemoteTree, id: usize| {
-            let rows = tree.visible();
-            tree.sel = rows.iter().position(|&r| r == id).unwrap();
+        assert!(!pick.want_dir);
+        // 시작 쪽이 로컬이면 반대쪽(고르는 쪽)은 원격 창이다.
+        assert!(!pick.picker_is_local());
+        let remote_start = ComparePick {
+            want_dir: true,
+            source_name: "docs".to_string(),
+            source_path: "/home/kyle/docs".to_string(),
+            from_local: false,
         };
-
-        // 1) `/` 를 펼친다 — `mnt` 자식이 생긴다.
-        select_id(&mut tree, root_drive);
-        let (node, _) = tree.expand().expect("목록 요청");
-        assert_eq!(node, root_drive);
-        tree.set_children(node, &[dir("home"), dir("mnt"), dir("etc")]);
-        let mnt_child = tree.nodes[root_drive]
-            .children
-            .iter()
-            .copied()
-            .find(|&c| tree.nodes[c].path == "/mnt")
-            .expect("/mnt 자식");
-        assert_ne!(mnt_child, drive_a);
-
-        // 2) `/mnt` 목록에 `a` 가 있어도 드라이브 행 `/mnt/a` 는 그대로다.
-        select_id(&mut tree, mnt_child);
-        let (node, _) = tree.expand().expect("목록 요청");
-        assert_eq!(node, mnt_child);
-        tree.set_children(node, &[dir("a"), dir("b")]);
-        let child_a = tree.nodes[mnt_child]
-            .children
-            .iter()
-            .copied()
-            .find(|&c| tree.nodes[c].path == "/mnt/a")
-            .expect("/mnt/a 자식");
-        assert_ne!(child_a, drive_a, "드라이브 행을 재사용하지 않는다");
-        assert_eq!(tree.nodes[drive_a].name, "/mnt/a", "드라이브 이름 유지");
-        assert_eq!(tree.nodes[drive_a].depth, 0, "드라이브 깊이 유지");
-        assert_eq!(tree.nodes[drive_a].children.len(), 0, "드라이브 행은 안 건드림");
-        assert_eq!(tree.nodes[child_a].name, "a");
-        assert_eq!(tree.nodes[child_a].depth, 2);
-
-        // 최상위 드라이브 행 세 개가 모두 보이고 이름·깊이가 그대로다.
-        let rows = tree.visible_rows();
-        let tops: Vec<String> = rows
-            .iter()
-            .filter(|r| tree.nodes[r.id].depth == 0)
-            .map(|r| tree.nodes[r.id].name.clone())
-            .collect();
-        assert_eq!(tops, vec!["/", "/mnt/a", "/mnt/b"]);
-
-        // 3) 하위 폴더 행에서 F3 — 소속 드라이브(/mnt/a)의 다음은 /mnt/b.
-        select_id(&mut tree, child_a);
-        let (node, want) = tree.cycle_drive().expect("/mnt/b 요청");
-        assert_eq!(want, "/mnt/b");
-        assert_eq!(node, tree.drives[2]);
-        assert_eq!(tree.selected_path().as_deref(), Some("/mnt/b"));
-
-        // 4) 드라이브 행에서 F3 도 같은 순서 — /mnt/a 다음은 /mnt/b.
-        let drive_a_next = tree.cycle_drive(); // /mnt/b → /
-        assert!(drive_a_next.is_none(), "/ 는 이미 목록을 읽은 상태");
-        assert_eq!(tree.selected_path().as_deref(), Some("/"));
-    }
-
-    /// Unix 는 `/` 와 마운트가 함께 있으므로 가장 긴 일치로 소속 드라이브를 찾아야 한다.
-    #[test]
-    fn remote_tree_cycle_drive_uses_the_longest_matching_drive() {
-        let drives = vec![
-            "/".to_string(),
-            "/mnt/a".to_string(),
-            "/mnt/b".to_string(),
-        ];
-        let mut tree = RemoteTree::new(&drives, "/mnt/a/data");
-        let id_of = |tree: &RemoteTree, path: &str| -> usize {
-            tree.nodes.iter().position(|n| n.path == path).unwrap()
-        };
-        let data_id = id_of(&tree, "/mnt/a/data");
-        let rows = tree.visible();
-        tree.sel = rows.iter().position(|&id| id == data_id).unwrap();
-        // /mnt/a 아래에 있으므로 다음은 /mnt/b 이어야 한다(/ 로 판단하면 /mnt/a 로 되돌아온다).
-        let want = req_path(tree.cycle_drive());
-        assert_eq!(want.as_deref(), Some("/mnt/b"));
-        assert_eq!(tree.selected_path().as_deref(), Some("/mnt/b"));
-        // 한 번 더 → / 로 돌아간다.
-        let want = req_path(tree.cycle_drive());
-        assert_eq!(want.as_deref(), Some("/"));
-        // 또 → /mnt/a
-        let want = req_path(tree.cycle_drive());
-        assert_eq!(want.as_deref(), Some("/mnt/a"));
-    }
-
-    #[test]
-    fn remote_tree_single_drive_has_no_cycle() {
-        let tree = RemoteTree::new(&["/".to_string()], "/home/kyle");
-        assert_eq!(tree.drives_len(), 1);
-        let mut tree = tree;
-        assert_eq!(tree.cycle_drive(), None, "드라이브가 하나면 F3 동작 없음");
-        let names: Vec<String> = tree
-            .visible_rows()
-            .iter()
-            .map(|r| tree.nodes[r.id].name.clone())
-            .collect();
-        assert_eq!(names, vec!["/".to_string(), "home".to_string(), "kyle".to_string()]);
-    }
-
-    #[test]
-    fn drive_label_shows_the_letter_for_windows_roots() {
-        assert_eq!(drive_label("C:/"), "C:");
-        assert_eq!(drive_label("d:/"), "d:");
-        assert_eq!(drive_label("/"), "/");
-        assert_eq!(drive_label("/Volumes/usb"), "/Volumes/usb");
+        assert!(remote_start.picker_is_local());
+        assert!(remote_start.want_dir);
     }
 
     #[test]
@@ -1010,521 +884,312 @@ impl ServerAuthState {
     }
 }
 
-/// 원격 트리에서 화면에 그릴 한 줄.
-#[derive(Clone, Debug)]
-pub struct RemoteVisibleRow {
-    pub id: usize,
-    pub prefix: String,
-    pub expanded: bool,
-    pub has_children: bool,
-}
-
-/// 원격 폴더 트리의 한 노드.
-#[derive(Clone, Debug)]
-pub struct RemoteNode {
+/// 원격 창(오른쪽/하단 패널) 상태 — 서버의 현재 폴더 내용을 로컬 목록과 같은 모양으로 보여 준다.
+pub struct RemotePaneState {
+    pub server_name: String,
+    /// 접속한 서버의 홈.
+    pub home: String,
+    /// 지금 보고 있는 원격 폴더.
     pub path: String,
-    pub name: String,
-    pub depth: usize,
-    pub expanded: bool,
-    pub loaded: bool,
-    pub loading: bool,
-    pub hidden: bool,
-    pub children: Vec<usize>,
-}
-
-/// 원격 폴더 트리(폴더만 보여 준다 — NCD 모양).
-///
-/// 드라이브/볼륨이 2개 이상이면 각각이 최상위 행이 된다(로컬 NCD 와 같은 모양). Windows
-/// 서버는 `C:`, `D:` …, 그 밖의 서버는 `/` 와 마운트 지점(`/Volumes/*`, `/mnt/*`, …)이다.
-#[derive(Clone, Debug)]
-pub struct RemoteTree {
-    pub nodes: Vec<RemoteNode>,
-    /// 최상위 드라이브 노드 번호(순서대로).
-    pub drives: Vec<usize>,
-    /// 드라이브 경로 목록(다시 읽을 때 구조를 재구성하는 데 쓴다).
-    pub drive_paths: Vec<String>,
-    /// 기준 폴더(현재 위치) 노드 번호 — 처음 목록 요청을 보낼 노드.
-    pub root_id: usize,
-    /// 보이는 목록에서의 선택 위치.
+    /// 폴더 내용(숨김 포함, 폴더 먼저 이름 순 — `list_dir` 정렬 그대로).
+    pub entries: Vec<RemoteEntry>,
+    /// 화면 행 위치(0 = `..` 행, `..` 가 없으면 첫 항목).
     pub sel: usize,
     pub show_hidden: bool,
+    /// Space 로 표시한 이름들(복사·비교 대상).
+    pub marked: HashSet<String>,
+    /// 최상위 드라이브/볼륨(F3 순환용).
+    pub drives: Vec<String>,
+    pub status: String,
+    pub prompt: Option<RemotePrompt>,
+    /// 삭제 확인 중인 원격 경로.
+    pub confirm: Option<String>,
+    /// 목록 응답을 기다리는 요청(요청 번호, 경로).
+    pub pending: Option<(u64, String)>,
+    /// 작업이 끝나면 다시 읽을 폴더.
+    pub refresh_path: Option<String>,
+    pub next_id: u64,
+    /// 연결·목록·작업 중이면 키 입력을 잠근다.
+    pub busy: bool,
 }
 
-/// 드라이브 행에 보여 줄 이름 — Windows 드라이브 루트는 `C:`, 나머지는 경로 그대로.
-pub fn drive_label(path: &str) -> String {
-    match crate::ssh::windows_drive(path) {
-        Some(letter) if path.trim_end_matches('/').len() <= 2 => format!("{letter}:"),
-        _ => path.to_string(),
+impl RemotePaneState {
+    /// 서버 연결 직후의 원격 창(처음 경로는 서버의 remote_dir 또는 홈).
+    pub fn new(server_name: &str, home: &str, path: &str, drives: &[String]) -> RemotePaneState {
+        let path = crate::ssh::normalize_remote(path);
+        RemotePaneState {
+            server_name: server_name.to_string(),
+            home: home.to_string(),
+            path,
+            entries: Vec::new(),
+            sel: 0,
+            show_hidden: false,
+            marked: HashSet::new(),
+            drives: drives.to_vec(),
+            status: String::new(),
+            prompt: None,
+            confirm: None,
+            pending: None,
+            refresh_path: None,
+            next_id: 1,
+            busy: true,
+        }
     }
+
+    /// `..` 행이 있는지 — 루트(`/`, `C:/`)면 없다.
+    pub fn has_parent(&self) -> bool {
+        crate::ssh::remote_parent(&self.path) != self.path
+    }
+
+    /// 보이는 항목(숨김 설정에 따라).
+    pub fn visible(&self) -> Vec<&RemoteEntry> {
+        self.entries
+            .iter()
+            .filter(|e| self.show_hidden || !e.name.starts_with('.'))
+            .collect()
+    }
+
+    /// 화면에 그릴 행 수(`..` 포함).
+    pub fn row_count(&self) -> usize {
+        self.visible().len() + usize::from(self.has_parent())
+    }
+
+    /// 지금 선택한 항목(부모 행이면 None).
+    pub fn selected(&self) -> Option<&RemoteEntry> {
+        let off = usize::from(self.has_parent());
+        if self.sel < off {
+            return None;
+        }
+        self.visible().get(self.sel - off).copied()
+    }
+
+    /// `..` 행에 선택이 있는지.
+    pub fn parent_selected(&self) -> bool {
+        self.has_parent() && self.sel == 0
+    }
+
+    /// 선택한 항목의 전체 경로(부모 행이면 부모 경로).
+    pub fn selected_path(&self) -> Option<String> {
+        if self.parent_selected() {
+            return Some(crate::ssh::remote_parent(&self.path));
+        }
+        self.selected()
+            .map(|e| crate::ssh::remote_join(&self.path, &e.name))
+    }
+
+    /// 선택을 행 범위 안으로 맞춘다.
+    pub fn clamp_sel(&mut self) {
+        let n = self.row_count();
+        self.sel = self.sel.min(n.saturating_sub(1));
+    }
+
+    pub fn move_sel(&mut self, delta: i32) {
+        let n = self.row_count();
+        if n == 0 {
+            self.sel = 0;
+            return;
+        }
+        let next = self.sel as i32 + delta;
+        self.sel = next.clamp(0, n as i32 - 1) as usize;
+    }
+
+    /// 숨김 항목 표시를 뒤집는다(선택은 범위 안으로).
+    pub fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.clamp_sel();
+    }
+
+    /// 선택 항목을 표시/해제(Space).
+    pub fn toggle_mark(&mut self) {
+        let Some(name) = self.selected().map(|e| e.name.clone()) else {
+            return;
+        };
+        if !self.marked.remove(&name) {
+            self.marked.insert(name);
+        }
+    }
+
+    /// 보이는 항목을 모두 표시하거나(하나라도 빠졌으면) 모두 해제한다(Ctrl-A).
+    pub fn toggle_all_marks(&mut self) {
+        let names: Vec<String> = self.visible().iter().map(|e| e.name.clone()).collect();
+        if names.iter().all(|n| self.marked.contains(n)) {
+            self.marked.clear();
+        } else {
+            for n in names {
+                self.marked.insert(n);
+            }
+        }
+    }
+
+    /// 복사 대상 이름 목록 — 표시한 것이 있으면 표시한 것(지금 폴더에 있는 것만), 없으면 선택 항목.
+    pub fn copy_names(&self) -> Vec<String> {
+        let existing: Vec<String> = self.entries.iter().map(|e| e.name.clone()).collect();
+        let mut out: Vec<String> = self
+            .marked
+            .iter()
+            .filter(|n| existing.contains(n))
+            .cloned()
+            .collect();
+        out.sort();
+        if !out.is_empty() {
+            return out;
+        }
+        self.selected().map(|e| vec![e.name.clone()]).unwrap_or_default()
+    }
+
+    /// 복사·비교 대상 (이름, 폴더 여부). 표시가 있으면 표시한 것, 없으면 선택 항목.
+    pub fn selected_items(&self) -> Vec<(String, bool)> {
+        let names = self.copy_names();
+        names
+            .into_iter()
+            .map(|n| {
+                let is_dir = self
+                    .entries
+                    .iter()
+                    .find(|e| e.name == n)
+                    .map(|e| e.is_dir)
+                    .unwrap_or(false);
+                (n, is_dir)
+            })
+            .collect()
+    }
+
+    /// 목록 요청을 보낸다(번호를 올리고 기다린다).
+    pub fn begin_list(&mut self, path: &str) -> (u64, String) {
+        self.next_id += 1;
+        let id = self.next_id;
+        let path = crate::ssh::normalize_remote(path);
+        self.pending = Some((id, path.clone()));
+        self.busy = true;
+        (id, path)
+    }
+
+    /// 목록 응답을 반영한다. 요청 번호가 다르면 무시하고 false.
+    pub fn apply_list(
+        &mut self,
+        id: u64,
+        path: &str,
+        result: Result<Vec<RemoteEntry>, String>,
+    ) -> bool {
+        if !self.pending.as_ref().is_some_and(|(pid, _)| *pid == id) {
+            return false;
+        }
+        self.pending = None;
+        self.busy = false;
+        match result {
+            Ok(entries) => {
+                self.path = crate::ssh::normalize_remote(path);
+                self.entries = entries;
+                self.sel = 0;
+                self.marked.clear();
+                self.status.clear();
+            }
+            Err(e) => {
+                self.status = e;
+            }
+        }
+        true
+    }
+
+    /// F3 — 지금 경로가 속한 드라이브(가장 긴 일치)의 다음 드라이브 경로.
+    pub fn next_drive(&self) -> Option<String> {
+        if self.drives.len() < 2 {
+            return None;
+        }
+        let cur = drive_of(&self.drives, &self.path);
+        let pos = self
+            .drives
+            .iter()
+            .position(|d| crate::ssh::normalize_remote(d) == cur)
+            .unwrap_or(0);
+        let next = (pos + 1) % self.drives.len();
+        Some(crate::ssh::normalize_remote(&self.drives[next]))
+    }
+}
+
+/// 원격 창에서 입력 중인 것.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemotePrompt {
+    Mkdir { text: String },
+    Rename { from: String, text: String },
+    /// 경로를 직접 입력해 그 폴더로 이동한다.
+    Go { text: String },
 }
 
 /// `path` 가 속한 드라이브(가장 긴 일치)를 돌려준다.
 fn drive_of(drives: &[String], path: &str) -> String {
-    let mut best: Option<&String> = None;
+    let path = crate::ssh::normalize_remote(path);
+    let mut best: Option<String> = None;
     for d in drives {
+        let d = crate::ssh::normalize_remote(d);
         let matches = path == d
             || (path.starts_with(d.as_str())
                 && (d.ends_with('/')
                     || path.as_bytes().get(d.len()) == Some(&b'/')));
         if matches {
-            match best {
+            match &best {
                 Some(prev) if prev.len() >= d.len() => {}
                 _ => best = Some(d),
             }
         }
     }
-    best.cloned().unwrap_or_else(|| drives.first().cloned().unwrap_or_else(|| "/".to_string()))
-}
-
-impl RemoteTree {
-    /// 드라이브 목록과 현재 폴더로 트리를 만든다.
-    ///
-    /// 드라이브마다 최상위 행을 만들고, `root` 가 속한 드라이브는 펼쳐 `root` 까지의
-    /// 경로를 노드 사슬로 이어 둔다. 마지막 노드(`root`)는 아직 목록을 읽지 않았으므로
-    /// 호출자가 그 경로의 목록을 요청해야 한다.
-    pub fn new(drives: &[String], root: &str) -> RemoteTree {
-        let mut drive_paths: Vec<String> = Vec::new();
-        for d in drives {
-            let d = crate::ssh::normalize_remote(d);
-            if !drive_paths.contains(&d) {
-                drive_paths.push(d);
-            }
-        }
-        if drive_paths.is_empty() {
-            drive_paths.push("/".to_string());
-        }
-        let root = crate::ssh::normalize_remote(root);
-        let active = drive_of(&drive_paths, &root);
-        let mut tree = RemoteTree {
-            nodes: Vec::new(),
-            drives: Vec::new(),
-            drive_paths,
-            root_id: 0,
-            sel: 0,
-            show_hidden: false,
-        };
-        for d in tree.drive_paths.clone() {
-            let id = tree.push_node(d.clone(), drive_label(&d), 0);
-            tree.drives.push(id);
-        }
-        tree.root_id = tree.drives[0];
-        // root 가 속한 드라이브에서 root 까지 사슬을 만든다.
-        let Some(&drive_id) = tree
-            .drives
-            .iter()
-            .find(|&&id| tree.nodes[id].path == active)
-        else {
-            return tree;
-        };
-        let rest = root
-            .strip_prefix(&active)
-            .unwrap_or("")
-            .trim_matches('/')
-            .to_string();
-        if rest.is_empty() {
-            let node = &mut tree.nodes[drive_id];
-            node.expanded = true;
-            node.loading = true;
-            tree.root_id = drive_id;
-            tree.select_path(&root);
-            return tree;
-        }
-        // 사슬: 드라이브 → (중간 폴더들) → root
-        //
-        // 중간 노드는 **경로를 보여 주기 위한 자리**일 뿐 실제 목록을 읽은 것이 아니다 —
-        // `loaded = false` 로 둬서 접었다 펼치면(또는 선택해 펼치면) 원격의 전체 자식 목록을
-        // 읽는다(형제 폴더가 보이도록). 마지막(root) 노드와 root 가 드라이브 자체인 경우만
-        // 목록 요청을 기다린다(`loading = true`, 호출자가 root 목록을 요청한다).
-        let mut parent = drive_id;
-        let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
-        for (i, part) in parts.iter().enumerate() {
-            let parent_path = tree.nodes[parent].path.clone();
-            let child_path = crate::ssh::remote_join(&parent_path, part);
-            let depth = tree.nodes[parent].depth + 1;
-            let child = tree.push_node(child_path.clone(), part.to_string(), depth);
-            tree.nodes[parent].children = vec![child];
-            tree.nodes[parent].expanded = true;
-            let last = i + 1 == parts.len();
-            if !last {
-                tree.nodes[child].expanded = true;
-            } else {
-                tree.nodes[child].expanded = true;
-                tree.nodes[child].loading = true;
-            }
-            parent = child;
-        }
-        tree.root_id = parent;
-        tree.select_path(&root);
-        tree
-    }
-
-    /// 노드를 하나 추가하고 번호를 돌려준다.
-    fn push_node(&mut self, path: String, name: String, depth: usize) -> usize {
-        let id = self.nodes.len();
-        self.nodes.push(RemoteNode {
-            path,
-            name,
-            depth,
-            expanded: false,
-            loaded: false,
-            loading: false,
-            hidden: false,
-            children: Vec::new(),
-        });
-        id
-    }
-
-    /// 기준 폴더 노드 번호(처음 목록 요청을 보낼 노드).
-    pub fn root_node(&self) -> usize {
-        self.root_id
-    }
-
-    /// 부모 노드 번호(드라이브 루트면 None). 같은 경로의 드라이브 행과 하위 폴더 행을
-    /// 섞지 않도록 트리 연결(children)을 따라가며 찾는다.
-    pub fn parent_id(&self, id: usize) -> Option<usize> {
-        fn walk(tree: &RemoteTree, cur: usize, target: usize) -> Option<usize> {
-            for &c in &tree.nodes[cur].children {
-                if c == target {
-                    return Some(cur);
-                }
-                if let Some(hit) = walk(tree, c, target) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
-        self.drives.iter().find_map(|&d| walk(self, d, id))
-    }
-
-    /// 경로의 노드를 보이는 목록에서 선택한다.
-    fn select_path(&mut self, path: &str) {
-        let rows = self.visible();
-        if let Some(pos) = rows
-            .iter()
-            .position(|&id| self.nodes[id].path == path)
-        {
-            self.sel = pos;
-        }
-    }
-
-    /// 드라이브/볼륨 개수.
-    pub fn drives_len(&self) -> usize {
-        self.drives.len()
-    }
-
-    /// 드라이브/볼륨의 최상위 경로인지(이름 변경·삭제 금지).
-    pub fn is_drive_root(&self, path: &str) -> bool {
-        let p = crate::ssh::normalize_remote(path);
-        self.drives.iter().any(|&id| self.nodes[id].path == p)
-    }
-
-    /// 선택한 노드가 속한 드라이브 노드 번호(가장 긴 일치 — `/` 와 `/mnt/a` 가 함께 있으면
-    /// `/mnt/a` 아래 항목은 `/mnt/a` 로 판단한다).
-    fn current_drive_id(&self) -> usize {
-        let path = self.selected_path().unwrap_or_default();
-        let active = drive_of(&self.drive_paths, &path);
-        self.drives
-            .iter()
-            .copied()
-            .find(|&id| self.nodes[id].path == active)
-            .unwrap_or(self.drives[0])
-    }
-
-    /// 다음 드라이브로 옮겨 펼친다. 아직 목록을 안 읽은 드라이브면 (노드 번호, 경로)를 돌려준다.
-    pub fn cycle_drive(&mut self) -> Option<(usize, String)> {
-        if self.drives.len() < 2 {
-            return None;
-        }
-        let cur_id = self.current_drive_id();
-        let cur_pos = self
-            .drives
-            .iter()
-            .position(|&id| id == cur_id)
-            .unwrap_or(0);
-        let next = (cur_pos + 1) % self.drives.len();
-        let id = self.drives[next];
-        // 아직 목록을 안 읽은 드라이브면 요청할 경로를 돌려준다(이미 기다리는 중이면 재요청 안 함).
-        let needs_list = !self.nodes[id].loaded && !self.nodes[id].loading;
-        self.expand_node(id);
-        let rows = self.visible();
-        if let Some(pos) = rows.iter().position(|&r| r == id) {
-            self.sel = pos;
-        }
-        if needs_list {
-            Some((id, self.nodes[id].path.clone()))
-        } else {
-            None
-        }
-    }
-
-    /// 지정한 노드를 펼치고(이미 펼쳐졌으면 그대로) 자식이 없으면 목록을 기다린다.
-    fn expand_node(&mut self, id: usize) {
-        let node = &mut self.nodes[id];
-        node.expanded = true;
-        if !node.loaded {
-            node.loading = true;
-        }
-    }
-
-    /// 루트를 바꾼다(처음 상태로). 드라이브 목록은 유지한다.
-    pub fn reset(&mut self, root: &str) {
-        let keep_hidden = self.show_hidden;
-        let drives = self.drive_paths.clone();
-        *self = RemoteTree::new(&drives, root);
-        self.show_hidden = keep_hidden;
-    }
-
-    /// 화면에 그릴 줄 목록(펼쳐진 자식만, 숨김은 설정에 따라). NCD 와 같은 가지 모양.
-    pub fn visible_rows(&self) -> Vec<RemoteVisibleRow> {
-        fn walk(tree: &RemoteTree, id: usize, prefix: String, last: bool, out: &mut Vec<RemoteVisibleRow>) {
-            let node = &tree.nodes[id];
-            let depth = node.depth;
-            let connector = if depth == 0 {
-                String::new()
-            } else if last {
-                "└─".to_string()
-            } else {
-                "├─".to_string()
-            };
-            out.push(RemoteVisibleRow {
-                id,
-                prefix: format!("{prefix}{connector}"),
-                expanded: node.expanded,
-                has_children: if node.loaded {
-                    !node.children.is_empty()
-                } else {
-                    !node.loading
-                },
-            });
-            if node.expanded {
-                let child_prefix = if depth == 0 {
-                    String::new()
-                } else if last {
-                    format!("{prefix}  ")
-                } else {
-                    format!("{prefix}│ ")
-                };
-                let visible_children: Vec<usize> = node
-                    .children
-                    .iter()
-                    .copied()
-                    .filter(|&c| tree.show_hidden || !tree.nodes[c].hidden)
-                    .collect();
-                let count = visible_children.len();
-                for (i, c) in visible_children.into_iter().enumerate() {
-                    walk(tree, c, child_prefix.clone(), i + 1 == count, out);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let count = self.drives.len();
-        for (i, &id) in self.drives.clone().iter().enumerate() {
-            walk(self, id, String::new(), i + 1 == count, &mut out);
-        }
-        out
-    }
-
-    /// 보이는 노드 번호 목록.
-    pub fn visible(&self) -> Vec<usize> {
-        self.visible_rows().into_iter().map(|r| r.id).collect()
-    }
-
-    pub fn selected_id(&self) -> Option<usize> {
-        self.visible().get(self.sel).copied()
-    }
-
-    pub fn selected_path(&self) -> Option<String> {
-        self.selected_id().map(|id| self.nodes[id].path.clone())
-    }
-
-    pub fn move_sel(&mut self, delta: i32) {
-        let len = self.visible().len();
-        if len == 0 {
-            self.sel = 0;
-            return;
-        }
-        let next = self.sel as i32 + delta;
-        self.sel = next.clamp(0, len as i32 - 1) as usize;
-    }
-
-    /// 노드를 펼친다. 아직 목록을 안 읽었으면 (노드 번호, 경로)를 돌려준다(요청용).
-    ///
-    /// 응답은 이 노드 번호에 연결해야 같은 경로를 가진 다른 행(드라이브 행과 하위 폴더
-    /// 행)을 건드리지 않는다.
-    pub fn expand(&mut self) -> Option<(usize, String)> {
-        let id = self.selected_id()?;
-        let node = &mut self.nodes[id];
-        node.expanded = true;
-        if node.loaded || node.loading {
-            None
-        } else {
-            node.loading = true;
-            Some((id, node.path.clone()))
-        }
-    }
-
-    /// 펼쳐진 노드를 접는다(안 펼쳐져 있으면 부모로 이동).
-    pub fn collapse(&mut self) {
-        if let Some(id) = self.selected_id() {
-            if self.nodes[id].expanded {
-                self.nodes[id].expanded = false;
-                return;
-            }
-            // 부모로 이동
-            let vis = self.visible();
-            let pos = vis.iter().position(|&v| v == id).unwrap_or(0);
-            for (i, &vid) in vis.iter().enumerate().rev().take(pos) {
-                if self.nodes[vid].depth < self.nodes[id].depth {
-                    self.sel = i;
-                    return;
-                }
-            }
-        }
-    }
-
-    /// 읽어 온 자식 폴더를 **요청을 보낸 노드**(`node_id`)에 채운다(폴더만).
-    ///
-    /// 같은 경로라도 드라이브 행과 하위 폴더 행은 별개 노드로 둔다 — 경로로 찾으면 최상위
-    /// 드라이브 행(`/mnt/a`)이 하위 폴더 노드로 바뀌어 이름·깊이가 망가진다. 이 노드의
-    /// 이전 자식 중 같은 경로는 재사용해 펼침 상태를 유지한다(사슬 노드 포함).
-    pub fn set_children(&mut self, node_id: usize, entries: &[RemoteEntry]) {
-        if node_id >= self.nodes.len() {
-            return;
-        }
-        let parent_path = self.nodes[node_id].path.clone();
-        let depth = self.nodes[node_id].depth + 1;
-        let old_children = self.nodes[node_id].children.clone();
-        let mut children: Vec<usize> = Vec::new();
-        for entry in entries {
-            if !entry.is_dir || entry.is_symlink {
-                continue;
-            }
-            let child_path = crate::ssh::remote_join(&parent_path, &entry.name);
-            let existing = old_children
-                .iter()
-                .copied()
-                .find(|&c| self.nodes[c].path == child_path && !children.contains(&c));
-            let cid = match existing {
-                Some(cid) => cid,
-                None => self.push_node(child_path, entry.name.clone(), depth),
-            };
-            let node = &mut self.nodes[cid];
-            node.name = entry.name.clone();
-            node.depth = depth;
-            node.hidden = entry.name.starts_with('.');
-            children.push(cid);
-        }
-        self.nodes[node_id].children = children;
-        self.nodes[node_id].loaded = true;
-        self.nodes[node_id].loading = false;
-    }
-
-    /// 목록 읽기 실패 표시 — 요청을 보낸 노드를 접고 다시 요청 가능하게 되돌린다.
-    pub fn mark_failed(&mut self, node_id: usize) {
-        if node_id >= self.nodes.len() {
-            return;
-        }
-        self.nodes[node_id].loading = false;
-        self.nodes[node_id].expanded = false;
-    }
-}
-
-/// 원격 폴더 고르기 창에서 입력 중인 것.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RemotePrompt {
-    Mkdir { text: String },
-    Rename { from: String, text: String },
-}
-
-/// 원격 폴더 고르기 창 상태(Alt-N 흐름).
-pub struct RemotePickState {
-    pub server_name: String,
-    pub tree: RemoteTree,
-    /// 접속한 서버의 홈(선택한 기준 폴더).
-    pub home: String,
-    /// 기준 폴더(서버의 remote_dir 또는 홈).
-    pub root: String,
-    /// Target 입력줄 포커스.
-    pub focus_target: bool,
-    pub target_text: String,
-    pub prompt: Option<RemotePrompt>,
-    /// 삭제 확인 중인 경로.
-    pub confirm: Option<String>,
-    pub status: String,
-    /// 목록 응답을 기다리는 요청(요청 번호, 노드 번호, 경로).
-    pub pending_list: Option<(u64, usize, String)>,
-    /// 작업이 끝나면 다시 읽을 폴더(노드 번호, 경로).
-    pub refresh_path: Option<(usize, String)>,
-    pub next_id: u64,
-    /// 연결·작업 중이면 키 입력을 잠근다.
-    pub busy: bool,
-}
-
-impl RemotePickState {
-    pub fn new(server_name: &str, home: &str, root: &str, drives: &[String]) -> RemotePickState {
-        let tree = RemoteTree::new(drives, root);
-        RemotePickState {
-            server_name: server_name.to_string(),
-            tree,
-            home: home.to_string(),
-            root: root.to_string(),
-            focus_target: false,
-            target_text: root.to_string(),
-            prompt: None,
-            confirm: None,
-            status: String::new(),
-            pending_list: None,
-            refresh_path: None,
-            next_id: 1,
-            busy: false,
-        }
-    }
+    best.unwrap_or_else(|| {
+        drives
+            .first()
+            .map(|d| crate::ssh::normalize_remote(d))
+            .unwrap_or_else(|| "/".to_string())
+    })
 }
 
 /// compare 결과 창 상태.
 pub struct CompareState {
     pub result: CompareResult,
     pub sel: usize,
-    /// 네트워크 창 흐름이면 c(변경분)/a(전체) 선택을 기다린다.
+    /// 폴더 비교면 c(변경분)/a(전체) 업로드 선택을 기다린다.
     pub choose_scope: bool,
     pub title: String,
+    /// c/a 업로드에 쓸 스냅샷 — 그 비교를 시작할 때의 원본·목적지(중간에 바뀌지 않는다).
+    pub upload: Option<CompareUpload>,
 }
 
-/// 네트워크 복사 흐름에서 유지하는 정보 — 선택 항목, 서버, 원격 목표 폴더.
+/// 비교 결과에서 업로드를 시작할 때 쓰는 고정 원본·목적지.
 #[derive(Clone, Debug)]
-pub struct TransferFlow {
-    /// 로컬 기준 폴더(파일 rel 은 이 폴더 기준).
+pub struct CompareUpload {
     pub local_root: std::path::PathBuf,
-    /// 선택한 최상위 이름들(이 이름들만 비교·전송). None 이면 local_root 전체.
-    pub names: Option<Vec<String>>,
-    /// 폴더 하나를 골랐으면 그 이름 — 원격 목표 폴더 아래에 같은 이름의 폴더로 만든다.
-    pub folder_name: Option<String>,
-    /// 선택 항목에 폴더가 하나라도 있으면 true — 폴더일 때만 compare 후 범위를 고른다.
-    /// 파일만 골랐으면 compare 없이 바로 업로드한다(원격에 같은 이름이 있으면 충돌 창).
-    pub has_folder: bool,
-    /// Ctrl-C 로 로컬 선택을 담았는지 — 아직이면 목적지를 확정할 수 없다.
-    pub armed: bool,
-    pub server: Option<ServerDef>,
-    pub password: String,
-    /// 사용자가 고른 원격 폴더.
-    pub remote_target: String,
-    /// 실제 비교·전송 기준 원격 폴더(remote_target 또는 remote_target/folder_name).
     pub remote_root: String,
 }
 
-impl TransferFlow {
-    /// 연결 정보만 담는 빈 흐름 — 로컬 선택은 Ctrl-C 로 복사를 시작할 때 채운다.
-    pub fn empty() -> TransferFlow {
-        TransferFlow {
-            local_root: std::path::PathBuf::new(),
-            names: None,
-            folder_name: None,
-            has_folder: false,
-            armed: false,
-            server: None,
-            password: String::new(),
-            remote_target: String::new(),
-            remote_root: String::new(),
-        }
+/// Ctrl-P — 반대쪽 창에서 짝을 고르는 중인 상태.
+#[derive(Clone, Debug)]
+pub struct ComparePick {
+    /// 고를 항목의 종류(시작한 쪽이 폴더면 true).
+    pub want_dir: bool,
+    /// 시작한 쪽 항목 이름.
+    pub source_name: String,
+    /// 시작한 쪽 항목의 절대 경로(로컬이면 로컬 경로, 원격이면 원격 경로).
+    pub source_path: String,
+    /// 시작한 쪽이 로컬인지(그러면 고르는 쪽은 원격 창).
+    pub from_local: bool,
+}
+
+impl ComparePick {
+    /// 고르는 쪽이 로컬 목록인지.
+    pub fn picker_is_local(&self) -> bool {
+        !self.from_local
     }
+}
+
+/// 백그라운드 폴더 비교가 끝났을 때 만들 비교 창 정보(시작할 때의 입력을 고정해 둔다).
+#[derive(Clone, Debug)]
+pub struct CompareCtx {
+    pub local_root: std::path::PathBuf,
+    pub remote_root: String,
+    pub title: String,
+}
+
+/// 연결에 쓰는 서버 정보(비밀번호 포함 — 메모리에만 둔다).
+#[derive(Clone, Debug)]
+pub struct NetConn {
+    pub server: ServerDef,
+    pub password: String,
 }

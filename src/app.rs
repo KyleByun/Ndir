@@ -394,13 +394,15 @@ pub struct App {
     /// 비교 작업(백그라운드). 진행 중이면 Some.
     pub compare_job: Option<crate::ssh::transfer::CompareJob>,
     /// 네트워크 창(Alt-N, 오른쪽 또는 하단 패널). 열려 있으면 Some.
-    pub net: Option<crate::remote_ui::RemotePickState>,
+    pub net: Option<crate::remote_ui::RemotePaneState>,
     /// 키 입력이 네트워크 창으로 가는지(아니면 로컬 목록).
     pub net_focus: bool,
-    /// Ctrl-C 로 네트워크 목적지 폴더를 고르는 중인지.
-    pub net_pick_target: bool,
-    /// 네트워크 복사 흐름 정보(로컬 선택·서버·원격 목표).
-    pub flow: Option<crate::remote_ui::TransferFlow>,
+    /// 네트워크 연결 정보(서버·비밀번호). 연결이 끊겨도 다시 연결할 수 있게 남긴다.
+    pub net_conn: Option<crate::remote_ui::NetConn>,
+    /// Ctrl-P 로 반대쪽에서 비교 짝을 고르는 중이면 Some.
+    pub compare_pick: Option<crate::remote_ui::ComparePick>,
+    /// 진행 중인 폴더 비교의 입력(끝나면 비교 창을 만들 때 쓴다).
+    pub compare_ctx: Option<crate::remote_ui::CompareCtx>,
     /// 마지막으로 그린 화면 크기(폭, 높이). 아직 그리기 전이면 (0, 0).
     pub screen: (u16, u16),
     /// NCD 폴더 크기 측정 작업(백그라운드). 진행 중이면 Some.
@@ -470,8 +472,9 @@ impl App {
             compare_job: None,
             net: None,
             net_focus: false,
-            net_pick_target: false,
-            flow: None,
+            net_conn: None,
+            compare_pick: None,
+            compare_ctx: None,
             screen: (0, 0),
             measure: None,
             bar_mod: BarMod::Plain,
@@ -1472,11 +1475,9 @@ impl App {
         }
     }
 
-    /// 네트워크 창이 글자 입력(Target 입력줄·이름 입력)을 받는 중인지.
+    /// 네트워크 창이 글자 입력(이름·경로 입력)을 받는 중인지.
     fn net_text_entry(&self) -> bool {
-        self.net
-            .as_ref()
-            .is_some_and(|st| st.focus_target || st.prompt.is_some())
+        self.net_focus && self.net.as_ref().is_some_and(|st| st.prompt.is_some())
     }
 
     pub fn poll_info(&mut self) {

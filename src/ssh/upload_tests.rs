@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::compare::{compare_trees, walk_local, UploadFile};
 use super::connect::{Credentials, Target, DEFAULT_TIMEOUT_MS};
 use super::test_sshd::TestSshd;
-use super::transfer::{spawn_compare, spawn_upload, UploadAuth, UploadPlan};
+use super::transfer::{spawn_compare, spawn_download, spawn_upload, UploadAuth, UploadPlan};
 use crate::task::{ConflictChoice, TaskHandle, TaskMsg};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -762,4 +762,90 @@ fn walk_local_and_compare_trees_agree_with_the_upload_plan() {
     let (files, dirs) = res.upload_plan(super::compare::UploadScope::All);
     assert_eq!(files.len(), 1);
     assert!(dirs.contains(&"sub".to_string()));
+}
+
+/// 다운로드: 원격 파일을 로컬로 받고, 0바이트 파일도 만든다.
+#[test]
+fn download_writes_files_including_empty_ones() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    std::fs::write(sshd.dir.join("a.txt"), b"hello").unwrap();
+    std::fs::write(sshd.dir.join("empty.txt"), b"").unwrap();
+    let local = TempDir::new("down");
+    let mut handle = spawn_download(
+        auth(&sshd),
+        sshd.dir.to_string_lossy().to_string(),
+        Some(vec!["a.txt".to_string(), "empty.txt".to_string()]),
+        local.path().to_path_buf(),
+    );
+    let (summary, _infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("Download done"), "요약: {summary}");
+    assert!(summary.contains("2 downloaded"), "요약: {summary}");
+    assert_eq!(std::fs::read(local.path().join("a.txt")).unwrap(), b"hello");
+    assert_eq!(
+        std::fs::read(local.path().join("empty.txt")).unwrap(),
+        b"",
+        "0바이트 파일도 만든다"
+    );
+}
+
+/// 다운로드 충돌 — Skip 이면 로컬 파일을 그대로 두고, Overwrite 면 바꾼다.
+#[test]
+fn download_conflict_can_skip_or_overwrite() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    std::fs::write(sshd.dir.join("a.txt"), b"remote").unwrap();
+    let local = TempDir::new("downskip");
+    std::fs::write(local.path().join("a.txt"), b"keep").unwrap();
+
+    let mut handle = spawn_download(
+        auth(&sshd),
+        sshd.dir.to_string_lossy().to_string(),
+        Some(vec!["a.txt".to_string()]),
+        local.path().to_path_buf(),
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
+    assert!(summary.contains("0 downloaded") && summary.contains("1 skipped"), "{summary}");
+    assert_eq!(std::fs::read(local.path().join("a.txt")).unwrap(), b"keep");
+
+    let mut handle = spawn_download(
+        auth(&sshd),
+        sshd.dir.to_string_lossy().to_string(),
+        Some(vec!["a.txt".to_string()]),
+        local.path().to_path_buf(),
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 downloaded"), "{summary}");
+    assert_eq!(std::fs::read(local.path().join("a.txt")).unwrap(), b"remote");
+    // 백업·part 파일이 남지 않는다.
+    let left: Vec<String> = std::fs::read_dir(local.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".ndir-"))
+        .collect();
+    assert!(left.is_empty(), "임시 파일이 남으면 안 된다: {left:?}");
+}
+
+/// 원격에서 찾지 못한 이름은 실패로 보고한다(조용히 빠지지 않는다).
+#[test]
+fn download_reports_missing_remote_names() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("downmiss");
+    let mut handle = spawn_download(
+        auth(&sshd),
+        sshd.dir.to_string_lossy().to_string(),
+        Some(vec!["nope.txt".to_string()]),
+        local.path().to_path_buf(),
+    );
+    let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 failed"), "요약: {summary}");
+    assert!(
+        infos.iter().any(|s| s.contains("nope.txt")),
+        "실패한 이름이 결과 창에 남는다: {infos:?}"
+    );
 }

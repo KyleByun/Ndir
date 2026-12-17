@@ -422,39 +422,39 @@ Register a server once, then copy files or folders to it over SFTP.
 - **`Alt-N`** opens a **network window** docked beside the local list: on the **right** when
   the screen is wide enough (120+ columns), otherwise at the **bottom**. First pick the
   server and type user/password when the server uses password auth (skipped while the
-  password is in the vault); after connecting the network window appears and the local file
-  list stays visible and usable. `Tab` switches the keyboard focus between the local list
-  and the network window (`Alt-N` also focuses the window). The window shows the remote
-  folder tree in NCD style: when the server has more than one drive/volume (Windows `C:`,
-  `D:` … or Unix `/` plus `/Volumes/*`, `/mnt/*`, `/media/*`), each one is a top-level row
-  and `F3` cycles to the next drive. Inside the window `F6` rename, `F7` mkdir, `F8` delete
-  (with a `y/n` question), `F2` rescan, `.` hidden files, `Enter` folds/unfolds a folder,
-  `t` opens the `Target:` line where a path can be typed, and `Esc` closes the window (it
-  is disconnected). The current folder, the home folder and a drive root cannot be renamed
-  or deleted there.
-- **`Ctrl-C`** starts the copy: without the network window it is the normal local copy, and
-  while the network window is open it copies the local selection **to the server**. The
-  network window then asks for the target folder (its title turns into `Target folder —
-  <server>`): move in the remote tree and press `Enter` on the folder to copy into, or `Esc`
-  to cancel (the window stays open). Picking the folder for a **folder** selection runs a
-  **compare** first; a selection of plain **files** skips compare and uploads straight away
-  (a conflict box appears when the name already exists on the server). A selected file that
-  can no longer be read is listed as a failure with its reason instead of being dropped
-  silently — every such file is shown, in a scrollable window after the upload (or when
-  nothing could be read at all). Each compare row shows `=` same, `+` local only,
-  `L` local newer, `≠` size differs, `-` remote only, `R` remote newer, `!` type differs.
-  `c` uploads the changed files only, `a` uploads every local file, `Esc` goes back (and
-  `Esc` during the compare itself cancels it).
-  A single selected folder is compared and copied as `Target/<folder>`; several selected
-  items are compared by their names inside the current folder. Folders that could not be
-  read are never dropped silently: the window shows a yellow `… could not be read — press
-  w for details: …` line, **`w`** opens the full list of every unreadable path with its
-  reason (re-wrapped for the window width each time it is drawn, scrollable, spaces in
-  paths kept exactly — also when nothing is left to upload), and the upload summary
-  repeats the count and the paths.
-- Every upload writes `.{name}.ndir-part` (plus `.ndir-part.meta` with the original size
-  and mtime) and only swaps it to the real name once the size checks out — the previous
-  file is never deleted first, so a failed or cancelled transfer leaves it untouched.
+  password is in the vault); after connecting the window appears and the local file list
+  stays visible and usable. `Tab` switches the keyboard focus between the local list and
+  the network window (`Alt-N` also focuses the window). The window is a **remote file list**
+  in the same style as the local one (name, size, time): `Enter` on a folder opens it,
+  `Left`/`Backspace` or the `..` row goes up, `.` toggles hidden files, `Space` marks an
+  item, `Ctrl-A` marks/unmarks all, `F2` rescans, `F3` jumps to the next drive/volume
+  (Windows `C:`, `D:` … or Unix `/` plus `/Volumes/*`, `/mnt/*`, `/media/*`), `F6` rename,
+  `F7` mkdir, `F8` delete (with a `y/n` question), `t` types a path to jump to, and `Esc`
+  closes the window (it is disconnected). The home folder cannot be renamed or deleted.
+- **`Ctrl-C`** copies between the panes: without the network window it is the normal local
+  copy; with the window open it copies the **focused pane's** selection (marked items, or
+  the item under the cursor) to the **other pane's current folder** — local → server uploads
+  into the remote folder, and (with the network window focused) remote → local downloads
+  into the local folder. A single selected folder is copied under its own name. Overwrite
+  conflicts ask first: Overwrite / Overwrite all / Skip / Skip all / Cancel. A selected file
+  that can no longer be read is listed as a failure with its reason instead of being dropped
+  silently — every such file is shown, in a scrollable window after the transfer.
+- **`Ctrl-P`** compares the selected file or folder with one you pick on the **other side**:
+  press `Ctrl-P` in the focused pane, the focus moves to the other pane (its title turns
+  into `Pick counterpart`), select a file for a file (or a folder for a folder) and press
+  `Enter` — a mismatched kind is refused with a message, `Esc` cancels. A file–file compare
+  shows one row; a folder–folder compare runs the full tree compare. Each compare row shows
+  `=` same, `+` local only, `L` local newer, `≠` size differs, `-` remote only, `R` remote
+  newer, `!` type differs. For a folder compare `c` uploads the changed files and `a`
+  uploads every local file to the compared remote folder; `Esc` closes the window (and
+  `Esc` while the compare is still running cancels it). Folders that could not be read are
+  never dropped silently: the window shows a yellow `… could not be read — press w for
+  details: …` line, **`w`** opens the full list of every unreadable path with its reason
+  (re-wrapped for the window width each time it is drawn, scrollable, spaces in paths kept
+  exactly), and the summary repeats the count and the paths.
+- Every upload and download writes `.{name}.ndir-part` (plus `.ndir-part.meta` with the
+  original size and mtime) and only swaps it to the real name once the size checks out — the
+  previous file is never deleted first, so a failed or cancelled transfer leaves it untouched.
   An interrupted upload keeps the part file and the next run resumes at that offset — but
   only after the part's bytes are compared with the same prefix of the local file; a part
   from a different source (or one whose content changed) is discarded and sent again.
@@ -946,31 +946,32 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   이상) **오른쪽**, 좁으면 **하단**에 붙는 패널이라 로컬 목록을 그대로 보면서 쓸 수
   있습니다. 먼저 서버를 고르고(비밀번호 인증이면 id/pwd 입력 — 볼트에 비밀번호가 있으면
   생략) 연결되면 창이 뜹니다. `Tab` 으로 로컬 목록과 네트워크 창 사이에서 키 포커스를
-  오가며(`Alt-N` 도 창으로 포커스를 준다), 창에는 NCD 모양의 원격 폴더 트리가 보입니다.
-  서버에 드라이브/볼륨이 여러 개면(Windows `C:`, `D:` …, Unix 는 `/` 와 `/Volumes/*`,
-  `/mnt/*`, `/media/*`) 로컬 NCD 처럼 각각이 최상위 행이 되고 `F3` 으로 다음 드라이브로
-  옵니다. 창 안에서 `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제(`y/n` 확인), `F2` 다시 읽기,
-  `.` 숨김, `Enter` 로 폴더 접기/펼치기, `t` 로 `Target:` 입력줄에 경로 직접 입력,
-  `Esc` 로 창 닫기(연결 해제)를 합니다. 현재 기준 폴더·홈 폴더·드라이브 루트는 이름 변경·
-  삭제할 수 없습니다.
-- **복사는 `Ctrl-C`** 로 시작합니다. 네트워크 창이 없으면 평소대로 로컬 복사이고,
-  네트워크 창이 열려 있으면 로컬 선택을 **서버로** 복사합니다 — 창 제목이
-  `Target folder — <서버>` 로 바뀌며 원격 트리에서 목적지 폴더를 골라 `Enter` 를 누르면
-  됩니다(`Esc` 는 목적지 고르기만 취소). **폴더**를 골랐을 때만 먼저 **비교**합니다.
-  파일만 골랐으면 비교 없이 바로 올라가고(원격에 같은 이름이 있으면 충돌 창), 비교 중
-  `Esc` 를 누르면 그 비교를 취소합니다. 고른 파일 중 읽을 수 없게 된 항목은 조용히 빠지지
-  않고 이름과 이유를 실패로 보고하며, 몇 개든 전부 스크롤 가능한 창에 보여 줍니다(하나도
-  못 읽으면 업로드 없이 그 창이 바로 뜹니다). 행마다 `=` 같음,
-  `+` 로컬만, `L` 로컬이 새로움,
-  `≠` 크기 다름, `-` 원격만, `R` 원격이 새로움, `!` 종류 다름. `c` 는 변경된 파일만,
-  `a` 는 모든 로컬 파일을 올리고 `Esc` 는 돌아갑니다. 폴더 하나만 골랐으면 그 폴더를
-  `Target/<폴더>` 로 비교·복사하고, 여러 항목을 골랐으면 현재 폴더 안에서 고른 이름들만
-  비교합니다. 읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽지 못함 —
-  w 로 상세` 와 첫 경로를 보여 주고, **`w`** 를 누르면 모든 경로와 원인을 전체 목록으로
-  보여 줍니다(그릴 때마다 창 폭에 맞춰 다시 접고, 스크롤 가능하며, 경로 안의 공백도 그대로
-  보존, 올릴 파일이 없을 때도 열립니다). 업로드 요약에도 건수와 경로를 다시 적습니다.
-- 전송은 `.{name}.ndir-part`(+ 원본 크기·시각을 적은 `.ndir-part.meta`)에 쓰고, 크기까지
-  확인된 뒤에만 실제 이름으로 바꿉니다. 기존 파일을 먼저 지우지 않으므로 실패·취소해도
+  오갑니다(`Alt-N` 도 창으로 포커스를 준다). 창은 로컬 목록과 **같은 모양의 원격 파일
+  목록**입니다(이름·크기·시각): 폴더에서 `Enter` 로 들어가고, `Left`/`Backspace` 또는
+  `..` 행으로 올라가며, `.` 숨김, `Space` 표시, `Ctrl-A` 전체 표시/해제, `F2` 다시 읽기,
+  `F3` 다음 드라이브/볼륨(Windows `C:`, `D:` …, Unix 는 `/` 와 `/Volumes/*`, `/mnt/*`,
+  `/media/*`), `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제(`y/n` 확인), `t` 경로 직접 입력,
+  `Esc` 창 닫기(연결 해제)입니다. 홈 폴더는 이름 변경·삭제할 수 없습니다.
+- **복사는 `Ctrl-C`** 로 합니다: 네트워크 창이 없으면 평소대로 로컬 복사이고, 열려 있으면
+  **포커스가 있는 쪽**의 선택(표시한 항목, 없으면 커서 항목)을 **반대쪽 창의 현재 폴더**로
+  복사합니다 — 로컬 → 원격은 업로드, 원격 창에 포커스가 있을 때의 원격 → 로컬은
+  다운로드입니다. 폴더 하나만 골랐으면 같은 이름의 폴더로 복사됩니다. 덮어쓰기 충돌은
+  먼저 묻습니다: 덮어쓰기 / 모두 덮어쓰기 / 건너뛰기 / 모두 건너뛰기 / 취소. 고른 파일 중
+  읽을 수 없게 된 항목은 조용히 빠지지 않고 이름과 이유를 실패로 보고하며, 몇 개든 전부
+  스크롤 가능한 창에 보여 줍니다.
+- **`Ctrl-P`** 는 선택한 파일·폴더를 **반대쪽에서 고른** 항목과 비교합니다: 포커스가 있는
+  창에서 `Ctrl-P` 를 누르면 포커스가 반대쪽 창으로 가고(제목이 `Pick counterpart` 로 바뀜)
+  파일이면 파일, 폴더면 폴더를 골라 `Enter` 를 누릅니다 — 종류가 다르면 안내를 띄우고
+  다시 고르게 하며, `Esc` 로 취소합니다. 파일 비교는 한 행, 폴더 비교는 트리 전체를
+  비교합니다. 행마다 `=` 같음, `+` 로컬만, `L` 로컬이 새로움, `≠` 크기 다름, `-` 원격만,
+  `R` 원격이 새로움, `!` 종류 다름. 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
+  파일을 비교한 원격 폴더로 올리고 `Esc` 로 닫습니다(비교가 도는 중 `Esc` 는 취소).
+  읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽지 못함 — w 로 상세` 와 첫
+  경로를 보여 주고 **`w`** 를 누르면 모든 경로와 원인을 전체 목록으로 보여 줍니다(그릴
+  때마다 창 폭에 맞춰 다시 접고, 스크롤 가능하며, 경로 안의 공백도 그대로 보존). 업로드
+  요약에도 건수와 경로를 다시 적습니다.
+- 업로드·다운로드 모두 `.{name}.ndir-part`(+ 원본 크기·시각을 적은 `.ndir-part.meta`)에 쓰고,
+  크기까지 확인된 뒤에만 실제 이름으로 바꿉니다. 기존 파일을 먼저 지우지 않으므로 실패·취소해도
   원본은 그대로이고, 취소·끊김이 나면 part 파일이 남아 다음에 그 위치부터 이어받습니다 —
   단, 이어받기 전에 part 앞부분을 로컬 원본의 같은 구간과 비교해 다르면(다른 원본이거나
   내용이 바뀐 part) 버리고 처음부터 보냅니다. 덮어쓰기 충돌은 먼저 묻습니다: 덮어쓰기 /
