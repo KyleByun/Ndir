@@ -2728,3 +2728,195 @@ fn delete_failed_report_preserves_an_open_local_input() {
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
+
+/// 원격 다중 삭제가 도는 동안은 마우스 명령 표시줄 클릭·휠·오른쪽 클릭도 모두 무시되고,
+/// 전역 종료 키(Ctrl-X, handle_quit_key)도 종료하지 않는다.
+#[test]
+fn multi_delete_blocks_mouse_and_the_global_quit_key() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_delmouse_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.txt"), b"a").unwrap();
+    std::fs::write(local.join("b.txt"), b"b").unwrap();
+    std::fs::write(sshd.dir.join("x.txt"), b"x").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    select_remote(&mut app, "x.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char(' '),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.net.as_ref().unwrap().deleting, "삭제가 도는 중");
+
+    // 화면을 그리지 않아 클릭 영역이 없다 — 명령 표시줄 칸을 직접 심어 확인한다.
+    app.hits.actions = vec![(
+        ratatui::layout::Rect::new(0, 10, 12, 1),
+        crate::app::ActionHit::Rename,
+    )];
+    app.hits.fkeys = vec![(
+        ratatui::layout::Rect::new(20, 0, 6, 1),
+        crate::app::KeyHit::Plain(7),
+    )];
+    let before_sel = app.sel;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 2,
+        row: 10,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert!(
+        matches!(app.modal, Modal::None),
+        "삭제 중에는 표시줄 클릭으로 이름 변경 입력창이 열리지 않는다"
+    );
+    assert!(app.run_request.is_none(), "핫키도 실행되지 않는다");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 2,
+        row: 10,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert!(matches!(app.modal, Modal::None), "오른쪽 클릭도 무시");
+    assert!(app.net.is_some(), "네트워크 창은 그대로");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 2,
+        row: 10,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert_eq!(app.sel, before_sel, "휠 스크롤도 막힌다");
+
+    // 전역 종료 키(Ctrl-X) — 삭제 중에는 종료하지 않는다.
+    let ctrl_x = crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('x'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(
+        !app.handle_quit_key(ctrl_x),
+        "삭제 중에는 Ctrl-X 로 종료하지 않는다"
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('x'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(!app.should_quit, "삭제 중에는 종료 표시가 서지 않는다");
+
+    // 삭제가 끝나면 마우스·종료 키가 다시 동작한다.
+    wait_for(&mut app, net_ready, "delete done");
+    assert!(!app.net.as_ref().unwrap().deleting);
+    assert!(
+        app.handle_quit_key(ctrl_x),
+        "삭제가 끝나면 Ctrl-X 가 종료 키로 동작한다"
+    );
+    app.hits.actions = vec![(
+        ratatui::layout::Rect::new(0, 10, 12, 1),
+        crate::app::ActionHit::Rename,
+    )];
+    select(&mut app, "a.txt");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 2,
+        row: 10,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert!(
+        matches!(app.modal, Modal::Input(_)),
+        "삭제가 끝나면 표시줄 클릭이 동작한다: {}",
+        modal_name(&app.modal)
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 삭제 실패 창을 마우스 오른쪽 버튼으로 닫아도 Esc 와 같이 아래 입력창이 복원된다.
+#[cfg(unix)]
+#[test]
+fn right_click_on_delete_failed_restores_the_open_input() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_delrclick_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    let ro = sshd.dir.join("ro");
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::write(ro.join("locked.txt"), b"x").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    enter_remote_dir(&mut app, "ro");
+
+    select_remote(&mut app, "locked.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    app.modal = Modal::Input(crate::app::InputState::new(
+        crate::app::InputKind::Rename {
+            path: local.join("x.txt"),
+            mcd: false,
+        },
+        "Rename to",
+        "kept text",
+    ));
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::Message(_)),
+        "delete failed report",
+    );
+    // 마우스 오른쪽 버튼으로 닫는다 — Esc 와 같이 입력 창이 돌아와야 한다.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 5,
+        row: 5,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    match &app.modal {
+        Modal::Input(st) => assert_eq!(st.text, "kept text", "입력 내용이 보존된다"),
+        other => panic!("입력 창으로 돌아와야 한다: {}", modal_name(other)),
+    }
+    assert!(
+        app.return_modal.is_none(),
+        "복귀 대상을 비운다(뒤처리 누수 없음)"
+    );
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}

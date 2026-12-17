@@ -571,3 +571,14 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 - 테스트: `multi_delete_blocks_all_input_including_the_local_pane`(삭제 중 Tab·Ctrl-R·Ctrl-N·F6·F7 무시, 로컬 포커스 가정 상태에서도 로컬 입력창이 열리지 않고 Ctrl-W·`begin_net_copy` 공통 진입점도 막힘, 끝나면 Tab 가능), `delete_failed_report_preserves_an_open_local_input`(열려 있던 이름 변경 입력창을 덮지 않고 위에 띄워 Esc 로 돌아오면 입력 내용 보존).
 
 검증: `cargo test --locked` 287 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.
+
+## 34. C24 리뷰 수정 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 원격 삭제 중에도 마우스와 Ctrl-X 는 전체 입력 차단을 우회 | `App::handle_mouse` 맨 앞에 `remote_deleting()` 검사(명령 표시줄 클릭·기능키 클릭·휠·오른쪽 클릭 모두 무시). 전역 종료 키는 `main.rs::handle_quit_key` 가 `handle_key` 보다 먼저 처리하므로 이 함수에서도 `!self.remote_deleting()` 을 조건으로 걸었다. 키보드 경로(`should_quit`)는 `handle_key` 의 전역 검사로 이미 막혀 있다 |
+| 2 | 삭제 실패 창을 마우스 오른쪽으로 닫으면 보관한 입력창이 복원되지 않음 | `cancel_modal` 에 `Modal::Message(_) => self.restore_return_modal()` 추가 — Esc 와 같은 결과(아래 입력창·내용 보존, `return_modal` 소비) |
+
+- 테스트: `multi_delete_blocks_mouse_and_the_global_quit_key`(삭제 중 표시줄 왼쪽 클릭·오른쪽 클릭·휠·`handle_quit_key` 모두 무시, 종료 표시 없음, 끝나면 마우스 클릭과 Ctrl-X 가 다시 동작), `right_click_on_delete_failed_restores_the_open_input`(실패 창을 오른쪽 클릭으로 닫으면 입력창과 텍스트가 복원, `return_modal` 비움).
+
+검증: `cargo test --locked` 289 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.

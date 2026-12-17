@@ -2262,6 +2262,11 @@ impl App {
 
     /// 마우스 입력 처리. 목록 클릭/더블클릭/휠과 바 클릭을 지원한다.
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        // 원격 다중 삭제가 도는 동안은 키보드와 같은 규칙으로 마우스도 막는다 —
+        // 명령 표시줄 클릭·휠·더블클릭 모두.
+        if self.remote_deleting() {
+            return;
+        }
         if self.task.is_some() {
             return;
         }
@@ -2359,6 +2364,8 @@ impl App {
             }
             Modal::Confirm(_) => self.restore_return_modal(),
             Modal::Settings(_) => self.close_settings(),
+            // 메시지 창을 마우스 오른쪽으로 닫아도 Esc 와 같이 아래 화면으로 돌아간다.
+            Modal::Message(_) => self.restore_return_modal(),
             _ => {}
         }
     }

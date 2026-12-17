@@ -679,12 +679,15 @@ fn run_pending(app: &mut App, terminal: &mut Tui) {
 
 impl App {
     /// 종료 키(Ctrl-X)만 먼저 가로챈다.
+    ///
+    /// 원격 다중 삭제가 도는 동안에는 종료하지 않는다 — 남은 삭제의 결과를 확인할 수
+    /// 있게 키보드 전체 잠금(`handle_key`)과 같은 규칙을 지킨다.
     fn handle_quit_key(&mut self, key: event::KeyEvent) -> bool {
         if key.kind != event::KeyEventKind::Press {
             return false;
         }
         if key.code == KeyCode::Char('x') && key.modifiers.contains(event::KeyModifiers::CONTROL) {
-            return true;
+            return !self.remote_deleting();
         }
         false
     }

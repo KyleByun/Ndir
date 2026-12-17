@@ -1932,8 +1932,9 @@ fn help_lines() -> Vec<String> {
         "  F2/Ctrl-V view  F6/Ctrl-R rename  F7/Ctrl-N/Ctrl-K mkdir  F8/Ctrl-D delete".to_string(),
         "  Delete: marked items first (one after another), else the item under the cursor"
             .to_string(),
-        "  While deleting, all keys in both panes are locked; failures open a Delete failed window"
+        "  While deleting, all keys, mouse clicks and Ctrl-X quit are locked; failures open a"
             .to_string(),
+        "  Delete failed window (Esc or right-click restores the window underneath)".to_string(),
         "  Ctrl-T new file  Ctrl-S sort  Ctrl-A mark all  Ctrl-O menu  Ctrl-Q QCD  Ctrl-X quit"
             .to_string(),
         "  Same 2-4 column layout as the local list (Ctrl-Left/Right)".to_string(),
