@@ -236,6 +236,11 @@ impl App {
             }
             return;
         }
+        // 원격 다중 삭제가 끝날 때까지는 모든 입력을 막는다 — 로컬 입력창이 열리거나
+        // 원격 복사·이동이 삭제 큐와 섞이지 않게(양쪽 창 모두).
+        if self.remote_deleting() {
+            return;
+        }
         // 네트워크 창에 포커스가 있고 모달이 없으면 키는 그 창으로 간다.
         if matches!(self.modal, Modal::None) && self.net_focus && self.net.is_some() {
             self.key_net_pane(key);
@@ -1501,20 +1506,6 @@ impl App {
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             self.net = Some(st);
             self.net_focus = false;
-            return;
-        }
-        // 여러 항목 삭제가 도는 동안은 다른 원격 명령을 모두 막는다 — 삭제 응답이 섞이지
-        // 않게. (비교 중이었다면 Esc 로 그것만 취소한다.)
-        if st.deleting {
-            if key.code == KeyCode::Esc && self.compare_job.is_some() {
-                self.net = Some(st);
-                self.cancel_compare_job();
-                if let Some(p) = self.net.as_mut() {
-                    p.status = "Deleting…".to_string();
-                }
-                return;
-            }
-            self.net = Some(st);
             return;
         }
         // Alt — Alt-R 다시 읽기(원격), Alt-N 로컬 목록으로. 다른 Alt 조합은 무시한다.

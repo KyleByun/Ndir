@@ -438,8 +438,10 @@ Register a server once, then copy files or folders to it over SFTP.
   `/Volumes/*`, `/mnt/*`, `/media/*`), `F6`/`Ctrl-R` renames, `F7`/`Ctrl-N`/`Ctrl-K` makes
   a folder, `F8`/`Ctrl-D`/`Del` deletes (with a `y/n` question; marked items are deleted
   one after another, like the local list — the cursor item only when nothing is marked;
-  other remote commands are locked until the queue finishes, and if any item fails a
-  `Delete failed` window lists every path with its reason after the list reloads),
+  until the queue finishes **all input is locked**, in both panes — no local input window
+  opens and no copy/move between the panes can start — and if any item fails a
+  `Delete failed` window lists every path with its reason after the list reloads, on top
+  of an open window without replacing it),
   `Ctrl-T` makes an empty
   file, `Ctrl-S` cycles the sort (Name > Ext > Size > Date), `Ctrl-O`/`F10`/`F11`/`F12` open
   the menu/NCD/QCD (local panes), `Ctrl-Q` opens QCD, `Ctrl-X` quits, and `Esc` closes the
@@ -984,9 +986,10 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   `F3` 다음 드라이브/볼륨(Windows `C:`, `D:` …, Unix 는 `/` 와 `/Volumes/*`, `/mnt/*`,
   `/media/*`), `F6`/`Ctrl-R` 이름 변경, `F7`/`Ctrl-N`/`Ctrl-K` 폴더 생성,
   `F8`/`Ctrl-D`/`Del` 삭제(`y/n` 확인 — 표시한 항목이 있으면 그것들을 차례로 지우고,
-  없을 때만 커서 항목; 큐가 끝날 때까지 다른 원격 명령은 잠기고, 실패한 항목이 있으면
-  목록을 다시 읽은 뒤 `Delete failed` 창에 경로와 이유를 모두 보여 줌), `Ctrl-T` 빈 파일
-  생성, `Ctrl-S` 정렬 순환
+  없을 때만 커서 항목; 큐가 끝날 때까지 **양쪽 창 입력이 모두 잠겨** 로컬 입력창이 열리지
+  않고 창 사이 복사·이동도 시작할 수 없으며, 실패한 항목이 있으면 목록을 다시 읽은 뒤
+  `Delete failed` 창에 경로와 이유를 모두 보여 줌 — 열려 있던 창을 덮지 않고 위에 띄움),
+  `Ctrl-T` 빈 파일 생성, `Ctrl-S` 정렬 순환
   (이름 > 확장자 > 크기 > 시각), `Ctrl-O`/`F10`/`F11`/`F12` 메뉴·NCD·QCD(로컬),
   `Ctrl-Q` QCD, `Ctrl-X` 종료, `Esc` 창 닫기(연결 해제)입니다. 홈 폴더는 이름 변경·삭제할
   수 없습니다. 서버에서 할 수 없는 명령 — 압축(`Ctrl-Z`), 풀기(`Ctrl-E`), 찾기(`Ctrl-F`),

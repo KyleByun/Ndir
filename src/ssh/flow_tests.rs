@@ -2534,3 +2534,197 @@ fn multi_delete_failures_are_reported_after_the_list_refreshes() {
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
+
+/// 원격 다중 삭제가 도는 동안은 양쪽 창의 입력이 모두 막힌다 —
+/// 로컬 창으로 전환(Tab)할 수 없고, 로컬 입력창(이름 변경 등)도 열리지 않으며,
+/// 로컬에서의 원격 복사·이동(공통 진입점)도 시작되지 않는다.
+#[test]
+fn multi_delete_blocks_all_input_including_the_local_pane() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_delall_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("b.txt"), b"local b").unwrap();
+    std::fs::write(sshd.dir.join("a.txt"), b"a").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // 원격 a.txt 를 표시하고 Ctrl-D → y (삭제 큐가 서버 응답을 기다리는 중).
+    select_remote(&mut app, "a.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char(' '),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.net.as_ref().unwrap().deleting, "삭제가 도는 중");
+
+    // Tab — 로컬 창으로 전환되지 않는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.net_focus, "삭제 중에는 Tab 도 막힌다");
+    assert!(matches!(app.modal, Modal::None));
+    assert!(app.net.as_ref().unwrap().deleting);
+
+    // 원격 창에서의 이름 변경(Ctrl-R)도 입력창을 열지 않는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('r'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(matches!(app.modal, Modal::None), "입력창이 열리지 않는다");
+    assert!(app.net.as_ref().unwrap().prompt.is_none());
+
+    // 로컬 창에 포커스가 있다고 해도(포커스가 옮겨진 상태를 가정) 로컬 키는 모두 막힌다.
+    app.net_focus = false;
+    for (code, mods) in [
+        (
+            crossterm::event::KeyCode::Char('r'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        (
+            crossterm::event::KeyCode::Char('n'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        (
+            crossterm::event::KeyCode::F(7),
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        (
+            crossterm::event::KeyCode::F(6),
+            crossterm::event::KeyModifiers::NONE,
+        ),
+    ] {
+        press(&mut app, code, mods);
+        assert!(
+            matches!(app.modal, Modal::None),
+            "삭제 중에는 로컬 입력창이 열리지 않는다"
+        );
+    }
+    // 로컬에서의 원격 이동/복사 — 키로도, 공통 진입점으로도 시작되지 않는다.
+    select(&mut app, "b.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('w'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(
+        app.task.is_none(),
+        "삭제 중에는 원격 이동을 시작하지 않는다"
+    );
+    app.begin_net_copy(false);
+    assert!(app.task.is_none(), "공통 진입점도 막힌다");
+    app.begin_net_copy(true);
+    assert!(app.task.is_none());
+    assert!(
+        app.status.contains("Remote delete in progress"),
+        "안내: {}",
+        app.status
+    );
+
+    // 삭제가 끝나면 다시 입력을 받는다.
+    wait_for(&mut app, net_ready, "delete done");
+    assert!(!app.net.as_ref().unwrap().deleting);
+    assert!(!sshd.dir.join("a.txt").exists());
+    app.net_focus = true;
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(!app.net_focus, "삭제가 끝나면 Tab 으로 로컬로 갈 수 있다");
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 삭제 실패 보고가 도착했을 때 다른 입력 창이 떠 있으면 그 창을 덮지 않고
+/// 위에 겹쳐 띄우며, 닫으면 입력하던 화면으로 돌아간다.
+#[cfg(unix)]
+#[test]
+fn delete_failed_report_preserves_an_open_local_input() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_delkeep_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    let ro = sshd.dir.join("ro");
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::write(ro.join("locked.txt"), b"x").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    enter_remote_dir(&mut app, "ro");
+
+    select_remote(&mut app, "locked.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    // 삭제가 도는 동안 로컬에서 이름 변경 입력창을 연 상태를 가정한다(입력은 막혀 있지만
+    // 실패 보고가 화면을 덮지 않는지 확인한다).
+    app.modal = Modal::Input(crate::app::InputState::new(
+        crate::app::InputKind::Rename {
+            path: local.join("x.txt"),
+            mcd: false,
+        },
+        "Rename to",
+        "typing...",
+    ));
+
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::Message(_)),
+        "delete failed report",
+    );
+    assert!(
+        app.return_modal.is_some(),
+        "입력하던 화면이 복귀 대상으로 남는다"
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::Input(st) => assert_eq!(st.text, "typing...", "입력 내용이 보존된다"),
+        other => panic!("입력 창으로 돌아와야 한다: {}", modal_name(other)),
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}

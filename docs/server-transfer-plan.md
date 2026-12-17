@@ -559,3 +559,15 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 - 테스트: `multi_delete_blocks_refresh_and_other_remote_commands`(삭제 중 Alt-R·Ctrl-C 무시, `apply_list` 뒤에도 busy 유지, 끝나면 잠금 해제·목록 갱신), `multi_delete_failures_are_reported_after_the_list_refreshes`(읽기 전용 폴더의 파일 삭제 실패 → 목록 갱신 뒤 `Delete failed` 창에 경로·이유, 상태줄 요약, Esc 로 목록 복귀, 파일은 그대로).
 
 검증: `cargo test --locked` 285 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.
+
+## 33. C23 리뷰 수정 + 삭제 중 전체 입력 잠금 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 원격 삭제 중 로컬 창에서 원격 이동을 시작하면 새로 옮긴 파일이 삭제될 수 있음 | `App::remote_deleting()` 을 `handle_key` 맨 앞(작업 검사 뒤)에 두어 **양쪽 창 입력을 모두 막는다** — Tab 전환, 로컬 입력창(Ctrl-R/F6/F7/Ctrl-N 등), 원격 명령 모두. `key_net_pane` 의 deleting 분기(중복)는 제거. 공통 진입점 `begin_net_copy`·`begin_net_download` 도 `block_while_deleting()` 으로 막고 `Remote delete in progress (N left)` 를 상태줄에 알린다 |
+| 2 | 삭제 실패 창이 로컬에서 작업 중인 다른 입력 창을 덮어씀 | 실패 보고를 열 때 현재 모달이 `Modal::None` 이면 `open_message`, 아니면 `open_message_over` 로 **덮지 않고 위에 띄워** 닫으면 원래 화면(입력 중이던 내용 포함)으로 돌아가게 했다. C23 의 전체 입력 잠금으로 삭제 중에는 입력 창 자체가 열리지 않는다 |
+
+- 사용자 요청: "삭제중 원격 이동 못하게, 삭제 끝날때까지 입력을 막아줘", "삭제중에는 로컬 입력창이 나올 수 없게 한다 — 인풋을 막으면 된다" → 전체 입력 잠금으로 반영.
+- 테스트: `multi_delete_blocks_all_input_including_the_local_pane`(삭제 중 Tab·Ctrl-R·Ctrl-N·F6·F7 무시, 로컬 포커스 가정 상태에서도 로컬 입력창이 열리지 않고 Ctrl-W·`begin_net_copy` 공통 진입점도 막힘, 끝나면 Tab 가능), `delete_failed_report_preserves_an_open_local_input`(열려 있던 이름 변경 입력창을 덮지 않고 위에 띄워 Esc 로 돌아오면 입력 내용 보존).
+
+검증: `cargo test --locked` 287 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.

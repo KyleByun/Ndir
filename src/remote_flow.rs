@@ -262,7 +262,15 @@ impl App {
                     }
                 }
                 if let Some(lines) = report {
-                    self.open_message("Delete failed", &lines.join("\n"));
+                    // 다른 창(입력·확인)이 떠 있으면 덮지 않고 그 창 위에 띄운다 —
+                    // 닫으면 원래 화면(입력 중이던 내용 포함)으로 돌아간다.
+                    let body = lines.join("\n");
+                    let back = std::mem::replace(&mut self.modal, Modal::None);
+                    if matches!(back, Modal::None) {
+                        self.open_message("Delete failed", &body);
+                    } else {
+                        self.open_message_over("Delete failed", &body, back);
+                    }
                 }
             }
             RemoteEvent::Read(result) => {
@@ -401,10 +409,33 @@ impl App {
         }
     }
 
+    /// 지금 원격 창에서 여러 항목 삭제가 진행 중인지 — 이 동안은 입력과 창 사이
+    /// 복사·이동을 모두 막는다(삭제 큐와 섞이면 옮긴 파일이 삭제될 수 있다).
+    pub fn remote_deleting(&self) -> bool {
+        self.net.as_ref().is_some_and(|st| st.deleting)
+    }
+
+    /// 삭제가 진행 중이라 복사·이동을 막고 남은 항목 수를 알린다.
+    fn block_while_deleting(&mut self) -> bool {
+        if !self.remote_deleting() {
+            return false;
+        }
+        let left = self
+            .net
+            .as_ref()
+            .map(|st| st.delete_queue.len() + usize::from(st.delete_current.is_some()))
+            .unwrap_or(0);
+        self.status = format!("Remote delete in progress ({left} left)");
+        true
+    }
+
     /// 원격 선택(또는 표시한 항목들)을 로컬 목록의 현재 폴더로 내려받는다.
     ///
     /// `move_mode` 면 내려받기가 확인된 원격 원본을 지운다(이동).
     pub fn begin_net_download(&mut self, move_mode: bool) {
+        if self.block_while_deleting() {
+            return;
+        }
         let Some(auth) = self.remote_auth() else {
             return;
         };
@@ -448,6 +479,9 @@ impl App {
     ///
     /// `move_mode` 면 올리기가 확인된 로컬 원본을 지운다(이동).
     pub fn begin_net_copy(&mut self, move_mode: bool) {
+        if self.block_while_deleting() {
+            return;
+        }
         let Some(auth) = self.remote_auth() else {
             return;
         };
