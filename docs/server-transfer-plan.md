@@ -677,3 +677,14 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 
 - 테스트(diff::tests): `trailing_newline_difference_is_a_difference`, `crlf_and_lf_are_different`, `invalid_utf8_bytes_differ_and_are_shown_escaped`, `large_files_with_few_distant_changes_are_exact`(4000줄, 먼 두 줄 → Changed 2, hunk 2), `repeated_lines_in_a_large_file_stay_exact`, `completely_different_files_are_all_changed_and_exact`, `budget_exhaustion_marks_the_region_uncertain`.
 - 통합 테스트: `alt_p_remote_diff_keeps_line_endings_and_invalid_utf8` — 실제 sshd 로 Alt-P 원격 비교: `hello\n`↔`hello` → 한 묶음 + `hello∎`, 0x80↔0x81 → `x\x80y`↔`x\x81y`.
+
+## 38. C28 리뷰 수정 — 한도 경고 표시·불확정 행·모호하지 않은 표시 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 비교 한도 경고가 안내 뒤에 붙어 잘리고, 불확정 행이 일반 변경과 같은 주황색이며, 불확정 구간의 한쪽만 있는 행이 LeftOnly/RightOnly 로 확정 표시 | `draw_filediff`: `limited` 면 경고를 **제 줄**(본문 아래·하단 안내 위)에 노란색으로 먼저 그리고 본문 높이를 1줄 줄인다. 문구 `⚠ comparison limited — uncertain (?) rows may contain equal lines` 는 80열 안에 들어간다. 불확정 행은 회색 배경(Indexed 238) + 가운데 칸을 `?`(노랑)로, 현재 묶음이면 밝은 회색(Indexed 246, 일반 변경 주황 94 와 구분). `diff.rs`: 예산 초과 구간의 한쪽만 있는 행도 `RowKind::Uncertain` 으로 표시(LeftOnly/RightOnly 단정 안 함) |
+| 2 | 서로 다른 바이트가 화면에서 같은 글로 표시(탭 vs 공백 4개, 0x80 vs 글자 `\x80`, CRLF vs 글자 `␍`+LF) | `push_visible`: `\`→`\\`, 탭→`\t`, 제어 문자·잘못된 UTF-8→`\xNN`, 내용 중 실제 `␍`·`∎`→`\u{240d}`·`\u{220e}` — 서로 다른 입력은 항상 다른 글로 보인다 |
+
+- `line_ops(a, b, budget)` 로 예산을 인자로 받게 하고 `FileDiff::build_bytes_with_budget`(비공개)를 추가 — 시험에서 한도 초과 경로를 싸게(예산 2000) 검증.
+- 테스트(diff::display_tests): `distinct_bytes_render_as_distinct_text`(탭/공백, 0x80 vs `\x80`, CRLF vs `␍` 글자, `∎` vs 개행 없음), `limited_diff_never_labels_a_one_sided_row_as_certain`(4000/4001줄 A 블록 입력, 예산 2000 → limited, LeftOnly/RightOnly 없음, 짝 없는 Uncertain 존재).
+- 테스트(ui_dialogs::c26_ui_tests): `limited_diff_shows_its_warning_and_uncertain_colors_at_80_columns`(80열 렌더에서 `comparison limited` 와 `?` 보임, 불확정 현재 묶음 배경 246·나머지 238, 일반 변경 주황 94·빨강 52 아님).

@@ -59,9 +59,14 @@ impl FileDiff {
     ///
     /// 줄 끝(`\n`/`\r\n`)과 마지막 개행 유무, 잘못된 UTF-8 바이트까지 원본 그대로 견준다.
     pub fn build_bytes(left: &[u8], right: &[u8]) -> FileDiff {
+        Self::build_bytes_with_budget(left, right, MATCH_BUDGET)
+    }
+
+    /// 예산을 직접 지정해 차이를 계산한다(시험에서 한도 초과 경로를 싸게 확인할 때 쓴다).
+    fn build_bytes_with_budget(left: &[u8], right: &[u8], budget: i64) -> FileDiff {
         let a: Vec<&[u8]> = split_lines(left);
         let b: Vec<&[u8]> = split_lines(right);
-        let (ops, limited) = line_ops(&a, &b);
+        let (ops, limited) = line_ops(&a, &b, budget);
         let mut rows: Vec<DiffRow> = Vec::new();
         let mut i = 0usize;
         while i < ops.len() {
@@ -93,11 +98,16 @@ impl FileDiff {
                         let left = dl.map(|(x, _)| (x, display_line(a[x])));
                         let right = ir.map(|(y, _)| (y, display_line(b[y])));
                         let uncertain = dl.is_some_and(|(_, u)| u) || ir.is_some_and(|(_, u)| u);
-                        let kind = match (&left, &right) {
-                            (Some(_), Some(_)) if uncertain => RowKind::Uncertain,
-                            (Some(_), Some(_)) => RowKind::Changed,
-                            (Some(_), None) => RowKind::LeftOnly,
-                            _ => RowKind::RightOnly,
+                        // 예산 초과 구간은 한쪽만 있는 행도 확정(LeftOnly/RightOnly)으로
+                        // 표시하지 않는다 — 그 줄이 다른 쪽에 짝이 있을 수도 있다.
+                        let kind = if uncertain {
+                            RowKind::Uncertain
+                        } else {
+                            match (&left, &right) {
+                                (Some(_), Some(_)) => RowKind::Changed,
+                                (Some(_), None) => RowKind::LeftOnly,
+                                _ => RowKind::RightOnly,
+                            }
                         };
                         rows.push(DiffRow { left, right, kind });
                     }
@@ -171,11 +181,13 @@ fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// 한 줄을 화면에 보일 글로 바꾼다 — 잃는 바이트 없이.
+/// 한 줄을 화면에 보일 글로 바꾼다 — 잃는 바이트 없이, **서로 다른 입력은 서로 다른 글로**.
 ///
-/// - 유효한 UTF-8 은 그대로, 탭은 네 칸으로 넓히고 그 밖의 제어 문자는 `\xNN`.
-/// - 잘못된 UTF-8 바이트는 `\xNN` 으로 (예: 0x80 → `\x80`).
-/// - 줄 끝 표시: `\r\n` 이면 끝에 `␍`, 마지막인데 개행이 없으면 끝에 `∎`.
+/// - `\` → `\\`, 탭 → `\t`, 그 밖의 제어 문자 → `\xNN` (탭과 공백 네 칸이, 실제 `\x80`
+///   글자와 잘못된 바이트 0x80 이 화면에서 같아 보이지 않게).
+/// - 잘못된 UTF-8 바이트 → `\xNN`.
+/// - 줄 끝 표시: `\r\n` 이면 끝에 `␍`, 마지막인데 개행이 없으면 끝에 `∎`. 내용에 원래
+///   들어 있는 `␍`·`∎` 글자는 `\u{240d}`·`\u{220e}` 로 적어 줄 끝 표시와 구분한다.
 fn display_line(line: &[u8]) -> String {
     let (body, marker): (&[u8], &str) = if line.ends_with(b"\r\n") {
         (&line[..line.len() - 2], "␍")
@@ -189,7 +201,7 @@ fn display_line(line: &[u8]) -> String {
     out
 }
 
-/// 바이트를 잃지 않고 보일 글로 바꾼다(탭은 네 칸, 제어 문자·잘못된 UTF-8 은 `\xNN`).
+/// 바이트를 잃지 않고 보일 글로 바꾼다(제어 문자·잘못된 UTF-8 은 `\xNN`).
 fn display_bytes(body: &[u8]) -> String {
     let mut out = String::with_capacity(body.len());
     let mut i = 0usize;
@@ -217,11 +229,17 @@ fn display_bytes(body: &[u8]) -> String {
     out
 }
 
-/// 유효한 UTF-8 글을 보이게 — 탭은 네 칸, 제어 문자는 `\xNN`.
+/// 유효한 UTF-8 글을 모호하지 않게 보이게 한다.
+///
+/// `\`·탭·제어 문자를 이스케이프하고, 줄 끝 표시로 쓰는 `␍`·`∎` 글자도 이스케이프해
+/// 서로 다른 입력이 화면에서 같은 글로 보이지 않게 한다.
 fn push_visible(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
-            '\t' => out.push_str("    "),
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\u{240d}' => out.push_str("\\u{240d}"),
+            '\u{220e}' => out.push_str("\\u{220e}"),
             c if (c as u32) < 0x20 || c == '\u{7f}' => {
                 out.push_str(&format!("\\x{:02x}", c as u32));
             }
@@ -246,13 +264,13 @@ enum Task {
 }
 
 /// 줄 차이를 계산한다 — 같은 줄은 최대한 찾아내고, 예산을 넘은 구간만 표시한다.
-fn line_ops(a: &[&[u8]], b: &[&[u8]]) -> (Vec<Op>, bool) {
+fn line_ops(a: &[&[u8]], b: &[&[u8]], budget: i64) -> (Vec<Op>, bool) {
     let akeys: Vec<u64> = a.iter().map(|l| hash_line(l)).collect();
     let mut bmap: HashMap<u64, Vec<usize>> = HashMap::new();
     for (j, l) in b.iter().enumerate() {
         bmap.entry(hash_line(l)).or_default().push(j);
     }
-    let mut budget = MATCH_BUDGET;
+    let mut budget = budget;
     let mut limited = false;
     let mut ops: Vec<Op> = Vec::new();
     let mut stack = vec![Task::Region(0, a.len(), 0, b.len())];
@@ -645,5 +663,88 @@ mod tests {
                 "예산 초과 구간은 단정하지 않는 표시"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    /// 서로 다른 바이트는 화면에서도 서로 다른 글로 보여야 한다(같아 보이면 뭐가 바뀐지 알 수 없다).
+    #[test]
+    fn distinct_bytes_render_as_distinct_text() {
+        // 탭 하나 vs 공백 네 개.
+        let d = FileDiff::build_bytes(b"a\tb\n", b"a    b\n");
+        assert_eq!(d.diff_count(), 1, "탭과 공백은 다른 바이트다");
+        let (l, r) = (
+            d.rows[0].left.as_ref().unwrap().1.clone(),
+            d.rows[0].right.as_ref().unwrap().1.clone(),
+        );
+        assert_eq!(l, "a\\tb");
+        assert_eq!(r, "a    b");
+        assert_ne!(l, r, "화면에서도 달라야 한다");
+
+        // 잘못된 바이트 0x80 vs 실제 글자 `\x80`.
+        let d = FileDiff::build_bytes(b"v=\x80\n", b"v=\\x80\n");
+        assert_eq!(d.diff_count(), 1);
+        let l = d.rows[0].left.as_ref().unwrap().1.clone();
+        let r = d.rows[0].right.as_ref().unwrap().1.clone();
+        assert_eq!(l, "v=\\x80", "잘못된 바이트는 \\x80");
+        assert_eq!(r, "v=\\\\x80", "실제 백슬래시는 \\\\ 로 구분");
+        assert_ne!(l, r);
+
+        // CRLF 줄 vs 내용에 실제 `␍` 글자가 있고 LF 로 끝나는 줄.
+        let d = FileDiff::build_bytes("x\r\n".as_bytes(), "x\u{240d}\n".as_bytes());
+        assert_eq!(d.diff_count(), 1);
+        let l = d.rows[0].left.as_ref().unwrap().1.clone();
+        let r = d.rows[0].right.as_ref().unwrap().1.clone();
+        assert_eq!(l, "x␍", "CRLF 표시");
+        assert_eq!(r, "x\\u{240d}", "실제 ␍ 글자는 이스케이프");
+        assert_ne!(l, r);
+
+        // 마지막 개행 없음(∎) vs 내용에 실제 `∎` 글자가 있는 줄.
+        let d = FileDiff::build_bytes("end".as_bytes(), "end\u{220e}\n".as_bytes());
+        let l = d.rows[0].left.as_ref().unwrap().1.clone();
+        let r = d.rows[0].right.as_ref().unwrap().1.clone();
+        assert_eq!(l, "end∎");
+        assert_eq!(r, "end\\u{220e}");
+        assert_ne!(l, r);
+    }
+
+    /// 한도 초과 구간에서는 한쪽만 있는 행도 Uncertain 으로 표시한다 —
+    /// 짝이 없는 줄을 "확정된 한쪽만" 으로 단정할 수 없다.
+    #[test]
+    fn limited_diff_never_labels_a_one_sided_row_as_certain() {
+        let mut left = String::from("start-a\n");
+        for _ in 0..4000 {
+            left.push_str("A\n");
+        }
+        left.push_str("end-a\n");
+        let mut right = String::from("start-b\n");
+        for _ in 0..4001 {
+            right.push_str("A\n");
+        }
+        right.push_str("end-b\n");
+        // 시험 시간을 아끼려고 예산만 작게 준다 — 한도 초과 경로는 같다.
+        let d = FileDiff::build_bytes_with_budget(left.as_bytes(), right.as_bytes(), 2000);
+        assert!(d.limited, "예산을 넘으면 한도 초과로 표시한다");
+        assert!(
+            d.rows.iter().any(|r| r.kind == RowKind::Uncertain),
+            "불확정 행이 있어야 한다"
+        );
+        for row in &d.rows {
+            assert!(
+                row.kind != RowKind::LeftOnly && row.kind != RowKind::RightOnly,
+                "한도 초과 구간의 한쪽 행이 확정 표시됐다: {row:?}"
+            );
+        }
+        // 양쪽 줄 수가 다른 만큼 한쪽만 있는 불확정 행이 있어야 한다(짝이 없는 줄).
+        assert!(
+            d.rows
+                .iter()
+                .any(|r| r.kind == RowKind::Uncertain && (r.left.is_none() || r.right.is_none())),
+            "짝 없는 불확정 행이 있어야 한다: {:?}",
+            d.rows.last()
+        );
     }
 }

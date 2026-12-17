@@ -1548,6 +1548,8 @@ const DIFF_CURRENT_BG: Color = Color::Indexed(94);
 const DIFF_MISSING_BG: Color = Color::Indexed(236);
 /// 계산 예산을 넘겨 같음/다름을 단정하지 못한 구간의 배경(중립 회색).
 const DIFF_UNCERTAIN_BG: Color = Color::Indexed(238);
+/// 그 구간 중 지금 보고 있는 묶음 — 일반 변경의 주황과 구분되는 밝은 회색.
+const DIFF_UNCERTAIN_CURRENT_BG: Color = Color::Indexed(246);
 
 /// 차이 화면 한쪽(왼쪽 또는 오른쪽)의 한 줄 스팬 — 줄 번호와 내용, 폭을 꼭 채운다.
 fn diff_side_spans(
@@ -1563,7 +1565,9 @@ fn diff_side_spans(
     }
     let uncertain = kind == RowKind::Uncertain;
     let changed = kind.is_diff();
-    let (bg, fg) = if current {
+    let (bg, fg) = if uncertain && current {
+        (Some(DIFF_UNCERTAIN_CURRENT_BG), Color::White)
+    } else if current {
         (Some(DIFF_CURRENT_BG), Color::White)
     } else if uncertain {
         (Some(DIFF_UNCERTAIN_BG), Color::White)
@@ -1629,7 +1633,10 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let body_h = inner.height.saturating_sub(1).max(1) as usize;
+    // 계산 한도 경고는 폭과 관계없이 **제 줄**에 먼저 보여 준다(안내가 잘려 사라지지 않게).
+    let warn_line = st.diff.limited && inner.height >= 3;
+    let sub = if warn_line { 2 } else { 1 };
+    let body_h = inner.height.saturating_sub(sub).max(1) as usize;
     app.hits.diff_h = body_h as u16;
     let total = st.diff.rows.len();
     let (lmax, rmax) = st.diff.max_lines();
@@ -1657,7 +1664,13 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
         let changed = row.kind.is_diff();
         let current = changed && i >= cur_start && i < cur_end;
         let mut spans = diff_side_spans(&row.left, left_w, lgut, row.kind, current);
-        spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+        // 불확정 행은 가운데 칸에 `?` 를 둬 색이 비슷해도 단정하지 않은 줄임을 알린다.
+        let (sep, sep_style) = if row.kind == crate::diff::RowKind::Uncertain {
+            ("?", Style::default().fg(Color::Yellow))
+        } else {
+            ("│", Style::default().fg(Color::DarkGray))
+        };
+        spans.push(Span::styled(sep, sep_style));
         spans.extend(diff_side_spans(
             &row.right, right_w, rgut, row.kind, current,
         ));
@@ -1667,17 +1680,23 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
         Paragraph::new(lines).style(popup_style(app)),
         Rect::new(inner.x, inner.y, inner.width, body_h as u16),
     );
+    if warn_line {
+        let warn = " ⚠ comparison limited — uncertain (?) rows may contain equal lines ";
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                trunc(warn, inner.width as usize),
+                Style::default().fg(Color::LightYellow),
+            ))
+            .style(popup_style(app)),
+            Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+        );
+    }
     let diffs = st.diff.diff_count();
-    let limit_note = if st.diff.limited {
-        "   ⚠ comparison limited (too many differences) — shaded block may contain equal lines"
-    } else {
-        ""
-    };
     let foot = if diffs == 0 {
-        format!(" identical — no differences   ({total} lines)   Up/Down PgUp/PgDn  Esc close")
+        " identical — no differences   Up/Down PgUp/PgDn  Esc close".to_string()
     } else {
         format!(
-            " {diffs} difference(s)   hunk {}/{}   rows {}-{} of {total}   F3 next  F4 prev  Up/Down PgUp/PgDn  Esc close{limit_note}",
+            " {diffs} difference(s)   hunk {}/{}   rows {}-{} of {total}   F3 next  F4 prev  Esc close",
             st.cur_hunk + 1,
             diffs,
             st.top + 1,
@@ -2268,7 +2287,8 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-C copies the focused pane's selection to the other pane (upload / download)"
             .to_string(),
         "  Alt-P compare (net window open: pick the other side; closed: pick another local file/folder)".to_string(),
-        "  File compare: side-by-side diff (line endings/bytes exact), F3 next  F4 prev".to_string(),
+        "  File compare: side-by-side diff (line endings/bytes exact; tab=\\t, backslash=\\\\), F3/F4".to_string(),
+        "  Limited compare: grey ? rows are uncertain, yellow \"comparison limited\" line above the footer".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
         "  Alt-F  Find history: last 10 finds - Enter runs one again".to_string(),
         "  Ctrl-N new folder   Ctrl-T new file   Ctrl-V view   Ctrl-X quit".to_string(),
@@ -4538,6 +4558,77 @@ mod c26_ui_tests {
             ratatui::style::Color::Reset,
             "다른 줄은 배경으로 강조된다: {:?}",
             cell.bg
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 계산 한도 경고는 80열에서도 잘리지 않고 제 줄에 보이며, 불확정 행은 일반 변경의
+    /// 주황·빨강이 아니라 회색(현재 묶음은 밝은 회색)으로 칠해진다.
+    #[test]
+    fn limited_diff_shows_its_warning_and_uncertain_colors_at_80_columns() {
+        use crate::diff::{DiffRow, FileDiff, RowKind};
+        let dir = std::env::temp_dir().join(format!("ndir_limdraw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let row = |kind: RowKind, l: (&str, &str), r: (&str, &str)| DiffRow {
+            left: Some((0, l.1.to_string())),
+            right: Some((0, r.1.to_string())),
+            kind,
+        };
+        let diff = FileDiff {
+            rows: vec![
+                row(RowKind::Same, ("a", "same"), ("a", "same")),
+                row(RowKind::Uncertain, ("a", "alpha-one"), ("a", "alpha-two")),
+                row(RowKind::Same, ("a", "again"), ("a", "again")),
+                row(RowKind::Uncertain, ("a", "beta-one"), ("a", "beta-two")),
+                row(RowKind::Same, ("a", "tail"), ("a", "tail")),
+            ],
+            hunks: vec![1, 3],
+            limited: true,
+        };
+        app.modal = Modal::FileDiff(DiffState {
+            left_title: "a".to_string(),
+            right_title: "b".to_string(),
+            diff,
+            top: 0,
+            cur_hunk: 0,
+        });
+        let rows = draw_to_rows(&mut app, 80, 24);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("comparison limited"),
+            "80열에서도 경고가 보인다: {text}"
+        );
+        assert!(text.contains('?'), "불확정 행 표시 ?: {text}");
+        // 불확정 행의 색 — 현재 묶음(첫 번째)은 밝은 회색, 나머지는 회색, 일반 변경 주황이 아니다.
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let bg_of = |needle: &str| -> ratatui::style::Color {
+            let y = rows
+                .iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} 줄이 없다: {rows:?}"))
+                as u16;
+            let x = rows[y as usize].find(needle).unwrap() as u16;
+            buf[(x, y)].bg
+        };
+        let cur = bg_of("alpha-one");
+        let other = bg_of("beta-one");
+        assert_eq!(cur, ratatui::style::Color::Indexed(246), "현재 묶음 불확정");
+        assert_eq!(other, ratatui::style::Color::Indexed(238), "불확정 회색");
+        assert_ne!(
+            cur,
+            ratatui::style::Color::Indexed(94),
+            "일반 변경 주황이 아니다"
+        );
+        assert_ne!(
+            other,
+            ratatui::style::Color::Indexed(52),
+            "일반 변경 빨강이 아니다"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

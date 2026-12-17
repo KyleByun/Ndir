@@ -488,10 +488,15 @@ Register a server once, then copy files or folders to it over SFTP.
   scroll, `Esc` closes). Lines are compared byte-for-byte including the line ending — a
   missing final newline shows `∎` and a CRLF line shows `␍`, and invalid UTF-8 bytes are
   shown as `\xNN` instead of being lost — so `hello\n` vs `hello`, CRLF vs LF and 0x80 vs
-  0x81 are reported as differences. Files with NUL bytes show an identical/differ notice
-  instead. If a file is so different that the comparison budget runs out, the block is
-  shaded grey as uncertain and the footer says `comparison limited` (equal lines are never
-  reported as changed). A
+  0x81 are reported as differences. The text is escaped so different bytes never look the
+  same: a tab shows `\t` (not spaces), `\` shows `\\` (so a literal `\x80` is `\\x80`
+  while the byte 0x80 is `\x80`), and a real `␍`/`∎` character shows `\u{240d}`/`\u{220e}`
+  so it cannot be mistaken for a line ending. Files with NUL bytes show an identical/differ
+  notice instead. If a file is so different that the comparison budget runs out, the block
+  is shaded grey with a `?` divider as uncertain (the current hunk is a lighter grey, never
+  the change orange) and its own yellow line above the footer says `⚠ comparison limited`
+  even at 80 columns — equal lines are never reported as changed, and a one-sided row in
+  that block is marked uncertain instead of "local only"/"remote only". A
   folder–folder compare runs the full tree compare. Each compare row shows `=` same, `+`
   local only, `L` local newer, `≠` size differs, `-` remote only, `R` remote newer, `!` type
   differs, and the rows are colour-coded: `≠` yellow, `L` light green, `R` light cyan,
@@ -1046,9 +1051,13 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   묶음은 주황 배경, 한쪽에만 있는 줄은 빗금; `F3` 다음 차이, `F4` 이전 차이,
   `Up/Down/PgUp/PgDn` 스크롤, `Esc` 닫기). 줄은 줄 끝까지 바이트 그대로 견줍니다 — 마지막
   개행이 없으면 `∎`, CRLF 줄은 `␍`, 잘못된 UTF-8 바이트는 `\xNN` 으로 보여 주므로
-  `hello\n` 과 `hello`, CRLF 와 LF, 0x80 과 0x81 이 모두 차이로 드러납니다. NUL 이 있는
-  파일은 같음/다름만 알립니다. 차이가 너무 많아 계산 예산을 넘긴 구간은 같은 줄을 변경으로
-  단정하지 않고 회색(불확실)으로 칠하며 아래에 `comparison limited` 를 표시합니다. 폴더
+  `hello\n` 과 `hello`, CRLF 와 LF, 0x80 과 0x81 이 모두 차이로 드러납니다. 표시는 서로
+  다른 바이트가 같은 글로 보이지 않게 이스케이프합니다 — 탭은 `\t`(공백 아님), `\` 는 `\\`
+  (글자 `\x80` 은 `\\x80`, 바이트 0x80 은 `\x80`), 실제 `␍`·`∎` 글자는 `\u{240d}`·`\u{220e}`.
+  NUL 이 있는 파일은 같음/다름만 알립니다. 차이가 너무 많아 계산 예산을 넘긴 구간은 같은
+  줄을 변경으로 단정하지 않고 `?` 를 둔 회색(현재 묶음은 밝은 회색, 주황이 아님)으로 칠하며
+  아래 **제 줄**에 노란 `⚠ comparison limited` 를 80열에서도 보이게 표시합니다 — 그 안의
+  한쪽만 있는 줄도 확정(로컬만/원격만)이 아니라 불확실로 표시합니다. 폴더
   비교는 트리 전체를 비교하며 행마다 `=` 같음, `+` 로컬만, `L` 로컬이 새로움, `≠` 크기
   다름, `-` 원격만, `R` 원격이 새로움, `!` 종류 다름 표시에 색을 달리합니다(`≠` 노랑,
   `L` 연초록, `R` 하늘, `+` 초록, `-` 하늘, `!` 빨강). 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
