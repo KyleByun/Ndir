@@ -44,6 +44,10 @@ pub struct UploadPlan {
     pub warnings: Vec<String>,
     /// 올리기로 고른 파일 중 로컬에서 읽지 못한 항목("이름: 이유") — 실패로 보고한다.
     pub missing: Vec<String>,
+    /// 이동이면 **성공한 파일만** 로컬 원본을 지우고 빈 폴더를 정리한다(건너뜀·실패는 남긴다).
+    pub move_source: bool,
+    /// 이동할 때 마지막에 빈 폴더를 정리할 최상위 원본 경로들.
+    pub move_top: Vec<PathBuf>,
 }
 
 /// 업로드에 쓸 연결 정보(비밀 포함).
@@ -302,7 +306,16 @@ async fn upload_all(
         )
         .await
         {
-            Ok(FileOutcome::Uploaded) => stats.uploaded += 1,
+            Ok(FileOutcome::Uploaded) => {
+                stats.uploaded += 1;
+                // 이동 — 올리기가 확인된 파일만 원본을 지운다(건너뜀·실패·취소는 남긴다).
+                if plan.move_source {
+                    let src = local_path_of(&plan.local_root, &file.rel);
+                    if let Err(e) = std::fs::remove_file(&src) {
+                        errors.push(format!("{}: source not removed: {e}", file.rel));
+                    }
+                }
+            }
             Ok(FileOutcome::Skipped) => stats.skipped += 1,
             Ok(FileOutcome::Cancelled) => {
                 cancelled = true;
@@ -326,7 +339,25 @@ async fn upload_all(
             true,
         );
     }
+    if plan.move_source {
+        // 옮긴 뒤 비어 버린 원본 폴더를 정리한다(비어 있지 않으면 그대로 — 실패는 무시).
+        for top in &plan.move_top {
+            prune_empty_local_dirs(top);
+        }
+    }
     Ok((stats, errors, cancelled))
+}
+
+/// 빈 폴더만 골라 지운다(비어 있지 않으면 남는다 — 되돌릴 수 없는 삭제는 없다).
+fn prune_empty_local_dirs(root: &Path) {
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for entry in rd.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                prune_empty_local_dirs(&entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(root);
 }
 
 /// 진행 상황을 보낸다(자주 보내지 않도록 간격을 둔다 — `force` 면 항상 보낸다).
@@ -730,6 +761,7 @@ pub fn spawn_upload_selection(
     local_root: PathBuf,
     names: Option<Vec<String>>,
     remote_root: String,
+    move_mode: bool,
 ) -> TaskHandle {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -760,6 +792,15 @@ pub fn spawn_upload_selection(
         }
         dirs.sort();
         dirs.dedup();
+        // 이동이면 마지막에 빈 폴더를 정리할 최상위 원본 경로들.
+        let move_top: Vec<PathBuf> = if move_mode {
+            match &names {
+                Some(list) => list.iter().map(|n| local_root.join(n)).collect(),
+                None => vec![local_root.clone()],
+            }
+        } else {
+            Vec::new()
+        };
         let plan = UploadPlan {
             local_root,
             remote_root,
@@ -767,6 +808,8 @@ pub fn spawn_upload_selection(
             dirs,
             warnings: warnings.iter().map(|w| w.display_line()).collect(),
             missing,
+            move_source: move_mode,
+            move_top,
         };
         let summary = run_upload(auth, plan, tx.clone(), worker_cancel, &title2);
         let _ = tx.send(TaskMsg::Done { summary });
@@ -793,6 +836,10 @@ struct DownloadPlan {
     warnings: Vec<String>,
     /// 내려받기로 고른 항목 중 원격에서 찾지 못한 것.
     missing: Vec<String>,
+    /// 이동이면 **성공한 파일만** 원격 원본을 지우고 빈 폴더를 정리한다.
+    move_source: bool,
+    /// 이동할 때 마지막에 빈 폴더를 정리할 최상위 원격 경로들.
+    move_top: Vec<String>,
 }
 
 /// 원격 선택(파일·폴더)을 로컬 폴더로 내려받는다(워커가 원격 트리를 훑어 계획을 만든다).
@@ -803,6 +850,7 @@ pub fn spawn_download(
     remote_root: String,
     names: Option<Vec<String>>,
     local_root: PathBuf,
+    move_mode: bool,
 ) -> TaskHandle {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -815,6 +863,7 @@ pub fn spawn_download(
             &remote_root,
             names,
             &local_root,
+            move_mode,
             tx.clone(),
             worker_cancel,
             &title2,
@@ -834,11 +883,13 @@ pub fn spawn_download(
 }
 
 /// 다운로드 워커 — 연결 → 원격 트리 수집 → 파일 내려받기 → 요약.
+#[allow(clippy::too_many_arguments)]
 fn run_download(
     auth: UploadAuth,
     remote_root: &str,
     names: Option<Vec<String>>,
     local_root: &Path,
+    move_mode: bool,
     tx: std::sync::mpsc::Sender<TaskMsg>,
     cancel: Arc<AtomicBool>,
     title: &str,
@@ -896,6 +947,17 @@ fn run_download(
     }
     dirs.sort();
     dirs.dedup();
+    let move_top: Vec<String> = if move_mode {
+        match &names {
+            Some(list) => list
+                .iter()
+                .map(|n| remote_join(&super::normalize_remote(remote_root), n))
+                .collect(),
+            None => vec![super::normalize_remote(remote_root)],
+        }
+    } else {
+        Vec::new()
+    };
     let plan = DownloadPlan {
         local_root: local_root.to_path_buf(),
         remote_root: remote_root.to_string(),
@@ -903,6 +965,8 @@ fn run_download(
         dirs,
         warnings: warnings.iter().map(|w| w.display_line()).collect(),
         missing,
+        move_source: move_mode,
+        move_top,
     };
     let total = plan.files.len() as u64;
     let total_bytes: u64 = plan.files.iter().map(|f| f.size).sum();
@@ -993,7 +1057,16 @@ async fn download_all(
         )
         .await
         {
-            Ok(FileOutcome::Uploaded) => stats.uploaded += 1,
+            Ok(FileOutcome::Uploaded) => {
+                stats.uploaded += 1;
+                // 이동 — 내려받기가 확인된 파일만 원격 원본을 지운다.
+                if plan.move_source {
+                    let remote_path = remote_join(&plan.remote_root, &file.rel);
+                    if let Err(e) = sftp::remove_file(sftp, &remote_path).await {
+                        errors.push(format!("{}: source not removed: {e}", file.rel));
+                    }
+                }
+            }
             Ok(FileOutcome::Skipped) => stats.skipped += 1,
             Ok(FileOutcome::Cancelled) => {
                 cancelled = true;
@@ -1015,6 +1088,19 @@ async fn download_all(
             &file.rel,
             true,
         );
+    }
+    if plan.move_source {
+        // 옮긴 뒤 비어 버린 원격 폴더만 정리한다(비어 있지 않으면 remove_dir 가 실패 — 무시).
+        let mut dirs: Vec<String> = plan
+            .dirs
+            .iter()
+            .map(|d| remote_join(&plan.remote_root, d))
+            .collect();
+        dirs.extend(plan.move_top.iter().cloned());
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+        for d in dirs {
+            let _ = sftp::remove_dir(sftp, &d).await;
+        }
     }
     Ok((stats, errors, cancelled))
 }
@@ -1509,6 +1595,8 @@ mod tests {
             dirs: Vec::new(),
             warnings: Vec::new(),
             missing: Vec::new(),
+            move_source: false,
+            move_top: Vec::new(),
         };
         let (tx, _rx) = channel();
         let cancel = AtomicBool::new(true);
@@ -1736,6 +1824,8 @@ mod tests {
             dirs: Vec::new(),
             warnings: Vec::new(),
             missing: Vec::new(),
+            move_source: false,
+            move_top: Vec::new(),
         };
         let (tx, _rx) = channel();
         let cancel = AtomicBool::new(true);

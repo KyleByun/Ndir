@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
 
-const VIEW_LIMIT: u64 = 16 * 1024 * 1024;
+pub const VIEW_LIMIT: u64 = 16 * 1024 * 1024;
 /// 이진 파일을 hex 로 보여 줄 때 읽는 최대 크기.
 const HEX_LIMIT: u64 = 4 * 1024 * 1024;
 /// hex 한 줄에 담는 바이트 수.
@@ -44,7 +44,13 @@ impl ViewState {
             ));
         }
         let bytes = fs::read(path)?;
-        let binary = looks_binary(&bytes);
+        let name = crate::fsutil::short_path(path);
+        Ok(Self::from_bytes(&name, &bytes))
+    }
+
+    /// 이미 읽어 온 바이트로 뷰어 상태를 만든다(원격 파일 보기 — F2/Ctrl-V).
+    pub fn from_bytes(name: &str, bytes: &[u8]) -> ViewState {
+        let binary = looks_binary(bytes);
         let (lines, hex) = if binary {
             // 큰 이진 파일은 앞부분만 hex 로 보여 준다.
             let cut = bytes.len().min(HEX_LIMIT as usize);
@@ -57,16 +63,19 @@ impl ViewState {
             }
             (lines, true)
         } else {
-            let text = String::from_utf8_lossy(&bytes);
+            let text = String::from_utf8_lossy(bytes);
             let mut lines: Vec<String> = text.lines().map(|l| l.replace('\t', "    ")).collect();
             if lines.is_empty() {
                 lines.push(String::new());
             }
             (lines, false)
         };
-        let name = crate::fsutil::short_path(path);
-        Ok(ViewState {
-            title: if hex { format!("{name} (hex)") } else { name },
+        ViewState {
+            title: if hex {
+                format!("{name} (hex)")
+            } else {
+                name.to_string()
+            },
             lines,
             top: 0,
             hscroll: 0,
@@ -74,7 +83,7 @@ impl ViewState {
             hits: Vec::new(),
             cur: 0,
             hex,
-        })
+        }
     }
 
     pub fn scroll(&mut self, delta: i32, height: usize) {

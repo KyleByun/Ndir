@@ -217,6 +217,28 @@ impl App {
                     st.apply_list(id, &path, result.map_err(|e| e.to_string()));
                 }
             }
+            RemoteEvent::Read(result) => {
+                // F2/Ctrl-V — 읽어 온 바이트를 내부 뷰어로 연다.
+                let mut view: Option<(String, Vec<u8>)> = None;
+                if let Some(st) = self.net.as_mut() {
+                    let path = st.read_pending.take();
+                    st.busy = st.pending.is_some() || st.refresh_path.is_some();
+                    match result {
+                        Ok(bytes) => {
+                            let name = path
+                                .as_deref()
+                                .map(crate::ssh::remote_name)
+                                .unwrap_or_else(|| "remote file".to_string());
+                            st.status.clear();
+                            view = Some((name, bytes));
+                        }
+                        Err(e) => st.status = e.to_string(),
+                    }
+                }
+                if let Some((name, bytes)) = view {
+                    self.modal = Modal::View(crate::viewer::ViewState::from_bytes(&name, &bytes));
+                }
+            }
             RemoteEvent::Op(result) => {
                 let mut refresh: Option<String> = None;
                 if let Some(st) = self.net.as_mut() {
@@ -272,6 +294,20 @@ impl App {
                     session.mkdir(&path);
                 }
             }
+            RemotePrompt::NewFile { .. } => {
+                if invalid_remote_name(&text) {
+                    st.status = "Invalid file name".to_string();
+                    return;
+                }
+                let base = st.path.clone();
+                let path = prompt_target(&base, &text);
+                st.refresh_path = Some(base);
+                st.status = format!("Creating file {text}…");
+                st.busy = true;
+                if let Some(session) = self.remote.as_ref() {
+                    session.create_file(&path);
+                }
+            }
             RemotePrompt::Rename { from, .. } => {
                 if invalid_remote_name(&text) {
                     st.status = "Invalid folder name".to_string();
@@ -292,8 +328,32 @@ impl App {
         }
     }
 
+    /// F2 / Ctrl-V — 선택한 원격 파일을 읽어 와 내부 뷰어로 보여 준다(임시 다운로드).
+    pub fn view_remote_selected(&mut self) {
+        let Some(st) = self.net.as_mut() else {
+            return;
+        };
+        let Some(e) = st.selected().cloned() else {
+            st.status = "Select a file to view".to_string();
+            return;
+        };
+        if e.is_dir {
+            st.status = "Cannot view a directory".to_string();
+            return;
+        }
+        let path = remote_join(&st.path, &e.name);
+        st.read_pending = Some(path.clone());
+        st.status = format!("Reading {}…", e.name);
+        st.busy = true;
+        if let Some(session) = self.remote.as_ref() {
+            session.read_file(&path);
+        }
+    }
+
     /// 원격 선택(또는 표시한 항목들)을 로컬 목록의 현재 폴더로 내려받는다.
-    pub fn begin_net_download(&mut self) {
+    ///
+    /// `move_mode` 면 내려받기가 확인된 원격 원본을 지운다(이동).
+    pub fn begin_net_download(&mut self, move_mode: bool) {
         let Some(auth) = self.remote_auth() else {
             return;
         };
@@ -319,12 +379,24 @@ impl App {
         self.cancel_compare_job();
         self.modal = Modal::None;
         self.net_refresh = true;
-        self.status = format!("Downloading to {}", local_root.display());
-        self.task = Some(spawn_download(auth, remote_root, names, local_root));
+        self.status = format!(
+            "{} to {}",
+            if move_mode { "Moving" } else { "Downloading" },
+            local_root.display()
+        );
+        self.task = Some(spawn_download(
+            auth,
+            remote_root,
+            names,
+            local_root,
+            move_mode,
+        ));
     }
 
     /// 로컬 선택(또는 표시한 항목들)을 원격 창의 현재 폴더로 올린다.
-    pub fn begin_net_copy(&mut self) {
+    ///
+    /// `move_mode` 면 올리기가 확인된 로컬 원본을 지운다(이동).
+    pub fn begin_net_copy(&mut self, move_mode: bool) {
         let Some(auth) = self.remote_auth() else {
             return;
         };
@@ -361,8 +433,18 @@ impl App {
         self.cancel_compare_job();
         self.modal = Modal::None;
         self.net_refresh = true;
-        self.status = format!("Uploading to {}", remote_root);
-        self.task = Some(spawn_upload_selection(auth, local_root, names, remote_root));
+        self.status = format!(
+            "{} to {}",
+            if move_mode { "Moving" } else { "Uploading" },
+            remote_root
+        );
+        self.task = Some(spawn_upload_selection(
+            auth,
+            local_root,
+            names,
+            remote_root,
+            move_mode,
+        ));
     }
 
     /// Ctrl-P — 지금 포커스가 있는 쪽의 선택 항목과 짝을 **반대쪽에서 고르게** 한다.
@@ -690,11 +772,44 @@ impl App {
             dirs,
             warnings,
             missing: Vec::new(),
+            move_source: false,
+            move_top: Vec::new(),
         };
         self.modal = Modal::None;
         self.net_refresh = true;
         self.status = format!("Uploading to {}", plan.remote_root);
         self.task = Some(spawn_upload(auth, plan));
+    }
+
+    /// Ctrl-R / F6 — 선택한 원격 항목의 이름을 바꾸는 입력창을 연다.
+    pub fn remote_begin_rename(&mut self, st: &mut RemotePaneState) {
+        let Some(e) = st.selected().cloned() else {
+            st.status = "Select a file or folder to rename".to_string();
+            return;
+        };
+        let path = remote_join(&st.path, &e.name);
+        if path == st.home {
+            st.status = "Cannot rename the home folder".to_string();
+            return;
+        }
+        st.prompt = Some(RemotePrompt::Rename {
+            text: e.name.clone(),
+            from: path,
+        });
+    }
+
+    /// Ctrl-D / Del / F8 — 선택한 원격 항목의 삭제 확인(y/n)을 연다.
+    pub fn remote_begin_delete(&mut self, st: &mut RemotePaneState) {
+        let Some(e) = st.selected().cloned() else {
+            st.status = "Select a file or folder to delete".to_string();
+            return;
+        };
+        let path = remote_join(&st.path, &e.name);
+        if path == st.home {
+            st.status = "Cannot delete the home folder".to_string();
+            return;
+        }
+        st.confirm = Some(path);
     }
 
     /// 네트워크 창을 닫는다(세션·비교 작업·연결 정보 정리).
@@ -739,6 +854,7 @@ pub fn prompt_title(prompt: &RemotePrompt) -> &'static str {
         RemotePrompt::Mkdir { .. } => "New folder name",
         RemotePrompt::Rename { .. } => "Rename to",
         RemotePrompt::Go { .. } => "Go to path",
+        RemotePrompt::NewFile { .. } => "New file name",
     }
 }
 
@@ -752,8 +868,16 @@ pub fn name_of(path: &str) -> String {
     remote_name(path)
 }
 
+/// 원격 창에서 지원하지 않는 명령을 눌렀을 때의 상태줄 안내(로컬 목록에서 하라고 알린다).
+pub fn remote_unsupported(pane: &mut RemotePaneState, what: &str) {
+    pane.status = format!("{what} — local list only (Tab to local)");
+}
+
 /// 지금 원격 창의 잠금(`busy`)이 비교만의 것인지 — 목록 요청(`pending`)이나 폴더 작업
 /// (`refresh_path`)이 걸려 있으면 그 응답이 올 때까지 잠금을 유지해야 한다.
 pub fn compare_owns_busy(pane: &RemotePaneState) -> bool {
-    pane.busy && pane.pending.is_none() && pane.refresh_path.is_none()
+    pane.busy
+        && pane.pending.is_none()
+        && pane.refresh_path.is_none()
+        && pane.read_pending.is_none()
 }

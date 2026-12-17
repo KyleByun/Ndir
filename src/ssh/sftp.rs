@@ -241,6 +241,37 @@ pub async fn remove_dir(sftp: &SftpSession, path: &str) -> Result<(), SshError> 
     Ok(())
 }
 
+/// 빈 파일을 만든다 — 이미 있으면 오류(덮어쓰지 않는다).
+pub async fn create_empty_file(sftp: &SftpSession, path: &str) -> Result<(), SshError> {
+    if metadata(sftp, path).await?.is_some() {
+        return Err(SshError::Sftp(format!(
+            "already exists: {}",
+            super::remote_name(path)
+        )));
+    }
+    let flags = russh_sftp::protocol::OpenFlags::CREATE | russh_sftp::protocol::OpenFlags::WRITE;
+    let file = sftp.open_with_flags(path, flags).await?;
+    file.close().await?;
+    Ok(())
+}
+
+/// 보기용으로 파일을 읽는다 — 보기 상한(`viewer::VIEW_LIMIT`)을 넘으면 오류.
+pub async fn read_file_preview(sftp: &SftpSession, path: &str) -> Result<Vec<u8>, SshError> {
+    let meta = metadata(sftp, path)
+        .await?
+        .ok_or_else(|| SshError::Sftp(format!("not found: {}", super::remote_name(path))))?;
+    if meta.is_dir {
+        return Err(SshError::Sftp("is a folder".to_string()));
+    }
+    if meta.size > crate::viewer::VIEW_LIMIT {
+        return Err(SshError::Sftp(format!(
+            "file too large ({} bytes)",
+            meta.size
+        )));
+    }
+    Ok(sftp.read(path).await?)
+}
+
 /// 이름 변경. 서버가 `posix-rename@openssh.com` 를 지원하면 대상이 있어도 원자적으로 바뀐다.
 pub async fn rename(sftp: &SftpSession, from: &str, to: &str) -> Result<(), SshError> {
     match sftp.rename(from, to).await {

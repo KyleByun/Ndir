@@ -425,12 +425,21 @@ Register a server once, then copy files or folders to it over SFTP.
   password is in the vault); after connecting the window appears and the local file list
   stays visible and usable. `Tab` switches the keyboard focus between the local list and
   the network window (`Alt-N` also focuses the window). The window is a **remote file list**
-  in the same style as the local one (name, size, time): `Enter` on a folder opens it,
-  `Left`/`Backspace` or the `..` row goes up, `.` toggles hidden files, `Space` marks an
-  item, `Ctrl-A` marks/unmarks all, `F2` rescans, `F3` jumps to the next drive/volume
-  (Windows `C:`, `D:` … or Unix `/` plus `/Volumes/*`, `/mnt/*`, `/media/*`), `F6` rename,
-  `F7` mkdir, `F8` delete (with a `y/n` question), `t` types a path to jump to, and `Esc`
-  closes the window (it is disconnected). The home folder cannot be renamed or deleted.
+  in the same style as the local one (name, size, time, and the same 2–4 column layout —
+  `Ctrl-Left`/`Ctrl-Right` changes both panes). It uses the **same keys as the local list**,
+  applied to the remote folder: `Enter` on a folder opens it (on a file it views it),
+  `Backspace` or the `..` row goes up, `Left`/`Right` move by column, `Home`/`End`/`PgUp`/
+  `PgDn` move, `.` toggles hidden files, `Space` marks an item, `Ctrl-A` marks/unmarks all,
+  `t` types a path to jump to, `F2`/`Ctrl-V` views the selected file (read into the built-in
+  viewer), `F3` jumps to the next drive/volume (Windows `C:`, `D:` … or Unix `/` plus
+  `/Volumes/*`, `/mnt/*`, `/media/*`), `F6`/`Ctrl-R` renames, `F7`/`Ctrl-N`/`Ctrl-K` makes
+  a folder, `F8`/`Ctrl-D`/`Del` deletes (with a `y/n` question), `Ctrl-T` makes an empty
+  file, `Ctrl-S` cycles the sort (Name > Ext > Size > Date), `Ctrl-O`/`F10`/`F11`/`F12` open
+  the menu/NCD/QCD (local panes), `Ctrl-Q` opens QCD, `Ctrl-X` quits, and `Esc` closes the
+  window (it is disconnected). The home folder cannot be renamed or deleted. Commands the
+  server cannot do — Compress (`Ctrl-Z`), Extract (`Ctrl-E`), Find (`Ctrl-F`) and the shell
+  hotkeys (`F4`–`F9`, `Ctrl-F4`–`Ctrl-F9`) — show a `… — local list only (Tab to local)`
+  notice in the window's status line.
 - **`Ctrl-C`** copies between the panes: without the network window it is the normal local
   copy; with the window open it copies the **focused pane's** selection (marked items, or
   the item under the cursor) to the **other pane's current folder** — local → server uploads
@@ -442,6 +451,10 @@ Register a server once, then copy files or folders to it over SFTP.
   once. A selected file
   that can no longer be read is listed as a failure with its reason instead of being dropped
   silently — every such file is shown, in a scrollable window after the transfer.
+- **`Ctrl-M`** (and `Ctrl-W`) **moves** between the panes the same way and in the same two
+  directions: each source file is removed only after its upload/download was verified
+  (skipped, failed or cancelled items keep their source), and folders left empty by the
+  move are pruned.
 - **`Ctrl-P`** compares the selected file or folder with one you pick on the **other side**:
   press `Ctrl-P` in the focused pane, the focus moves to the other pane (its title turns
   into `Pick counterpart`), select a file for a file (or a folder for a folder) and press
@@ -950,11 +963,22 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   있습니다. 먼저 서버를 고르고(비밀번호 인증이면 id/pwd 입력 — 볼트에 비밀번호가 있으면
   생략) 연결되면 창이 뜹니다. `Tab` 으로 로컬 목록과 네트워크 창 사이에서 키 포커스를
   오갑니다(`Alt-N` 도 창으로 포커스를 준다). 창은 로컬 목록과 **같은 모양의 원격 파일
-  목록**입니다(이름·크기·시각): 폴더에서 `Enter` 로 들어가고, `Left`/`Backspace` 또는
-  `..` 행으로 올라가며, `.` 숨김, `Space` 표시, `Ctrl-A` 전체 표시/해제, `F2` 다시 읽기,
+  목록**입니다(이름·크기·시각, 열 수도 같은 2~4열 — `Ctrl-Left`/`Ctrl-Right` 로 두 창이
+  함께 바뀝니다). **로컬 목록과 같은 키**를 원격 폴더에 대해 씁니다: 폴더에서 `Enter`
+  로 들어가고(파일에서는 보기), `Backspace` 또는 `..` 행으로 올라가며, `Left`/`Right` 는
+  열 이동, `Home`/`End`/`PgUp`/`PgDn` 이동, `.` 숨김, `Space` 표시, `Ctrl-A` 전체
+  표시/해제, `t` 경로 직접 입력, `F2`/`Ctrl-V` 선택한 파일 보기(읽어서 내부 뷰어로),
   `F3` 다음 드라이브/볼륨(Windows `C:`, `D:` …, Unix 는 `/` 와 `/Volumes/*`, `/mnt/*`,
-  `/media/*`), `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제(`y/n` 확인), `t` 경로 직접 입력,
-  `Esc` 창 닫기(연결 해제)입니다. 홈 폴더는 이름 변경·삭제할 수 없습니다.
+  `/media/*`), `F6`/`Ctrl-R` 이름 변경, `F7`/`Ctrl-N`/`Ctrl-K` 폴더 생성,
+  `F8`/`Ctrl-D`/`Del` 삭제(`y/n` 확인), `Ctrl-T` 빈 파일 생성, `Ctrl-S` 정렬 순환
+  (이름 > 확장자 > 크기 > 시각), `Ctrl-O`/`F10`/`F11`/`F12` 메뉴·NCD·QCD(로컬),
+  `Ctrl-Q` QCD, `Ctrl-X` 종료, `Esc` 창 닫기(연결 해제)입니다. 홈 폴더는 이름 변경·삭제할
+  수 없습니다. 서버에서 할 수 없는 명령 — 압축(`Ctrl-Z`), 풀기(`Ctrl-E`), 찾기(`Ctrl-F`),
+  셸 핫키(`F4`~`F9`, `Ctrl-F4`~`Ctrl-F9`) — 은 창 상태줄에 `… — local list only (Tab to
+  local)` 안내를 띄웁니다.
+- **`Ctrl-M`**(및 `Ctrl-W`)은 창 사이 **이동**입니다 — 방향과 규칙은 복사와 같고, 원본은
+  올리기/내려받기가 확인된 파일만 지웁니다(건너뜀·실패·취소된 항목의 원본은 남음). 이동으로
+  비게 된 폴더도 정리합니다.
 - **복사는 `Ctrl-C`** 로 합니다: 네트워크 창이 없으면 평소대로 로컬 복사이고, 열려 있으면
   **포커스가 있는 쪽**의 선택(표시한 항목, 없으면 커서 항목)을 **반대쪽 창의 현재 폴더**로
   복사합니다 — 로컬 → 원격은 업로드, 원격 창에 포커스가 있을 때의 원격 → 로컬은

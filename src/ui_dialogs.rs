@@ -1924,9 +1924,18 @@ fn help_lines() -> Vec<String> {
         "  Alt-N: network window (right/bottom pane) - server -> login (password auth)".to_string(),
         "  Tab switches local list <-> remote file list (same look; Enter opens a folder)"
             .to_string(),
-        "  Remote list: Enter open  Left/Backspace parent  t path  F6 rename  F7 mkdir  F8 delete"
+        "  Remote list: same keys as the local list, applied to the remote folder".to_string(),
+        "  Enter open (file: view)  Backspace parent  Left/Right column  t path  . hidden"
             .to_string(),
+        "  F2/Ctrl-V view  F6/Ctrl-R rename  F7/Ctrl-N/Ctrl-K mkdir  F8/Ctrl-D delete".to_string(),
+        "  Ctrl-T new file  Ctrl-S sort  Ctrl-A mark all  Ctrl-O menu  Ctrl-Q QCD  Ctrl-X quit"
+            .to_string(),
+        "  Same 2-4 column layout as the local list (Ctrl-Left/Right)".to_string(),
         "  Ctrl-C: local pane -> upload to the remote folder, remote pane -> download to local"
+            .to_string(),
+        "  Ctrl-M / Ctrl-W: move between the panes (delete the source only after it succeeds)"
+            .to_string(),
+        "  Compress (Ctrl-Z) / Extract (Ctrl-E) / Find (Ctrl-F) / shell hotkeys: local list only"
             .to_string(),
         "  Ctrl-P: pick the counterpart on the other side, then compare (files or folders)"
             .to_string(),
@@ -3396,7 +3405,7 @@ fn draw_server_auth(
 /// 서버의 현재 폴더를 로컬 목록과 같은 모양(이름·크기·시각)의 파일 목록으로 보여 준다.
 /// 포커스가 이 창에 있으면 테두리를 밝게, 아니면 어둡게 그린다. Ctrl-P 로 반대쪽 항목을
 /// 고르는 중이면 제목과 상태 줄에 그 안내를 보여 준다.
-pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
+pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
     let Some(st) = app.net.as_ref() else { return };
     if area.width < 8 || area.height < 3 {
         return;
@@ -3440,79 +3449,87 @@ pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
     let width = inner.width as usize;
     let list_h = inner.height.saturating_sub(1).max(1) as usize;
     let status_y = inner.y + inner.height - 1;
+    // Left/Right·PageUp/Down 이동이 화면 배치를 알아야 해서 그린 값을 남긴다.
+    app.hits.net_rows = list_h as u16;
 
+    // 로컬 목록과 같은 열 배치(2~4열, 위에서 아래로 채우고 다음 열).
+    let cols = app.cols().max(1);
+    let col_w = (inner.width / cols as u16).max(1);
     let visible = st.visible();
-    let off = st.sel.saturating_sub(list_h.saturating_sub(1));
-    let mut lines: Vec<Line> = Vec::new();
-    let mut row_i = 0usize;
-    // `..` 행
-    if st.has_parent() {
-        if row_i >= off && row_i < off + list_h {
-            let selected = st.sel == row_i;
-            let text = pad_name(&trunc(&format!(" {}  ..", mark_cell(false)), width), width);
-            let style = if selected {
-                sel_style(app)
-            } else {
-                Style::default()
-                    .fg(color(app.cfg.theme.dir))
-                    .add_modifier(Modifier::BOLD)
-            };
-            lines.push(Line::from(Span::styled(text, style)));
-        }
-        row_i += 1;
-    }
-    for e in visible.iter() {
-        if row_i >= off + list_h {
+    let off = usize::from(st.has_parent());
+    let row_total = visible.len() + off;
+    let cap = (list_h * cols).max(1);
+    let start = st.sel / cap * cap;
+    let sep_style = Style::default().fg(color(app.cfg.theme.sep));
+    for k in 0..cap {
+        let idx = start + k;
+        if idx >= row_total {
             break;
         }
-        if row_i >= off {
-            let selected = st.sel == row_i;
-            let marked = st.marked.contains(&e.name);
-            let size = if e.is_dir {
-                "<DIR>".to_string()
-            } else {
-                crate::fsutil::size_with_unit(e.size)
-            };
-            let time = e.mtime.map(format_epoch).unwrap_or_else(|| "-".to_string());
-            let tail = format!("{:>9} {} ", size, time);
-            let tail_w = tail.width();
-            let name_w = width.saturating_sub(tail_w + 3);
-            let name = trunc(&e.name, name_w);
-            let style = if selected {
-                sel_style(app)
-            } else if e.is_dir {
-                Style::default()
-                    .fg(color(app.cfg.theme.dir))
-                    .add_modifier(Modifier::BOLD)
-            } else if e.name.starts_with('.') {
-                Style::default().fg(color(app.cfg.theme.hidden))
-            } else {
-                popup_style(app)
-            };
-            let mark = if marked { "*" } else { " " };
-            let used = 2 + name.width();
-            let rest = width.saturating_sub(used + tail_w);
-            lines.push(Line::from(vec![
-                Span::styled(format!(" {mark}"), style),
-                Span::styled(name, style),
-                Span::styled(" ".repeat(rest), style),
-                Span::styled(tail, style),
-            ]));
+        let col = k / list_h;
+        let row = k % list_h;
+        let x = inner.x + col as u16 * col_w;
+        let w = if col + 1 >= cols {
+            (inner.x + inner.width).saturating_sub(x)
+        } else {
+            col_w.saturating_sub(1)
+        };
+        if w == 0 {
+            continue;
         }
-        row_i += 1;
+        let selected = idx == st.sel;
+        let line = if idx < off {
+            let row_data = NetRow {
+                name: "..".to_string(),
+                marked: false,
+                is_dir: true,
+                is_parent: true,
+                size: "<DIR>".to_string(),
+                time: String::new(),
+            };
+            net_row_line(app, &row_data, w as usize, selected)
+        } else {
+            let e = visible[idx - off];
+            let row_data = NetRow {
+                name: e.name.clone(),
+                marked: st.marked.contains(&e.name),
+                is_dir: e.is_dir,
+                is_parent: false,
+                size: if e.is_dir {
+                    "<DIR>".to_string()
+                } else {
+                    crate::fsutil::size_with_unit(e.size)
+                },
+                time: net_time(app, e.mtime),
+            };
+            net_row_line(app, &row_data, w as usize, selected)
+        };
+        frame.render_widget(
+            Paragraph::new(line),
+            Rect::new(x, inner.y + row as u16, w, 1),
+        );
     }
-    frame.render_widget(
-        Paragraph::new(lines).style(popup_style(app)),
-        Rect::new(inner.x, inner.y, inner.width, list_h as u16),
-    );
+    // 열 사이 구분선(로컬 목록과 같은 모양).
+    for c in 1..cols {
+        let x = inner.x + c as u16 * col_w;
+        if x == 0 || x >= inner.x + inner.width {
+            continue;
+        }
+        for row in 0..list_h as u16 {
+            frame
+                .buffer_mut()
+                .set_string(x.saturating_sub(1), inner.y + row, "│", sep_style);
+        }
+    }
 
     // 입력 프롬프트 / 삭제 확인 / 상태·도움말 한 줄
     let (status_text, status_style) = match &st.prompt {
         Some(prompt) => {
             let text = match prompt {
-                crate::remote_ui::RemotePrompt::Mkdir { text } => text.clone(),
-                crate::remote_ui::RemotePrompt::Rename { text, .. } => text.clone(),
-                crate::remote_ui::RemotePrompt::Go { text } => text.clone(),
+                crate::remote_ui::RemotePrompt::Mkdir { text }
+                | crate::remote_ui::RemotePrompt::Rename { text, .. }
+                | crate::remote_ui::RemotePrompt::Go { text }
+                | crate::remote_ui::RemotePrompt::NewFile { text } => text.clone(),
             };
             let label = crate::remote_flow::prompt_title(prompt);
             (format!(" {} : {}", label, text), input_field_style(app))
@@ -3531,9 +3548,10 @@ pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
                     }
                 } else if st.status.is_empty() {
                     if focused {
-                        " Tab: local  Ctrl-C: copy  Ctrl-P: compare  Esc: close".to_string()
+                        " Tab: local  Ctrl-C: copy  Ctrl-M: move  Ctrl-P: compare  Esc: close"
+                            .to_string()
                     } else {
-                        " Tab: network  Ctrl-C: copy  Ctrl-P: compare".to_string()
+                        " Tab: network  Ctrl-C: copy  Ctrl-M: move  Ctrl-P: compare".to_string()
                     }
                 } else {
                     format!(" {}", st.status)
@@ -3554,9 +3572,10 @@ pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
     if let Some(prompt) = &st.prompt {
         if focused {
             let text = match prompt {
-                crate::remote_ui::RemotePrompt::Mkdir { text } => text.clone(),
-                crate::remote_ui::RemotePrompt::Rename { text, .. } => text.clone(),
-                crate::remote_ui::RemotePrompt::Go { text } => text.clone(),
+                crate::remote_ui::RemotePrompt::Mkdir { text }
+                | crate::remote_ui::RemotePrompt::Rename { text, .. }
+                | crate::remote_ui::RemotePrompt::Go { text }
+                | crate::remote_ui::RemotePrompt::NewFile { text } => text.clone(),
             };
             let raw = format!(" {} : {}", crate::remote_flow::prompt_title(prompt), text);
             let cx = inner.x + raw.width().min(width.saturating_sub(1)) as u16;
@@ -3565,12 +3584,88 @@ pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
     }
 }
 
-/// 표시 칸(`*` 또는 공백)을 만든다.
-fn mark_cell(marked: bool) -> &'static str {
-    if marked {
-        "*"
+/// 네트워크 창 목록의 한 줄을 그릴 데이터.
+struct NetRow {
+    name: String,
+    marked: bool,
+    is_dir: bool,
+    is_parent: bool,
+    size: String,
+    time: String,
+}
+
+/// 크기 칸 폭(로컬 목록과 같은 9칸).
+const NET_SIZE_W: usize = 9;
+
+/// 네트워크 창 항목 한 줄 — 로컬 목록(entry_line)과 같은 배치(이름·크기·시각).
+fn net_row_line(app: &App, row: &NetRow, width: usize, selected: bool) -> Line<'static> {
+    let mut fg = if row.is_parent || row.is_dir {
+        Style::default()
+            .fg(color(app.cfg.theme.dir))
+            .add_modifier(Modifier::BOLD)
+    } else if row.name.starts_with('.') {
+        Style::default().fg(color(app.cfg.theme.hidden))
     } else {
-        " "
+        popup_style(app)
+    };
+    let mut name = row.name.clone();
+    if row.marked {
+        if !selected {
+            fg = Style::default()
+                .fg(color(app.cfg.theme.marked))
+                .add_modifier(Modifier::BOLD);
+        }
+        name = format!("*{name}");
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    let time_w = row.time.width();
+    let fixed = NET_SIZE_W + 1 + time_w + 1;
+    if width >= fixed + 8 {
+        let name_w = width - fixed;
+        spans.push(Span::styled(pad_name(&trunc(&name, name_w), name_w), fg));
+        spans.push(Span::styled(" ", fg));
+        spans.push(Span::styled(pad_left(&row.size, NET_SIZE_W), fg));
+        spans.push(Span::styled(" ", fg));
+        spans.push(Span::styled(pad_left(&row.time, time_w), fg));
+    } else if width >= NET_SIZE_W + 9 {
+        let name_w = width.saturating_sub(NET_SIZE_W + 1);
+        spans.push(Span::styled(pad_name(&trunc(&name, name_w), name_w), fg));
+        spans.push(Span::styled(" ", fg));
+        spans.push(Span::styled(pad_left(&row.size, NET_SIZE_W), fg));
+    } else {
+        spans.push(Span::styled(pad_name(&trunc(&name, width), width), fg));
+    }
+    let style = if selected {
+        for s in spans.iter_mut() {
+            *s = Span::styled(s.content.to_string(), sel_style(app));
+        }
+        Style::default().bg(color(app.cfg.theme.sel_bg))
+    } else {
+        Style::default()
+    };
+    Line::from(spans).style(style)
+}
+
+/// 오른쪽 정렬 패딩(폭을 넘으면 잘라 낸다).
+fn pad_left(s: &str, w: usize) -> String {
+    let t = trunc(s, w);
+    let used = t.width();
+    if used < w {
+        format!("{}{}", " ".repeat(w - used), t)
+    } else {
+        t
+    }
+}
+
+/// 원격 항목의 수정 시각(로컬 목록과 같은 날짜 형식).
+fn net_time(app: &App, mtime: Option<u64>) -> String {
+    use chrono::{Local, TimeZone};
+    let Some(t) = mtime else {
+        return "-".to_string();
+    };
+    match Local.timestamp_opt(t as i64, 0).single() {
+        Some(dt) => dt.format(&app.date_fmt).to_string(),
+        None => "-".to_string(),
     }
 }
 
@@ -3712,5 +3807,72 @@ fn format_epoch(at: u64) -> String {
         dt.format("%m-%d %H:%M").to_string()
     } else {
         dt.format("%Y-%m-%d %H:%M").to_string()
+    }
+}
+
+#[cfg(test)]
+mod net_columns_tests {
+    use crate::app::App;
+    use crate::config::Config;
+    use crate::ssh::sftp::RemoteEntry;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// 로컬 목록과 같은 열 수로 그린다 — 2열이면 2열, 3열이면 3열.
+    #[test]
+    fn net_pane_uses_the_same_column_count_as_the_local_list() {
+        let dir = std::env::temp_dir().join(format!("ndir_netcols_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries: Vec<RemoteEntry> = (0..200)
+            .map(|i| RemoteEntry {
+                name: format!("r{i:03}.txt"),
+                is_dir: false,
+                is_symlink: false,
+                size: 1024,
+                mtime: Some(1_700_000_000),
+            })
+            .collect();
+        let render = |cols: usize| -> Vec<String> {
+            let mut app = App::new(Config::default(), Some(dir.clone()));
+            app.cfg.columns = cols;
+            app.refresh();
+            let mut st =
+                crate::remote_ui::RemotePaneState::new("nas", "/data", "/data", &["/".to_string()]);
+            st.pending = Some((1, "/data".to_string()));
+            st.apply_list(1, "/data", Ok(entries.clone()));
+            st.show_hidden = false;
+            st.status.clear();
+            app.net = Some(st);
+            app.net_focus = true;
+            let (w, h) = (200u16, 40u16);
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        // 각 줄에 그려진 원격 이름(.txt) 개수의 최대값이 열 수와 같아야 한다 —
+        // 항목이 한 열을 넘치므로 2열이면 두 개, 3열이면 세 개가 같은 줄에 놓인다.
+        for cols in 2..=4 {
+            let rows = render(cols);
+            let max_per_row = rows
+                .iter()
+                .map(|r| r.matches(".txt").count())
+                .max()
+                .unwrap_or(0);
+            // 로컬 목록은 비어 있으므로 .txt 는 원격 창에서만 나온다.
+            assert_eq!(
+                max_per_row, cols,
+                "{cols}열이면 한 줄에 원격 이름이 {cols}개까지: {rows:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

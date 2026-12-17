@@ -269,6 +269,8 @@ pub struct Hits {
     pub sel_row: Option<u16>,
     pub col_w: u16,
     pub list_height: u16,
+    /// 네트워크 창 목록의 한 열 행 수(마지막으로 그린 값) — Left/Right·PageUp/Down 이동에 쓴다.
+    pub net_rows: u16,
     pub fkeys: Vec<(Rect, KeyHit)>,
     pub actions: Vec<(Rect, ActionHit)>,
     /// 메시지 창에서 클릭할 수 있는 링크 줄의 화면 영역.

@@ -1876,3 +1876,367 @@ fn ctrl_p_during_a_pending_remote_op_keeps_its_busy_lock() {
     drop(app);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// 원격 창에서도 Ctrl-R 이름 변경·Ctrl-D 삭제가 로컬 목록과 같은 뜻으로 동작한다.
+#[test]
+fn remote_pane_renames_and_deletes_with_ctrl_keys() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_netctrld_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(sshd.dir.join("a.txt"), b"aaa").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // Ctrl-R → 이름 입력창(기존 이름이 채워진다) → 지우고 새 이름 → Enter.
+    select_remote(&mut app, "a.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('r'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(
+        matches!(
+            app.net.as_ref().unwrap().prompt,
+            Some(crate::remote_ui::RemotePrompt::Rename { .. })
+        ),
+        "Ctrl-R 은 이름 변경 입력창을 연다"
+    );
+    for _ in 0.."a.txt".len() {
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Backspace,
+            crossterm::event::KeyModifiers::NONE,
+        );
+    }
+    for ch in "b.txt".chars() {
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char(ch),
+            crossterm::event::KeyModifiers::NONE,
+        );
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, |_| sshd.dir.join("b.txt").is_file(), "rename");
+    wait_for(&mut app, net_ready, "rename refresh");
+
+    // Ctrl-D → 삭제 확인(y/n) → y.
+    select_remote(&mut app, "b.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(
+        app.net.as_ref().unwrap().confirm.is_some(),
+        "Ctrl-D 는 삭제 확인을 띄운다"
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, |_| !sshd.dir.join("b.txt").exists(), "delete");
+    wait_for(&mut app, net_ready, "delete refresh");
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 원격 창 Ctrl-N/Ctrl-K 새 폴더, Ctrl-T 새 파일.
+#[test]
+fn remote_pane_creates_folder_and_file_with_ctrl_keys() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_netctrln_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // Ctrl-K → 새 폴더 이름 → Enter.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('k'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(matches!(
+        app.net.as_ref().unwrap().prompt,
+        Some(crate::remote_ui::RemotePrompt::Mkdir { .. })
+    ));
+    for ch in "made".chars() {
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char(ch),
+            crossterm::event::KeyModifiers::NONE,
+        );
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, |_| sshd.dir.join("made").is_dir(), "mkdir");
+    wait_for(&mut app, net_ready, "mkdir refresh");
+
+    // Ctrl-T → 새 파일 이름 → Enter.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('t'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(matches!(
+        app.net.as_ref().unwrap().prompt,
+        Some(crate::remote_ui::RemotePrompt::NewFile { .. })
+    ));
+    for ch in "new.txt".chars() {
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char(ch),
+            crossterm::event::KeyModifiers::NONE,
+        );
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, |_| sshd.dir.join("new.txt").is_file(), "new file");
+    wait_for(&mut app, net_ready, "new file refresh");
+    assert_eq!(
+        std::fs::metadata(sshd.dir.join("new.txt")).unwrap().len(),
+        0
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 원격 창 F2/Ctrl-V 보기 — 원격 파일을 읽어 내부 뷰어로 보여 준다.
+#[test]
+fn remote_pane_views_a_file_with_f2() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_netview_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(sshd.dir.join("note.txt"), b"hello remote\nsecond line\n").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    select_remote(&mut app, "note.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::F(2),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::View(_)),
+        "remote file view",
+    );
+    match &app.modal {
+        Modal::View(v) => {
+            assert_eq!(v.lines[0], "hello remote", "첫 줄: {:?}", v.lines);
+            assert_eq!(v.lines[1], "second line");
+            assert!(v.title.contains("note.txt"), "제목: {}", v.title);
+        }
+        other => panic!("v 뷰어여야 한다: {}", modal_name(other)),
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 원격 창 Ctrl-S 정렬 순환과 Left/Right 열 이동·PageUp/Down.
+#[test]
+fn remote_pane_sorts_and_moves_by_column() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_netsort_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(sshd.dir.join("a.z"), b"1").unwrap();
+    std::fs::write(sshd.dir.join("z.a"), b"2").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    let order = |a: &App| -> Vec<String> {
+        a.net
+            .as_ref()
+            .unwrap()
+            .visible()
+            .iter()
+            .map(|e| e.name.clone())
+            .filter(|n| n == "a.z" || n == "z.a")
+            .collect()
+    };
+    assert_eq!(order(&app), vec!["a.z", "z.a"], "기본은 이름 순");
+
+    // Ctrl-S: Name → Ext — 확장자 순이면 z.a 가 먼저다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('s'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert_eq!(order(&app), vec!["z.a", "a.z"], "확장자 정렬");
+    assert!(
+        app.net.as_ref().unwrap().status.contains("Sort:Ext"),
+        "상태줄: {}",
+        app.net.as_ref().unwrap().status
+    );
+
+    // Right 는 한 열(행 수)만큼 아래로 — 행 수를 2 로 두면 2칸 내려간다.
+    app.hits.net_rows = 2;
+    app.net.as_mut().unwrap().sel = 0;
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(app.net.as_ref().unwrap().sel, 2, "Right 는 한 열 아래로");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Left,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(app.net.as_ref().unwrap().sel, 0, "Left 는 한 열 위로");
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 원격 창에서 서버가 못 하는 명령(압축·풀기·찾기·셸 핫키)은 상태줄로 안내한다.
+#[test]
+fn remote_pane_unsupported_keys_show_a_local_only_notice() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_netunsup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    for (code, mods, what) in [
+        (
+            crossterm::event::KeyCode::Char('z'),
+            crossterm::event::KeyModifiers::CONTROL,
+            "Compress",
+        ),
+        (
+            crossterm::event::KeyCode::Char('e'),
+            crossterm::event::KeyModifiers::CONTROL,
+            "Extract",
+        ),
+        (
+            crossterm::event::KeyCode::Char('f'),
+            crossterm::event::KeyModifiers::CONTROL,
+            "Find",
+        ),
+        (
+            crossterm::event::KeyCode::F(5),
+            crossterm::event::KeyModifiers::NONE,
+            "Shell hotkeys",
+        ),
+        (
+            crossterm::event::KeyCode::F(9),
+            crossterm::event::KeyModifiers::NONE,
+            "Shell hotkeys",
+        ),
+    ] {
+        press(&mut app, code, mods);
+        let status = net_status(&app);
+        assert!(
+            status.contains(what) && status.contains("local list only"),
+            "{what} 안내: {status}"
+        );
+        assert!(app.task.is_none(), "작업을 시작하지 않는다");
+    }
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 복사/이동은 창 사이에서 주고받는다 — Ctrl-M 은 올린/내린 뒤 원본을 지운다.
+#[test]
+fn ctrl_m_moves_files_between_the_panes() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_netmove_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("mv.txt"), b"move me").unwrap();
+    std::fs::write(sshd.dir.join("rm.txt"), b"take me").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // 로컬 포커스에서 Ctrl-M → 원격으로 이동(올린 뒤 로컬 원본 삭제).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(!app.net_focus);
+    select(&mut app, "mv.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('m'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    wait_task(&mut app);
+    wait_for(&mut app, net_ready, "move upload refresh");
+    assert_eq!(std::fs::read(sshd.dir.join("mv.txt")).unwrap(), b"move me");
+    assert!(!local.join("mv.txt").exists(), "올라간 원본은 지워진다");
+
+    // 원격 포커스에서 Ctrl-M → 로컬로 이동(내린 뒤 원격 원본 삭제).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.net_focus);
+    select_remote(&mut app, "rm.txt");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('m'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    wait_task(&mut app);
+    wait_for(&mut app, net_ready, "move download refresh");
+    assert_eq!(std::fs::read(local.join("rm.txt")).unwrap(), b"take me");
+    assert!(
+        !sshd.dir.join("rm.txt").exists(),
+        "내려받은 원격 원본은 지워진다"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}

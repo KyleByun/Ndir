@@ -456,14 +456,21 @@ impl App {
             // Ctrl-C: 평소에는 로컬 복사, 네트워크 창이 열려 있으면 서버로 복사한다.
             'c' => {
                 if self.net.is_some() {
-                    self.begin_net_copy();
+                    self.begin_net_copy(false);
                 } else {
                     self.start_transfer(false);
                 }
             }
             // Ctrl-P: 네트워크 창이 있으면 반대쪽에서 비교 짝을 고르게 한다.
             'p' => self.start_compare_pick(),
-            'm' => self.start_transfer(true),
+            // Ctrl-M(및 Ctrl-W): 평소에는 로컬 이동, 네트워크 창이 열려 있으면 서버로 이동.
+            'm' => {
+                if self.net.is_some() {
+                    self.begin_net_copy(true);
+                } else {
+                    self.start_transfer(true);
+                }
+            }
             'r' => {
                 if let Some(p) = self.current_path() {
                     self.begin_rename(p, false);
@@ -486,7 +493,13 @@ impl App {
             'x' => {
                 self.should_quit = true;
             }
-            'w' => self.start_transfer(true),
+            'w' => {
+                if self.net.is_some() {
+                    self.begin_net_copy(true);
+                } else {
+                    self.start_transfer(true);
+                }
+            }
             'k' => self.begin_mkdir(self.cwd.clone(), false),
             // Ctrl-N: 새 폴더, Ctrl-T: 새 파일.
             'n' => self.begin_mkdir(self.cwd.clone(), false),
@@ -1445,16 +1458,22 @@ impl App {
         Some(Modal::ServerAuth(st))
     }
 
-    /// 네트워크 창(오른쪽/하단 패널)의 키 처리 — 원격 파일 목록 탐색·관리, Ctrl-C/Ctrl-P.
+    /// 네트워크 창(오른쪽/하단 패널)의 키 처리 — 로컬 목록과 같은 키가 원격 항목에 대해
+    /// 동작한다(보기·이름 변경·삭제·새 폴더·새 파일·정렬·숨김·표시·열). 복사/이동
+    /// (`Ctrl-C`/`Ctrl-M`/`Ctrl-W`)은 반대쪽 창과 주고받는다. 서버에서 할 수 없는 것
+    /// (압축·풀기·찾기·셸 핫키)은 상태줄에 로컬 목록에서 하라고 알린다.
     ///
     /// 창 상태는 `self.net` 에 있다가 처리 동안만 꺼내고 끝나면 다시 넣는다. 목록·작업
     /// 응답을 기다리는 동안(`busy`)은 Esc 로 비교만 취소할 수 있다.
     fn key_net_pane(&mut self, key: KeyEvent) {
+        use crate::remote_flow::remote_unsupported;
         use crate::remote_ui::RemotePrompt;
         let Some(mut st) = self.net.take() else {
             return;
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         // Ctrl-P 비교 짝 고르기 — 반대쪽(원격)에서 고른 항목으로 비교한다.
         if let Some(pick) = self.compare_pick.clone() {
@@ -1478,43 +1497,28 @@ impl App {
                 }
             }
         }
-        // 조합키 — Ctrl-C 원격→로컬 복사, Ctrl-P 비교, Ctrl-A 전체 표시, Ctrl-X 종료.
-        if ctrl {
-            match key.code {
-                KeyCode::Char('c') | KeyCode::Char('C') => {
+        // Alt — Alt-R 다시 읽기(원격), Alt-N 로컬 목록으로. 다른 Alt 조합은 무시한다.
+        if alt {
+            if let KeyCode::Char(c) = key.code {
+                if !ctrl && c.eq_ignore_ascii_case(&'r') {
+                    let cur = st.path.clone();
                     self.net = Some(st);
-                    self.begin_net_download();
+                    self.remote_list(&cur);
                     return;
                 }
-                KeyCode::Char('p') | KeyCode::Char('P') => {
+                if !ctrl && c.eq_ignore_ascii_case(&'n') {
                     self.net = Some(st);
-                    self.start_compare_pick();
+                    self.net_focus = false;
                     return;
                 }
-                KeyCode::Char('a') | KeyCode::Char('A') => {
-                    st.toggle_all_marks();
-                    self.net = Some(st);
-                    return;
-                }
-                KeyCode::Char('x') | KeyCode::Char('X') => {
-                    self.net = Some(st);
-                    self.should_quit = true;
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if st.busy {
-            // 비교 중 Esc — 비교를 취소하고 창을 다시 쓸 수 있게 한다(멈춘 것처럼 보이지 않게).
-            if key.code == KeyCode::Esc && self.compare_job.is_some() {
-                self.net = Some(st);
-                self.cancel_compare_job();
-                if let Some(p) = self.net.as_mut() {
-                    p.status = "Compare cancelled".to_string();
-                }
-                return;
             }
             self.net = Some(st);
+            return;
+        }
+        // Tab = 로컬 목록으로.
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.net = Some(st);
+            self.net_focus = false;
             return;
         }
         // 삭제 확인(y/n)
@@ -1534,12 +1538,13 @@ impl App {
             self.net = Some(st);
             return;
         }
-        // 이름·경로 입력 중(F7 새 폴더 / F6 이름 변경 / `t` 경로 이동)
+        // 이름·경로 입력 중(F7 새 폴더 / F6 이름 변경 / Ctrl-T 새 파일 / `t` 경로 이동)
         if let Some(prompt) = st.prompt.clone() {
             let mut text = match &prompt {
                 RemotePrompt::Mkdir { text }
                 | RemotePrompt::Rename { text, .. }
-                | RemotePrompt::Go { text } => text.clone(),
+                | RemotePrompt::Go { text }
+                | RemotePrompt::NewFile { text } => text.clone(),
             };
             match key.code {
                 KeyCode::Esc => st.prompt = None,
@@ -1568,29 +1573,170 @@ impl App {
             self.net = Some(st);
             return;
         }
-        // 공통: Tab = 로컬 목록으로, Esc = 창 닫기
-        match key.code {
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.net = Some(st);
-                self.net_focus = false;
-                return;
+        // 조합키 — 복사/이동(Ctrl-C/M/W), 비교(Ctrl-P), 전체 표시(Ctrl-A), 열(Ctrl-Left/Right),
+        // 보기(Ctrl-V), 종료(Ctrl-X), QCD(Ctrl-Q), 메뉴(Ctrl-O), 불가능한 것 안내.
+        if ctrl {
+            match key.code {
+                KeyCode::Left => {
+                    self.net = Some(st);
+                    self.set_columns(self.cfg.columns.saturating_sub(1).max(2));
+                    return;
+                }
+                KeyCode::Right => {
+                    self.net = Some(st);
+                    self.set_columns((self.cfg.columns + 1).min(4));
+                    return;
+                }
+                KeyCode::Char(c) => match c.to_ascii_lowercase() {
+                    'c' => {
+                        self.net = Some(st);
+                        self.begin_net_download(false);
+                        return;
+                    }
+                    'm' | 'w' => {
+                        self.net = Some(st);
+                        self.begin_net_download(true);
+                        return;
+                    }
+                    'p' => {
+                        self.net = Some(st);
+                        self.start_compare_pick();
+                        return;
+                    }
+                    'a' => {
+                        st.toggle_all_marks();
+                        self.net = Some(st);
+                        return;
+                    }
+                    'x' => {
+                        self.net = Some(st);
+                        self.should_quit = true;
+                        return;
+                    }
+                    'q' => {
+                        self.net = Some(st);
+                        self.open_qcd();
+                        return;
+                    }
+                    'o' => {
+                        self.net = Some(st);
+                        self.open_menu();
+                        return;
+                    }
+                    'v' => {
+                        self.net = Some(st);
+                        self.view_remote_selected();
+                        return;
+                    }
+                    'f' => remote_unsupported(&mut st, "Find"),
+                    'z' => remote_unsupported(&mut st, "Compress"),
+                    'e' => remote_unsupported(&mut st, "Extract"),
+                    _ => {}
+                },
+                _ => {}
             }
-            KeyCode::Esc => {
-                self.net = Some(st);
-                self.close_net_window();
-                return;
-            }
-            _ => {}
         }
-        // 파일 목록 탐색·관리
+        if st.busy {
+            // 비교 중 Esc — 비교를 취소하고 창을 다시 쓸 수 있게 한다(멈춘 것처럼 보이지 않게).
+            if key.code == KeyCode::Esc && self.compare_job.is_some() {
+                self.net = Some(st);
+                self.cancel_compare_job();
+                if let Some(p) = self.net.as_mut() {
+                    p.status = "Compare cancelled".to_string();
+                }
+                return;
+            }
+            self.net = Some(st);
+            return;
+        }
+        // Esc = 창 닫기(연결 해제)
+        if key.code == KeyCode::Esc {
+            self.net = Some(st);
+            self.close_net_window();
+            return;
+        }
+        // 기능키 — 로컬 목록과 같은 뜻(보기·관리), 앱 전체 키(설정·NCD·QCD·메뉴)도 연다.
+        if let KeyCode::F(n) = key.code {
+            match n {
+                1 if shift => {
+                    self.net = Some(st);
+                    self.open_settings();
+                    return;
+                }
+                2 if !shift && !ctrl => {
+                    self.net = Some(st);
+                    self.view_remote_selected();
+                    return;
+                }
+                3 if !shift && !ctrl => {
+                    if let Some(next) = st.next_drive() {
+                        self.net = Some(st);
+                        self.remote_list(&next);
+                        return;
+                    }
+                    st.status = "Only one drive".to_string();
+                }
+                6 if !shift && !ctrl => self.remote_begin_rename(&mut st),
+                7 if !shift && !ctrl => {
+                    st.prompt = Some(RemotePrompt::Mkdir {
+                        text: String::new(),
+                    });
+                }
+                8 if !shift && !ctrl => self.remote_begin_delete(&mut st),
+                10 => {
+                    self.net = Some(st);
+                    self.open_mcd();
+                    return;
+                }
+                11 => {
+                    self.net = Some(st);
+                    self.open_qcd();
+                    return;
+                }
+                12 => {
+                    self.net = Some(st);
+                    if ctrl {
+                        self.open_settings();
+                    } else {
+                        self.open_menu();
+                    }
+                    return;
+                }
+                13 => {
+                    self.net = Some(st);
+                    self.open_settings();
+                    return;
+                }
+                _ => remote_unsupported(&mut st, "Shell hotkeys"),
+            }
+            self.net = Some(st);
+            return;
+        }
+        // 파일 목록 탐색·관리(로컬 목록과 같은 배치: Left/Right 는 열 이동, Backspace 는 상위).
         match key.code {
             KeyCode::Up => st.move_sel(-1),
             KeyCode::Down => st.move_sel(1),
-            KeyCode::PageUp => st.move_sel(-10),
-            KeyCode::PageDown => st.move_sel(10),
+            KeyCode::Left => {
+                let rows = self.hits.net_rows as usize;
+                st.move_column(-1, rows);
+            }
+            KeyCode::Right => {
+                let rows = self.hits.net_rows as usize;
+                st.move_column(1, rows);
+            }
+            KeyCode::PageUp => {
+                let rows = self.hits.net_rows as usize;
+                let cols = self.cols();
+                st.page_move(-1, rows, cols);
+            }
+            KeyCode::PageDown => {
+                let rows = self.hits.net_rows as usize;
+                let cols = self.cols();
+                st.page_move(1, rows, cols);
+            }
             KeyCode::Home => st.sel = 0,
             KeyCode::End => st.sel = st.row_count().saturating_sub(1),
-            KeyCode::Left | KeyCode::Backspace => {
+            KeyCode::Backspace => {
                 if st.has_parent() {
                     let up = crate::remote_flow::parent_of(&st.path);
                     self.net = Some(st);
@@ -1598,6 +1744,7 @@ impl App {
                     return;
                 }
             }
+            KeyCode::Delete => self.remote_begin_delete(&mut st),
             KeyCode::Enter => {
                 if st.parent_selected() {
                     let up = crate::remote_flow::parent_of(&st.path);
@@ -1612,57 +1759,37 @@ impl App {
                         self.remote_list(&dir);
                         return;
                     }
+                    self.net = Some(st);
+                    self.view_remote_selected();
+                    return;
                 }
             }
-            KeyCode::Char('.') => st.toggle_hidden(),
-            KeyCode::Char(' ') => st.toggle_mark(),
-            KeyCode::Char('t') => {
+            KeyCode::Char('.') if !ctrl => st.toggle_hidden(),
+            KeyCode::Char(' ') if !ctrl => st.toggle_mark(),
+            KeyCode::Char('t') if !ctrl => {
                 st.prompt = Some(RemotePrompt::Go {
                     text: String::new(),
                 });
             }
-            KeyCode::F(2) => {
-                let cur = st.path.clone();
-                self.net = Some(st);
-                self.remote_list(&cur);
-                return;
-            }
-            KeyCode::F(3) => {
-                if let Some(next) = st.next_drive() {
-                    self.net = Some(st);
-                    self.remote_list(&next);
-                    return;
+            KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
+                'r' => self.remote_begin_rename(&mut st),
+                'd' => self.remote_begin_delete(&mut st),
+                'n' | 'k' => {
+                    st.prompt = Some(RemotePrompt::Mkdir {
+                        text: String::new(),
+                    });
                 }
-                st.status = "Only one drive".to_string();
-            }
-            KeyCode::F(6) => {
-                if let Some(e) = st.selected().cloned() {
-                    let path = crate::ssh::remote_join(&st.path, &e.name);
-                    if path == st.home {
-                        st.status = "Cannot rename the home folder".to_string();
-                    } else {
-                        st.prompt = Some(RemotePrompt::Rename {
-                            text: e.name.clone(),
-                            from: path,
-                        });
-                    }
+                't' => {
+                    st.prompt = Some(RemotePrompt::NewFile {
+                        text: String::new(),
+                    });
                 }
-            }
-            KeyCode::F(7) => {
-                st.prompt = Some(RemotePrompt::Mkdir {
-                    text: String::new(),
-                });
-            }
-            KeyCode::F(8) => {
-                if let Some(e) = st.selected().cloned() {
-                    let path = crate::ssh::remote_join(&st.path, &e.name);
-                    if path == st.home {
-                        st.status = "Cannot delete the home folder".to_string();
-                    } else {
-                        st.confirm = Some(path);
-                    }
+                's' => {
+                    st.cycle_sort();
+                    st.status = st.sort_label();
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
         self.net = Some(st);
@@ -2416,5 +2543,8 @@ fn prompt_with_text(
             }
         }
         crate::remote_ui::RemotePrompt::Go { .. } => crate::remote_ui::RemotePrompt::Go { text },
+        crate::remote_ui::RemotePrompt::NewFile { .. } => {
+            crate::remote_ui::RemotePrompt::NewFile { text }
+        }
     }
 }

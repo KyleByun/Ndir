@@ -26,6 +26,14 @@ pub enum RemoteCmd {
     Delete {
         path: String,
     },
+    /// 빈 파일을 만든다(Ctrl-T). 이미 있으면 오류.
+    CreateFile {
+        path: String,
+    },
+    /// 파일 내용을 읽어 온다(F2/Ctrl-V 보기 — 임시로 받아 내부 뷰어로 보여 준다).
+    ReadFile {
+        path: String,
+    },
     /// 연결을 닫는다(스레드 종료).
     Close,
 }
@@ -40,6 +48,8 @@ pub enum RemoteEvent {
     },
     /// 생성·이름 변경·삭제 결과(성공 시 한 줄 설명).
     Op(Result<String, SshError>),
+    /// ReadFile 결과 — 보기 상한을 넘으면 오류.
+    Read(Result<Vec<u8>, SshError>),
 }
 
 /// 연결된 원격의 기본 정보.
@@ -88,6 +98,18 @@ impl RemoteSession {
 
     pub fn delete(&self, path: &str) {
         let _ = self.tx.send(RemoteCmd::Delete {
+            path: path.to_string(),
+        });
+    }
+
+    pub fn create_file(&self, path: &str) {
+        let _ = self.tx.send(RemoteCmd::CreateFile {
+            path: path.to_string(),
+        });
+    }
+
+    pub fn read_file(&self, path: &str) {
+        let _ = self.tx.send(RemoteCmd::ReadFile {
             path: path.to_string(),
         });
     }
@@ -156,6 +178,16 @@ fn worker(auth: UploadAuth, crx: Receiver<RemoteCmd>, etx: Sender<RemoteEvent>) 
                     .block_on(delete_tree(&sftp, &path))
                     .map(|_| format!("Deleted {}", super::remote_name(&path)));
                 let _ = etx.send(RemoteEvent::Op(result));
+            }
+            RemoteCmd::CreateFile { path } => {
+                let result = conn
+                    .block_on(sftp::create_empty_file(&sftp, &path))
+                    .map(|_| format!("Created file {}", super::remote_name(&path)));
+                let _ = etx.send(RemoteEvent::Op(result));
+            }
+            RemoteCmd::ReadFile { path } => {
+                let result = conn.block_on(sftp::read_file_preview(&sftp, &path));
+                let _ = etx.send(RemoteEvent::Read(result));
             }
         }
     }

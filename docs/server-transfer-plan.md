@@ -500,3 +500,38 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 | 2 | 새 테스트의 clippy `field_reassign_with_default` 경고 | `CompareResult { changed: N, ..Default::default() }` 구조체 리터럴로 교체 |
 
 검증: `cargo test --locked` 261 passed, `cargo fmt --all -- --check` 통과, 3타깃 `cargo check` 경고 0.
+
+## 30. 원격 창도 로컬과 같은 키·같은 열 (2026-12-17)
+
+- **열 배치 통일** — `draw_net_pane` 이 로컬 목록과 같은 2~4열(`app.cols()`, 열 사이 `│`,
+  위에서 아래로 채우고 다음 열)로 그리고, 이름·크기·시각을 `entry_line` 과 같은 배치로
+  쓴다(`net_row_line`, 기본 날짜 형식은 `app.date_fmt`). `app.hits.net_rows` 에 마지막으로
+  그린 한 열 행 수를 남겨 Left/Right(열 이동)·PgUp/PgDn(화면 이동)이 쓴다. `Ctrl-Left/Right`
+  는 `set_columns` 로 두 창을 함께 바꾼다.
+- **로컬과 같은 키** — 원격 창(`key_net_pane`)에서 `Backspace` 상위, `Enter` 폴더 열기/파일
+  보기, `.` 숨김, `Space` 표시, `Ctrl-A` 전체 표시, `t` 경로, `F2`/`Ctrl-V` 보기,
+  `F6`/`Ctrl-R` 이름 변경, `F7`/`Ctrl-N`/`Ctrl-K` 폴더 생성, `F8`/`Ctrl-D`/`Del` 삭제,
+  `Ctrl-T` 빈 파일 생성, `Ctrl-S` 정렬 순환, `Ctrl-O`/`F10`/`F11`/`F12` 메뉴·NCD·QCD,
+  `Ctrl-Q` QCD, `Ctrl-X` 종료, `Alt-R` 다시 읽기, `Alt-N` 로컬로. 확인 창(y/n)과 이름
+  입력창은 조합키보다 먼저 처리해 입력 중 오작동을 막는다.
+- **서버가 못 하는 명령** — `Ctrl-Z`(압축)·`Ctrl-E`(풀기)·`Ctrl-F`(찾기)·셸 핫키(`F4`~`F9`,
+  `Ctrl-F4`~`Ctrl-F9`)는 상태줄에 `… — local list only (Tab to local)` 안내만 띄운다.
+- **보기(F2/Ctrl-V)** — `RemoteCmd::ReadFile` → 워커가 `sftp::read_file_preview` 로 읽어
+  `RemoteEvent::Read` 로 보낸다(보기 상한 16MB, 폴더는 오류). UI 는 `ViewState::from_bytes` 로
+  내부 뷰어를 연다. 읽는 동안 `read_pending` 으로 busy 를 잡고 `compare_owns_busy` 가 이
+  잠금도 지킨다.
+- **새 파일(Ctrl-T)** — `RemotePrompt::NewFile`, `RemoteCmd::CreateFile` →
+  `sftp::create_empty_file`(이미 있으면 오류 — 덮어쓰지 않는다).
+- **정렬(Ctrl-S)** — `RemotePaneState.sort`/`desc`. `visible()` 가 폴더 먼저, 그다음
+  Name/Ext/Size/Time(기본 Name 오름차순 = 서버 순서).
+- **이동(Ctrl-M/Ctrl-W)** — `begin_net_copy(true)`/`begin_net_download(true)` →
+  `UploadPlan`/`DownloadPlan` 의 `move_source`·`move_top`. 올리기/내려받기가 확인된
+  파일만 원본을 지우고(건너뜀·실패·취소는 남김), 마지막에 빈 폴더만 정리한다
+  (`prune_empty_local_dirs`, 원격은 `remove_dir` 실패 무시). 로컬 포커스의 `Ctrl-M`/`Ctrl-W`
+  도 네트워크 창이 열려 있으면 서버로 이동한다.
+- 테스트: `net_pane_uses_the_same_column_count_as_the_local_list`(2~4열에서 한 줄에 그 수만큼),
+  `remote_pane_renames_and_deletes_with_ctrl_keys`, `remote_pane_creates_folder_and_file_with_ctrl_keys`,
+  `remote_pane_views_a_file_with_f2`, `remote_pane_sorts_and_moves_by_column`,
+  `remote_pane_unsupported_keys_show_a_local_only_notice`, `ctrl_m_moves_files_between_the_panes`,
+  `move_upload_deletes_only_the_sources_it_uploaded`,
+  `move_download_deletes_only_the_remote_sources_it_downloaded`.

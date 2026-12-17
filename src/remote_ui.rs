@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::sync::mpsc::Receiver;
 
+use crate::fsutil::SortKey;
 use crate::servers::{AuthKind, ServerDef};
 
 /// 서버 편집 팝업의 입력 필드.
@@ -939,6 +940,12 @@ pub struct RemotePaneState {
     pub pending: Option<(u64, String)>,
     /// 작업이 끝나면 다시 읽을 폴더.
     pub refresh_path: Option<String>,
+    /// F2/Ctrl-V 로 원격 파일을 읽어 오는 중이면 그 경로.
+    pub read_pending: Option<String>,
+    /// 정렬 기준(Ctrl-S 로 순환). 기본은 이름 오름차순 — 서버가 준 순서와 같다.
+    pub sort: SortKey,
+    /// 내림차순이면 true.
+    pub desc: bool,
     pub next_id: u64,
     /// 연결·목록·작업 중이면 키 입력을 잠근다.
     pub busy: bool,
@@ -962,6 +969,9 @@ impl RemotePaneState {
             confirm: None,
             pending: None,
             refresh_path: None,
+            read_pending: None,
+            sort: SortKey::Name,
+            desc: false,
             next_id: 1,
             busy: true,
         }
@@ -972,12 +982,89 @@ impl RemotePaneState {
         crate::ssh::remote_parent(&self.path) != self.path
     }
 
-    /// 보이는 항목(숨김 설정에 따라).
+    /// 보이는 항목(숨김 설정·정렬에 따라). 폴더가 먼저이고, 기본(이름 오름차순)은
+    /// 서버가 준 순서와 같다.
     pub fn visible(&self) -> Vec<&RemoteEntry> {
-        self.entries
+        let mut list: Vec<&RemoteEntry> = self
+            .entries
             .iter()
             .filter(|e| self.show_hidden || !e.name.starts_with('.'))
-            .collect()
+            .collect();
+        if self.sort == SortKey::None {
+            return list;
+        }
+        let desc = self.desc;
+        list.sort_by(|a, b| {
+            if a.is_dir != b.is_dir {
+                return if a.is_dir {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+            let lower_a = a.name.to_lowercase();
+            let lower_b = b.name.to_lowercase();
+            let ext = |n: &str| {
+                n.rsplit_once('.')
+                    .map(|(_, e)| e.to_lowercase())
+                    .unwrap_or_default()
+            };
+            let ord = match self.sort {
+                SortKey::Name => lower_a.cmp(&lower_b),
+                SortKey::Ext => ext(&a.name)
+                    .cmp(&ext(&b.name))
+                    .then_with(|| lower_a.cmp(&lower_b)),
+                SortKey::Size => b.size.cmp(&a.size).then_with(|| lower_a.cmp(&lower_b)),
+                SortKey::Time => b.mtime.cmp(&a.mtime).then_with(|| lower_a.cmp(&lower_b)),
+                SortKey::None => std::cmp::Ordering::Equal,
+            };
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+        list
+    }
+
+    /// Ctrl-S — 정렬 기준을 이름 > 확장자 > 크기 > 시각 순으로 돌린다.
+    pub fn cycle_sort(&mut self) {
+        self.sort = match self.sort {
+            SortKey::Name => SortKey::Ext,
+            SortKey::Ext => SortKey::Size,
+            SortKey::Size => SortKey::Time,
+            _ => SortKey::Name,
+        };
+        self.clamp_sel();
+    }
+
+    /// 지금 정렬 기준 표시(상태줄용).
+    pub fn sort_label(&self) -> String {
+        format!(
+            "Sort:{}",
+            if self.desc {
+                format!("{} ↓", self.sort.label())
+            } else {
+                self.sort.label().to_string()
+            }
+        )
+    }
+
+    /// 화면 열 단위 이동(Ctrl-Left/Right 이동이 아니라 Left/Right 키).
+    pub fn move_column(&mut self, delta: i32, rows: usize) -> bool {
+        if self.row_count() == 0 {
+            return false;
+        }
+        let step = rows.max(1) as i32 * delta;
+        let next = self.sel as i32 + step;
+        self.sel = next.clamp(0, self.row_count() as i32 - 1) as usize;
+        true
+    }
+
+    /// 한 화면(행 × 열)만큼 이동한다.
+    pub fn page_move(&mut self, delta: i32, rows: usize, cols: usize) {
+        let step = rows.max(1) * cols.max(1);
+        self.move_sel(step as i32 * delta);
     }
 
     /// 화면에 그릴 행 수(`..` 포함).
@@ -1178,6 +1265,10 @@ pub enum RemotePrompt {
     },
     /// 경로를 직접 입력해 그 폴더로 이동한다.
     Go {
+        text: String,
+    },
+    /// Ctrl-T — 빈 파일을 만든다(이미 있으면 오류).
+    NewFile {
         text: String,
     },
 }

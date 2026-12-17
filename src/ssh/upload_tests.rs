@@ -106,6 +106,8 @@ fn upload_creates_folders_and_files_inside_the_target() {
         ],
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -143,6 +145,8 @@ fn upload_replaces_existing_file_and_keeps_no_partials() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -191,6 +195,8 @@ fn upload_failure_keeps_the_existing_remote_file() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -241,6 +247,8 @@ fn upload_resumes_from_an_existing_part_file() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -277,6 +285,8 @@ fn upload_restarts_when_the_meta_does_not_match() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -307,6 +317,8 @@ fn upload_cancel_keeps_the_counts_and_earlier_errors() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let handle = spawn_upload(auth(&sshd), plan);
     let cancel = handle.cancel.clone();
@@ -373,6 +385,8 @@ fn upload_restarts_when_the_part_content_differs_from_the_source() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -410,6 +424,8 @@ fn upload_restarts_for_a_different_source_with_the_same_size_and_mtime() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -437,6 +453,8 @@ fn upload_creates_an_empty_file() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -469,6 +487,8 @@ fn upload_overwrites_an_existing_file_with_an_empty_one() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -495,6 +515,8 @@ fn upload_cancelled_before_start_is_reported_as_cancelled() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     handle.request_cancel();
@@ -523,6 +545,8 @@ fn upload_summary_reports_unreadable_compare_warnings() {
         dirs: Vec::new(),
         warnings: vec!["local: secret: Permission denied (os error 13)".to_string()],
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -554,6 +578,8 @@ fn upload_reports_missing_local_files_as_failures() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: vec!["gone.txt: No such file or directory (os error 2)".to_string()],
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -589,6 +615,8 @@ fn upload_reports_every_missing_file_not_just_five() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing,
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
@@ -623,6 +651,8 @@ fn upload_skips_when_the_conflict_answer_is_skip() {
         dirs: Vec::new(),
         warnings: Vec::new(),
         missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
     };
     let mut handle = spawn_upload(auth(&sshd), plan);
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
@@ -814,6 +844,7 @@ fn download_writes_files_including_empty_ones() {
         sshd.dir.to_string_lossy().to_string(),
         Some(vec!["a.txt".to_string(), "empty.txt".to_string()]),
         local.path().to_path_buf(),
+        false,
     );
     let (summary, _infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
     assert!(summary.contains("Download done"), "요약: {summary}");
@@ -841,6 +872,7 @@ fn download_conflict_can_skip_or_overwrite() {
         sshd.dir.to_string_lossy().to_string(),
         Some(vec!["a.txt".to_string()]),
         local.path().to_path_buf(),
+        false,
     );
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
     assert!(
@@ -854,6 +886,7 @@ fn download_conflict_can_skip_or_overwrite() {
         sshd.dir.to_string_lossy().to_string(),
         Some(vec!["a.txt".to_string()]),
         local.path().to_path_buf(),
+        false,
     );
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
     assert!(summary.contains("1 downloaded"), "{summary}");
@@ -883,11 +916,118 @@ fn download_reports_missing_remote_names() {
         sshd.dir.to_string_lossy().to_string(),
         Some(vec!["nope.txt".to_string()]),
         local.path().to_path_buf(),
+        false,
     );
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
     assert!(summary.contains("1 failed"), "요약: {summary}");
     assert!(
         infos.iter().any(|s| s.contains("nope.txt")),
         "실패한 이름이 결과 창에 남는다: {infos:?}"
+    );
+}
+
+/// 이동(move_source) — 올리기에 성공한 파일만 원본을 지운다.
+/// 충돌에서 건너뛴 파일은 로컬에 그대로 남고, 옮긴 뒤 빈 원본 폴더도 정리된다.
+#[test]
+fn move_upload_deletes_only_the_sources_it_uploaded() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("moveup");
+    std::fs::create_dir_all(local.path().join("dir")).unwrap();
+    std::fs::write(local.path().join("dir/a.txt"), b"new").unwrap();
+    std::fs::write(local.path().join("skip.txt"), b"local copy").unwrap();
+    let remote = sshd.remote_dir("moveup");
+    std::fs::write(remote.join("skip.txt"), b"remote old").unwrap();
+
+    let plan = UploadPlan {
+        move_source: true,
+        move_top: vec![local.path().join("dir"), local.path().join("skip.txt")],
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![file("dir/a.txt", 3, None), file("skip.txt", 10, None)],
+        dirs: vec!["dir".to_string()],
+        warnings: Vec::new(),
+        missing: Vec::new(),
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
+    assert!(summary.contains("1 uploaded"), "요약: {summary}");
+    assert!(summary.contains("1 skipped"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(remote.join("dir/a.txt")).unwrap(),
+        b"new",
+        "올라간 파일"
+    );
+    assert!(
+        !local.path().join("dir/a.txt").exists(),
+        "올라간 원본은 지워진다"
+    );
+    assert!(
+        !local.path().join("dir").exists(),
+        "옮긴 뒤 빈 원본 폴더는 정리된다"
+    );
+    assert!(
+        local.path().join("skip.txt").exists(),
+        "건너뛴 파일의 원본은 남는다"
+    );
+    assert_eq!(
+        std::fs::read(remote.join("skip.txt")).unwrap(),
+        b"remote old",
+        "건너뛴 파일은 원격도 그대로"
+    );
+}
+
+/// 이동 다운로드 — 내려받기에 성공한 원격 파일만 지운다.
+#[test]
+fn move_download_deletes_only_the_remote_sources_it_downloaded() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    std::fs::write(sshd.dir.join("taken.txt"), b"take me").unwrap();
+    std::fs::write(sshd.dir.join("kept.txt"), b"remote new").unwrap();
+    let local = TempDir::new("movedown");
+    std::fs::write(local.path().join("kept.txt"), b"local old").unwrap();
+
+    let mut handle = spawn_download(
+        auth(&sshd),
+        sshd.dir.to_string_lossy().to_string(),
+        Some(vec!["taken.txt".to_string()]),
+        local.path().to_path_buf(),
+        true,
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
+    assert!(summary.contains("1 downloaded"), "요약: {summary}");
+    assert_eq!(
+        std::fs::read(local.path().join("taken.txt")).unwrap(),
+        b"take me"
+    );
+    assert!(
+        !sshd.dir.join("taken.txt").exists(),
+        "내려받은 원격 원본은 지워진다"
+    );
+    assert!(
+        sshd.dir.join("kept.txt").exists(),
+        "고르지 않은 원격 파일은 그대로"
+    );
+
+    // 충돌에서 건너뛰면 원격 원본도 남는다.
+    let mut handle = spawn_download(
+        auth(&sshd),
+        sshd.dir.to_string_lossy().to_string(),
+        Some(vec!["kept.txt".to_string()]),
+        local.path().to_path_buf(),
+        true,
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Skip);
+    assert!(summary.contains("1 skipped"), "요약: {summary}");
+    assert!(
+        sshd.dir.join("kept.txt").exists(),
+        "건너뛴 원격 원본은 남는다"
+    );
+    assert_eq!(
+        std::fs::read(local.path().join("kept.txt")).unwrap(),
+        b"local old",
+        "로컬 파일도 그대로"
     );
 }
