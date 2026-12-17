@@ -238,6 +238,11 @@ impl App {
             }
             return;
         }
+        // 네트워크 창에 포커스가 있고 모달이 없으면 키는 그 창으로 간다.
+        if matches!(self.modal, Modal::None) && self.net_focus && self.net.is_some() {
+            self.key_net_pane(key);
+            return;
+        }
         let modal = std::mem::replace(&mut self.modal, Modal::None);
         let restored = match modal {
             Modal::None => {
@@ -256,7 +261,6 @@ impl App {
             Modal::ServerEdit(st) => self.key_server_edit(st, key),
             Modal::ServerPick(st) => self.key_server_pick(st, key),
             Modal::ServerAuth(st) => self.key_server_auth(st, key),
-            Modal::RemotePick(st) => self.key_remote_pick(st, key),
             Modal::Compare(st) => self.key_compare(st, key),
             Modal::Mcd(st) => self.key_mcd(st, key),
             Modal::Qcd(st) => self.key_qcd(st, key),
@@ -287,8 +291,8 @@ impl App {
                     } else if c.eq_ignore_ascii_case(&'r') {
                         self.reload_view();
                     } else if c.eq_ignore_ascii_case(&'n') {
-                        // Alt-N: 서버로 복사(네트워크 서버 선택).
-                        self.start_remote_upload();
+                        // Alt-N: 네트워크 창을 연다(이미 열려 있으면 그 창으로 포커스).
+                        self.open_net_window();
                     }
                 }
             }
@@ -344,8 +348,14 @@ impl App {
             KeyCode::Char('-') if shift => self.toggle_desc(),
             KeyCode::Char(c) if !ctrl => self.jump_letter(c),
             KeyCode::Enter => self.open_current(),
-            // Tab: 두 폴더 사이를 빠르게 오가며 작업한다.
-            KeyCode::Tab | KeyCode::BackTab => self.toggle_dir(),
+            // Tab: 네트워크 창이 열려 있으면 그 창으로 포커스를 옮기고, 아니면 두 폴더를 오간다.
+            KeyCode::Tab | KeyCode::BackTab => {
+                if self.net.is_some() {
+                    self.net_focus = true;
+                } else {
+                    self.toggle_dir();
+                }
+            }
             // 바깥 화면의 Esc: 걸러 보기 중이면 먼저 풀고, 아니면 메뉴를 연다(종료는 Exit 메뉴).
             KeyCode::Esc => {
                 if self.filter.is_some() {
@@ -424,7 +434,14 @@ impl App {
             return;
         }
         match c.to_ascii_lowercase() {
-            'c' => self.start_transfer(false),
+            // Ctrl-C: 평소에는 로컬 복사, 네트워크 창이 열려 있으면 서버로 복사한다.
+            'c' => {
+                if self.net.is_some() {
+                    self.begin_net_copy();
+                } else {
+                    self.start_transfer(false);
+                }
+            }
             'm' => self.start_transfer(true),
             'r' => {
                 if let Some(p) = self.current_path() {
@@ -1396,13 +1413,30 @@ impl App {
         Some(Modal::ServerAuth(st))
     }
 
-    /// 원격 폴더 고르기 — NCD 모양 트리 + Target 입력줄 + F6/F7/F8 관리.
-    fn key_remote_pick(
-        &mut self,
-        mut st: crate::remote_ui::RemotePickState,
-        key: KeyEvent,
-    ) -> Option<Modal> {
+    /// 네트워크 창(오른쪽/하단 패널)의 키 처리 — 트리 이동·관리, Ctrl-C 목적지 고르기.
+    ///
+    /// 창 상태는 `self.net` 에 있다가 처리 동안만 꺼내고 끝나면 다시 넣는다. 목록·작업
+    /// 응답을 기다리는 동안(`busy`)은 Esc 로 비교만 취소할 수 있다.
+    fn key_net_pane(&mut self, key: KeyEvent) {
         use crate::remote_ui::RemotePrompt;
+        let Some(mut st) = self.net.take() else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // 조합키 — Ctrl-C 로 다시 복사 시작, Ctrl-X 종료.
+        if ctrl {
+            match key.code {
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    self.net = Some(st);
+                    self.begin_net_copy();
+                    return;
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') => {
+                    self.net = Some(st);
+                    self.should_quit = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
         if st.busy {
             // 비교 중 Esc — 비교를 취소하고 창을 다시 쓸 수 있게 한다(멈춘 것처럼 보이지 않게).
             if key.code == KeyCode::Esc {
@@ -1413,7 +1447,8 @@ impl App {
                     st.status = "Compare cancelled".to_string();
                 }
             }
-            return Some(Modal::RemotePick(st));
+            self.net = Some(st);
+            return;
         }
         // 삭제 확인(y/n)
         if let Some(path) = st.confirm.clone() {
@@ -1436,7 +1471,8 @@ impl App {
                 }
                 _ => st.confirm = None,
             }
-            return Some(Modal::RemotePick(st));
+            self.net = Some(st);
+            return;
         }
         // 이름 입력 중(F7 새 폴더 / F6 이름 변경)
         if let Some(prompt) = st.prompt.clone() {
@@ -1450,7 +1486,7 @@ impl App {
                     text.pop();
                     st.prompt = Some(prompt_with_text(&prompt, text));
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(c) if !ctrl => {
                     text.push(c);
                     st.prompt = Some(prompt_with_text(&prompt, text));
                 }
@@ -1460,51 +1496,55 @@ impl App {
                 }
                 _ => {}
             }
-            return Some(Modal::RemotePick(st));
+            self.net = Some(st);
+            return;
         }
-        // 공통: Tab 전환, Esc 닫기/포커스 해제
-        match key.code {
-            KeyCode::Tab | KeyCode::BackTab => {
-                st.focus_target = !st.focus_target;
-                if st.focus_target {
-                    if let Some(path) = st.tree.selected_path() {
-                        st.target_text = path;
-                    }
-                }
-                return Some(Modal::RemotePick(st));
-            }
-            KeyCode::Esc => {
-                if st.focus_target {
-                    st.focus_target = false;
-                    return Some(Modal::RemotePick(st));
-                }
-                self.remote = None;
-                self.flow = None;
-                return None;
-            }
-            _ => {}
-        }
-        // Target 입력줄에 포커스
+        // Target 입력줄(직접 경로 입력) — `t` 로 열고 Enter 로 확정한다.
         if st.focus_target {
             match key.code {
+                KeyCode::Esc => st.focus_target = false,
                 KeyCode::Backspace => {
                     st.target_text.pop();
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    st.target_text.push(c);
-                }
+                KeyCode::Char(c) if !ctrl => st.target_text.push(c),
                 KeyCode::Enter => {
-                    let target = st.target_text.trim().to_string();
-                    if !target.is_empty() {
-                        self.modal = Modal::RemotePick(st);
+                    let target = crate::ssh::normalize_remote(st.target_text.trim());
+                    st.focus_target = false;
+                    if self.net_pick_target {
+                        self.net = Some(st);
                         self.accept_remote_target(&target);
-                        return None;
+                        return;
                     }
+                    // 보기 모드 — 그 경로를 기준으로 트리를 다시 만든다.
+                    st.tree.reset(&target);
+                    let node = st.tree.root_node();
+                    let path = st.tree.nodes[node].path.clone();
+                    self.remote_send_list(&mut st, node, &path);
                 }
-                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {}
                 _ => {}
             }
-            return Some(Modal::RemotePick(st));
+            self.net = Some(st);
+            return;
+        }
+        // 공통: Tab = 로컬 목록으로, Esc = 목적지 고르기 취소 / 창 닫기
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.net_focus = false;
+                self.net = Some(st);
+                return;
+            }
+            KeyCode::Esc => {
+                if self.net_pick_target {
+                    self.net_pick_target = false;
+                    st.status.clear();
+                    self.net = Some(st);
+                    return;
+                }
+                self.net = Some(st);
+                self.close_net_window();
+                return;
+            }
+            _ => {}
         }
         // 트리 조작
         match key.code {
@@ -1524,11 +1564,28 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if let Some(target) = st.tree.selected_path() {
-                    self.modal = Modal::RemotePick(st);
-                    self.accept_remote_target(&target);
-                    return None;
+                if self.net_pick_target {
+                    if let Some(target) = st.tree.selected_path() {
+                        self.net = Some(st);
+                        self.accept_remote_target(&target);
+                        return;
+                    }
                 }
+                // 보기 모드 — 펼쳐진 폴더는 접고, 아니면 펼친다.
+                let expanded = st
+                    .tree
+                    .selected_id()
+                    .is_some_and(|id| st.tree.nodes[id].expanded);
+                if expanded {
+                    st.tree.collapse();
+                } else if let Some((node, path)) = st.tree.expand() {
+                    self.remote_send_list(&mut st, node, &path);
+                }
+            }
+            // `t`: Target 입력줄에 경로를 직접 입력한다(Tab 은 로컬 목록으로 간다).
+            KeyCode::Char('t') => {
+                st.focus_target = true;
+                st.target_text = st.tree.selected_path().unwrap_or_default();
             }
             KeyCode::Char('.') => st.tree.show_hidden = !st.tree.show_hidden,
             KeyCode::F(2) => {
@@ -1580,7 +1637,11 @@ impl App {
             }
             _ => {}
         }
-        Some(Modal::RemotePick(st))
+        // 목적지 고르기 중이면 Target 줄을 지금 선택한 경로로 맞춘다.
+        if self.net_pick_target && !st.focus_target {
+            st.target_text = st.tree.selected_path().unwrap_or_default();
+        }
+        self.net = Some(st);
     }
 
     /// compare 결과 창 — 스크롤, c(변경분)/a(전체) 업로드, Esc 취소.
@@ -1592,14 +1653,15 @@ impl App {
         let len = st.result.rows.len();
         match key.code {
             KeyCode::Esc => {
+                // 목적지 고르기로 돌아간다 — 네트워크 창은 열린 채로 남는다(포커스는 창으로).
                 if st.choose_scope {
-                    if let Some(mut back) = st.back.take() {
-                        back.busy = false;
-                        back.status.clear();
-                        return Some(Modal::RemotePick(*back));
+                    self.net_pick_target = false;
+                    self.net_focus = self.net.is_some();
+                    if let Some(net) = self.net.as_mut() {
+                        net.busy = false;
+                        net.status.clear();
                     }
                 }
-                self.flow = None;
                 return None;
             }
             KeyCode::Up => st.sel = st.sel.saturating_sub(1),

@@ -265,10 +265,6 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_server_auth(app, frame, area, &st);
             app.modal = Modal::ServerAuth(st);
         }
-        Modal::RemotePick(st) => {
-            draw_remote_pick(app, frame, area, &st);
-            app.modal = Modal::RemotePick(st);
-        }
         Modal::Compare(st) => {
             draw_compare(app, frame, area, &st);
             app.modal = Modal::Compare(st);
@@ -1758,7 +1754,8 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-Z  Compress marked (or current) into a .zip (name is editable)".to_string(),
         "  Ctrl-E  Extract the selected .zip (pick the target folder)".to_string(),
         "  Ctrl-F  Find files below this folder (name and text)".to_string(),
-        "  Alt-N  Copy to a server (SFTP): pick server, folder, compare, then upload".to_string(),
+        "  Alt-N  Network window (SFTP): server -> right/bottom pane; Tab switches focus".to_string(),
+        "  Ctrl-C while the network window is open: copy the selection to the server".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
         "  Alt-F  Find history: last 10 finds - Enter runs one again".to_string(),
         "  Ctrl-N new folder   Ctrl-T new file   Ctrl-V view   Ctrl-X quit".to_string(),
@@ -1801,8 +1798,9 @@ fn help_lines() -> Vec<String> {
         String::new(),
         "[Server (SFTP)]".to_string(),
         "  F12 > Tools > Network servers: register servers (Settings > Network tab)".to_string(),
-        "  Alt-N: server -> login (password auth) -> remote folder -> compare -> upload".to_string(),
-        "  Remote folder: Enter choose  Tab Target  F6 rename  F7 mkdir  F8 delete  F2 rescan".to_string(),
+        "  Alt-N: network window (right/bottom pane) - server -> login (password auth)".to_string(),
+        "  Tab switches local list <-> network window; Ctrl-C copies the local selection there".to_string(),
+        "  Network window: Enter fold/unfold  t Target  F6 rename  F7 mkdir  F8 delete  F2 rescan".to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc goes back".to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
         String::new(),
@@ -2504,7 +2502,6 @@ mod tests {
                 sel: 0,
                 choose_scope: false,
                 title: "Compare — nothing to upload".to_string(),
-                back: None,
             });
         });
         let text: String = rows.iter().map(|r| r.concat()).collect();
@@ -2520,6 +2517,52 @@ mod tests {
         // 넓은 폭에서는 3줄, 아주 좁으면 지문이 여러 줄로 접힌다.
         assert_eq!(crate::remote_ui::wrapped_line_count(&message, 58), 3);
         assert!(crate::remote_ui::wrapped_line_count(&message, 20) >= 5);
+    }
+
+    /// 네트워크 창이 열려 있으면 로컬 목록 옆(넓을 때) 또는 아래(좁을 때)에 그려지고
+    /// 제목·목적지 고르기 안내가 보인다.
+    #[test]
+    fn net_pane_is_drawn_alongside_the_local_list() {
+        let make_net = |app: &mut App| {
+            let mut st = crate::remote_ui::RemotePickState::new(
+                "nas",
+                "/home/kyle",
+                "/home/kyle",
+                &["/".to_string()],
+            );
+            st.status.clear();
+            app.net = Some(st);
+            app.net_focus = true;
+        };
+        // 넓은 화면 → 오른쪽에 붙는다(같은 줄에 로컬 목록과 네트워크 창이 함께).
+        let rows = render_modal(140, 30, make_net);
+        let text: String = rows.iter().map(|r| r.concat()).collect();
+        assert!(text.contains("Network nas"), "제목: {text}");
+        assert!(text.contains("Tab: local"), "키 안내: {text}");
+        let local_and_net_row = rows
+            .iter()
+            .any(|r| r.concat().contains("Network nas") && r.concat().contains("[ "));
+        assert!(local_and_net_row || text.contains("kyle"), "창 내용: {text}");
+
+        // 좁은 화면 → 하단에 붙는다(네트워크 창이 아래쪽 줄에만 있다).
+        let rows = render_modal(90, 24, make_net);
+        let top_has_net = rows[..8].iter().any(|r| r.concat().contains("Network nas"));
+        let bottom_has_net = rows[10..].iter().any(|r| r.concat().contains("Network nas"));
+        assert!(!top_has_net, "좁은 화면에서는 아래에 붙는다");
+        assert!(bottom_has_net, "하단에 네트워크 창이 보인다");
+
+        // 목적지 고르기 중이면 제목이 바뀌고 Enter 안내가 나온다.
+        let rows = render_modal(140, 30, |app| {
+            make_net(app);
+            app.net_pick_target = true;
+            if let Some(st) = app.net.as_mut() {
+                st.status = "Choose the target folder — Enter: copy here  Esc: cancel".to_string();
+            }
+        });
+        let text: String = rows.iter().map(|r| r.concat()).collect();
+        assert!(text.contains("Target folder"), "제목: {text}");
+        assert!(text.contains("Enter: copy here"), "안내: {text}");
+        assert!(text.contains("Esc: cancel"), "안내: {text}");
     }
 }
 
@@ -3149,33 +3192,58 @@ fn draw_server_auth(
     paint_cursor(app, frame, cx, inner.y + st.field as u16);
 }
 
-/// 원격 폴더 고르기 창(NCD 모양).
-fn draw_remote_pick(
-    app: &App,
-    frame: &mut Frame,
-    area: Rect,
-    st: &crate::remote_ui::RemotePickState,
-) {
-    let w = (area.width * 85 / 100).max(44).min(area.width);
-    let h = area.height.saturating_sub(2).max(10);
-    let rect = popup_rect(area, w, h);
-    clear_padded(frame, app, rect);
-    frame.render_widget(
-        frame_block(
-            app,
-            &popup_title(
-                &format!("Remote {}", trunc(&st.server_name, 24)),
-                &[("Enter", "choose"), ("Tab", "target"), ("Esc", "cancel")],
-            ),
-        ),
-        rect,
-    );
-    let inner = inner_of(rect);
+/// Alt-N 네트워크 창 — 화면 오른쪽 또는 하단에 붙는 패널(로컬 목록과 함께 보인다).
+///
+/// 포커스가 이 창에 있으면 테두리를 밝게, 아니면 어둡게 그린다. Ctrl-C 로 목적지 폴더를
+/// 고르는 중이면 제목과 상태 줄에 그 안내를 보여 준다.
+pub fn draw_net_pane(app: &App, frame: &mut Frame, area: Rect) {
+    let Some(st) = app.net.as_ref() else { return };
+    if area.width < 8 || area.height < 3 {
+        return;
+    }
+    let focused = app.net_focus;
+    let picking = app.net_pick_target;
+    let border = if picking || focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let title_name = if picking {
+        format!("Target folder — {}", trunc(&st.server_name, 18))
+    } else {
+        format!("Network {}", trunc(&st.server_name, 20))
+    };
+    let keys: &[(&str, &str)] = if picking {
+        &[("Enter", "copy here"), ("Tab", "local"), ("Esc", "cancel")]
+    } else if focused {
+        &[("t", "path"), ("Tab", "local"), ("Esc", "close")]
+    } else {
+        &[("Tab", "network"), ("Ctrl-C", "copy")]
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border)
+        .title(Span::styled(
+            format!(" {} ", popup_title(&title_name, keys)),
+            Style::default()
+                .fg(color(app.cfg.theme.fkey_key))
+                .add_modifier(Modifier::BOLD),
+        ));
+    frame.render_widget(block, area);
+    let inner = inner_of(area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
     let width = inner.width as usize;
-    let tree_h = inner.height.saturating_sub(3).max(1) as usize;
+    // 아래쪽: Target 줄(높이가 4줄 이상이면) + 상태 줄.
+    let (tree_h, target_y) = if inner.height >= 4 {
+        (inner.height - 2, Some(inner.y + inner.height - 2))
+    } else {
+        (inner.height - 1, None)
+    };
+    let status_y = inner.y + inner.height - 1;
+    let tree_h = tree_h.max(1) as usize;
+    // 트리
     let rows = st.tree.visible_rows();
     let off = st.tree.sel.saturating_sub(tree_h.saturating_sub(1));
     let mut lines: Vec<Line> = Vec::new();
@@ -3191,9 +3259,8 @@ fn draw_remote_pick(
         } else {
             "  "
         };
-        let text_w = width;
         let prefix_w = row.prefix.width() + 2;
-        let name = trunc(&node.name, text_w.saturating_sub(prefix_w));
+        let name = trunc(&node.name, width.saturating_sub(prefix_w));
         let name_style = if selected {
             sel_style(app)
         } else {
@@ -3222,24 +3289,24 @@ fn draw_remote_pick(
         Paragraph::new(lines).style(popup_style(app)),
         Rect::new(inner.x, inner.y, inner.width, tree_h as u16),
     );
-    // Target 입력줄
-    let target_y = inner.y + tree_h as u16;
+    // Target 줄
     let target_raw = format!(" Target: {}", st.target_text);
-    let target_style = if st.focus_target {
-        input_field_style(app)
-    } else {
-        popup_style(app)
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            pad_name(&trunc(&target_raw, width), width),
-            target_style,
-        ))
-        .style(popup_style(app)),
-        Rect::new(inner.x, target_y, inner.width, 1),
-    );
+    if let Some(y) = target_y {
+        let target_style = if st.focus_target {
+            input_field_style(app)
+        } else {
+            popup_style(app)
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                pad_name(&trunc(&target_raw, width), width),
+                target_style,
+            ))
+            .style(popup_style(app)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
     // 입력 프롬프트 / 삭제 확인 / 상태
-    let status_y = target_y + 1;
     let (status_text, status_style, cursor_x) = match (&st.prompt, &st.confirm) {
         (Some(prompt), _) => {
             let text = match prompt {
@@ -3281,8 +3348,10 @@ fn draw_remote_pick(
     if let Some((cx, cy)) = cursor_x {
         paint_cursor(app, frame, cx, cy);
     } else if st.focus_target {
-        let cx = inner.x + target_raw.width().min(width.saturating_sub(1)) as u16;
-        paint_cursor(app, frame, cx, target_y);
+        if let Some(y) = target_y {
+            let cx = inner.x + target_raw.width().min(width.saturating_sub(1)) as u16;
+            paint_cursor(app, frame, cx, y);
+        }
     }
 }
 

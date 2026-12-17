@@ -267,7 +267,14 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     if path_h > 0 {
         draw_path_bar(app, frame, rows[1]);
     }
-    draw_list(app, frame, rows[2]);
+    // 네트워크 창이 열려 있으면 목록 영역을 로컬 목록과 네트워크 창으로 나눈다.
+    if app.net.is_some() {
+        let (local, net) = split_net_pane(rows[2]);
+        draw_list(app, frame, local);
+        ui_dialogs::draw_net_pane(app, frame, net);
+    } else {
+        draw_list(app, frame, rows[2]);
+    }
     if status_h > 0 {
         draw_status(app, frame, rows[3]);
     }
@@ -514,6 +521,40 @@ fn drive_label(cwd: &std::path::Path) -> String {
         } else {
             "/".to_string()
         }
+    }
+}
+
+/// 네트워크 창을 오른쪽에 붙일 최소 목록 영역 폭 — 이보다 좁으면 하단에 붙인다.
+const NET_RIGHT_MIN_WIDTH: u16 = 120;
+/// 오른쪽 네트워크 창의 폭 범위(전체 폭의 절반을 기본으로 하되 이 범위 안).
+const NET_PANE_W_MIN: u16 = 40;
+const NET_PANE_W_MAX: u16 = 90;
+/// 하단 네트워크 창의 높이 범위.
+const NET_PANE_H_MIN: u16 = 8;
+const NET_PANE_H_MAX: u16 = 18;
+
+/// 목록 영역을 로컬 목록과 네트워크 창으로 나눈다 — 넓으면 오른쪽, 좁으면 하단.
+///
+/// 좌우 공간이 충분하면(폭 120칸 이상) 오른쪽에 세로로 붙이고, 아니면 하단에 가로로 붙인다.
+pub fn split_net_pane(area: Rect) -> (Rect, Rect) {
+    if area.width >= NET_RIGHT_MIN_WIDTH {
+        let w = (area.width / 2)
+            .clamp(NET_PANE_W_MIN, NET_PANE_W_MAX)
+            .min(area.width.saturating_sub(30));
+        let local_w = area.width.saturating_sub(w);
+        (
+            Rect::new(area.x, area.y, local_w, area.height),
+            Rect::new(area.x + local_w, area.y, w, area.height),
+        )
+    } else {
+        let h = (area.height / 2)
+            .clamp(NET_PANE_H_MIN, NET_PANE_H_MAX)
+            .min(area.height.saturating_sub(4));
+        let local_h = area.height.saturating_sub(h);
+        (
+            Rect::new(area.x, area.y, area.width, local_h),
+            Rect::new(area.x, area.y + local_h, area.width, h),
+        )
     }
 }
 
@@ -1099,5 +1140,36 @@ mod tests {
             1,
             "F3 과 F4 사이는 얇은 한 줄뿐"
         );
+    }
+
+    /// 네트워크 창은 넓으면 오른쪽, 좁으면 하단에 붙는다.
+    #[test]
+    fn split_net_pane_goes_right_when_wide_and_bottom_when_narrow() {
+        // 넓은 화면: 로컬 | 네트워크(오른쪽), 높이는 그대로.
+        let (local, net) = split_net_pane(Rect::new(0, 0, 140, 40));
+        assert_eq!((local.x, local.y, local.height), (0, 0, 40));
+        assert_eq!((net.x, net.height), (local.width, 40));
+        assert_eq!(local.width + net.width, 140);
+        assert_eq!(net.width, 70);
+
+        // 좁은 화면: 로컬 위 / 네트워크 아래(하단), 폭은 그대로.
+        let (local, net) = split_net_pane(Rect::new(0, 0, 90, 30));
+        assert_eq!((local.x, local.width), (0, 90));
+        assert_eq!((net.x, net.y, net.width), (0, local.height, 90));
+        assert_eq!(local.height + net.height, 30);
+        assert_eq!(net.height, 15);
+
+        // 아주 넓어도 네트워크 창은 최대 폭(90)을 넘지 않는다.
+        let (_, net) = split_net_pane(Rect::new(0, 0, 300, 40));
+        assert_eq!(net.width, 90);
+
+        // 아주 낮으면 하단 창 높이가 최소(8)로 줄고 로컬은 최소 4줄을 남긴다.
+        let (local, net) = split_net_pane(Rect::new(0, 0, 80, 12));
+        assert_eq!(net.height, 8);
+        assert_eq!(local.height, 4);
+
+        // 경계: 폭 119 는 하단, 120 은 오른쪽.
+        assert_eq!(split_net_pane(Rect::new(0, 0, 119, 40)).1.width, 119);
+        assert_eq!(split_net_pane(Rect::new(0, 0, 120, 40)).1.height, 40);
     }
 }

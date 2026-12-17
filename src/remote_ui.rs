@@ -1485,14 +1485,12 @@ impl RemotePickState {
 pub struct CompareState {
     pub result: CompareResult,
     pub sel: usize,
-    /// Alt-N 흐름이면 c(변경분)/a(전체) 선택을 기다린다.
+    /// 네트워크 창 흐름이면 c(변경분)/a(전체) 선택을 기다린다.
     pub choose_scope: bool,
     pub title: String,
-    /// Esc 로 돌아갈 원격 폴더 창(Alt-N 흐름).
-    pub back: Option<Box<RemotePickState>>,
 }
 
-/// Alt-N 흐름에서 유지하는 정보 — 선택 항목, 서버, 원격 목표 폴더.
+/// 네트워크 복사 흐름에서 유지하는 정보 — 선택 항목, 서버, 원격 목표 폴더.
 #[derive(Clone, Debug)]
 pub struct TransferFlow {
     /// 로컬 기준 폴더(파일 rel 은 이 폴더 기준).
@@ -1504,10 +1502,29 @@ pub struct TransferFlow {
     /// 선택 항목에 폴더가 하나라도 있으면 true — 폴더일 때만 compare 후 범위를 고른다.
     /// 파일만 골랐으면 compare 없이 바로 업로드한다(원격에 같은 이름이 있으면 충돌 창).
     pub has_folder: bool,
+    /// Ctrl-C 로 로컬 선택을 담았는지 — 아직이면 목적지를 확정할 수 없다.
+    pub armed: bool,
     pub server: Option<ServerDef>,
     pub password: String,
     /// 사용자가 고른 원격 폴더.
     pub remote_target: String,
     /// 실제 비교·전송 기준 원격 폴더(remote_target 또는 remote_target/folder_name).
     pub remote_root: String,
+}
+
+impl TransferFlow {
+    /// 연결 정보만 담는 빈 흐름 — 로컬 선택은 Ctrl-C 로 복사를 시작할 때 채운다.
+    pub fn empty() -> TransferFlow {
+        TransferFlow {
+            local_root: std::path::PathBuf::new(),
+            names: None,
+            folder_name: None,
+            has_folder: false,
+            armed: false,
+            server: None,
+            password: String::new(),
+            remote_target: String::new(),
+            remote_root: String::new(),
+        }
+    }
 }

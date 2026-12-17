@@ -21,7 +21,11 @@ fn wait_for(app: &mut App, mut pred: impl FnMut(&App) -> bool, what: &str) {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("timeout waiting for {what} (modal={:?})", modal_name(&app.modal));
+    panic!(
+        "timeout waiting for {what} (modal={:?}, net={})",
+        modal_name(&app.modal),
+        if app.net.is_some() { net_status(&app) } else { "closed".to_string() }
+    );
 }
 
 fn modal_name(m: &Modal) -> &'static str {
@@ -29,11 +33,20 @@ fn modal_name(m: &Modal) -> &'static str {
         Modal::None => "None",
         Modal::ServerPick(_) => "ServerPick",
         Modal::ServerAuth(_) => "ServerAuth",
-        Modal::RemotePick(_) => "RemotePick",
         Modal::Compare(_) => "Compare",
         Modal::Message(_) => "Message",
         _ => "other",
     }
+}
+
+/// 네트워크 창이 열려 있고 목록 응답을 기다리지 않는지.
+fn net_ready(a: &App) -> bool {
+    a.net.as_ref().is_some_and(|st| !st.busy)
+}
+
+/// 네트워크 창의 상태 줄.
+fn net_status(a: &App) -> String {
+    a.net.as_ref().map(|st| st.status.clone()).unwrap_or_default()
 }
 
 /// sshd 를 띄우고 서버를 등록한 App 을 만든다. `local` 폴더에서 시작한다.
@@ -71,20 +84,17 @@ fn alt_n_folder_flow_compares_then_uploads_changed_files() {
 
     let mut app = setup(&sshd, &local);
     select(&mut app, "proj");
-    app.start_remote_upload();
+    app.open_net_window();
     assert!(matches!(app.modal, Modal::ServerPick(_)), "서버 선택 창");
 
     // 서버 선택 → 연결 → 원격 폴더 창
     app.server_pick_accept();
-    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
-    wait_for(
-        &mut app,
-        |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy),
-        "root listing",
-    );
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
 
-    // 대상 폴더(dest)를 고른다 → compare → 업로드
-    app.begin_compare(&dest.to_string_lossy());
+    // 대상 폴더(dest)를 고른다 → compare → 업로드 (Ctrl-C 로 복사 시작).
+    app.begin_net_copy();
+    app.accept_remote_target(&dest.to_string_lossy());
     wait_for(&mut app, |a| matches!(a.modal, Modal::Compare(_)), "compare");
     let (changed, rows) = match &app.modal {
         Modal::Compare(st) => (
@@ -121,23 +131,46 @@ fn alt_n_two_named_files_flow_uploads_only_the_selection() {
     app.toggle_mark();
     select(&mut app, "two.txt");
     app.toggle_mark();
-    app.start_remote_upload();
+    app.open_net_window();
     assert!(matches!(app.modal, Modal::ServerPick(_)));
     app.server_pick_accept();
-    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
-    app.begin_compare(&dest.to_string_lossy());
-    wait_for(&mut app, |a| matches!(a.modal, Modal::Compare(_)), "compare");
-    let changed = match &app.modal {
-        Modal::Compare(st) => st.result.changed,
-        _ => unreachable!(),
-    };
-    assert_eq!(changed, 2, "고른 두 파일만 비교한다");
-    app.compare_start_upload(super::compare::UploadScope::Changed);
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    // Ctrl-C(네트워크 창으로 포커스가 간 상태) → 목적지 고르기 → dest 폴더에서 Enter.
+    press(&mut app, crossterm::event::KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL);
+    assert!(app.net_pick_target, "Ctrl-C 가 목적지 고르기를 시작한다");
+    select_remote(&mut app, "dest");
+    press(&mut app, crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+    assert!(app.compare_job.is_none(), "파일만 있으면 compare 없이 바로 올렸다");
     wait_for(&mut app, |a| a.task.is_none(), "upload finish");
     assert!(dest.join("one.txt").exists());
     assert!(dest.join("two.txt").exists());
     assert!(!dest.join("skip.txt").exists(), "마크하지 않은 파일은 안 간다");
     std::fs::remove_dir_all(&local).ok();
+}
+
+/// 키 하나를 누른다.
+fn press(
+    app: &mut App,
+    code: crossterm::event::KeyCode,
+    mods: crossterm::event::KeyModifiers,
+) {
+    app.handle_key(crossterm::event::KeyEvent::new(code, mods));
+}
+
+/// 네트워크 창 트리에서 이름이 `name` 인 행을 고른다.
+fn select_remote(app: &mut App, name: &str) {
+    let idx = app
+        .net
+        .as_ref()
+        .expect("network window")
+        .tree
+        .visible_rows()
+        .iter()
+        .position(|r| app.net.as_ref().unwrap().tree.nodes[r.id].name == name)
+        .unwrap_or_else(|| panic!("{name} not in remote tree"));
+    app.net.as_mut().unwrap().tree.sel = idx;
 }
 
 #[test]
@@ -152,14 +185,10 @@ fn remote_picker_creates_and_deletes_a_folder_with_keys() {
 
     let mut app = setup(&sshd, &local);
     select(&mut app, "a.txt");
-    app.start_remote_upload();
+    app.open_net_window();
     app.server_pick_accept();
-    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
-    wait_for(
-        &mut app,
-        |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy),
-        "root listing",
-    );
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
 
     // F7 → 이름 입력 → Enter
     app.handle_key(crossterm::event::KeyEvent::new(
@@ -181,28 +210,28 @@ fn remote_picker_creates_and_deletes_a_folder_with_keys() {
         |_| sshd.dir.join("newdir").is_dir(),
         "mkdir result",
     );
-    wait_for(
-        &mut app,
-        |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy),
-        "mkdir refresh",
-    );
+    wait_for(&mut app, net_ready, "mkdir refresh");
 
     // 목록에서 newdir 을 고르고 F8 → y
     wait_for(
         &mut app,
-        |a| matches!(&a.modal, Modal::RemotePick(st) if st.tree.nodes.iter().any(|n| n.name == "newdir")),
+        |a| {
+            a.net.as_ref().is_some_and(|st| {
+                st.tree.nodes.iter().any(|n| n.name == "newdir")
+            })
+        },
         "newdir in tree",
     );
-    let idx = match &app.modal {
-        Modal::RemotePick(st) => st
-            .tree
-            .visible_rows()
-            .iter()
-            .position(|r| st.tree.nodes[r.id].name == "newdir")
-            .expect("newdir visible"),
-        _ => unreachable!(),
-    };
-    if let Modal::RemotePick(st) = &mut app.modal {
+    let idx = app
+        .net
+        .as_ref()
+        .unwrap()
+        .tree
+        .visible_rows()
+        .iter()
+        .position(|r| app.net.as_ref().unwrap().tree.nodes[r.id].name == "newdir")
+        .expect("newdir visible");
+    if let Some(st) = app.net.as_mut() {
         st.tree.sel = idx;
     }
     app.handle_key(crossterm::event::KeyEvent::new(
@@ -238,7 +267,7 @@ fn password_server_asks_for_login_before_connecting() {
     let mut app = App::new(Config::load(), Some(local.clone()));
     app.refresh();
     select(&mut app, "a.txt");
-    app.start_remote_upload();
+    app.open_net_window();
     app.server_pick_accept();
     assert!(
         matches!(app.modal, Modal::ServerAuth(_)),
@@ -295,7 +324,7 @@ fn alt_n_asks_to_trust_an_unknown_host_key_before_connecting() {
     let mut app = App::new(Config::load(), Some(local.clone()));
     app.refresh();
     select(&mut app, "a.txt");
-    app.start_remote_upload();
+    app.open_net_window();
     app.server_pick_accept();
 
     // 인증 전에 신뢰 확인 창이 뜬다.
@@ -308,15 +337,12 @@ fn alt_n_asks_to_trust_an_unknown_host_key_before_connecting() {
         message.contains("Unknown host key") && message.contains("SHA256:"),
         "지문을 보여 준다: {message}"
     );
-    // 확인 전에는 아직 원격 폴더 창이 열리지 않는다.
-    assert!(
-        !matches!(app.modal, Modal::RemotePick(_)),
-        "신뢰 전에는 연결하지 않는다"
-    );
+    // 확인 전에는 아직 네트워크 창이 열리지 않는다.
+    assert!(app.net.is_none(), "신뢰 전에는 연결하지 않는다");
 
     // Yes → 지문을 저장하고 다시 연결해 원격 폴더 창이 열린다.
     app.confirm_accept();
-    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker after trust");
+    wait_for(&mut app, |a| a.net.is_some(), "network window after trust");
     let saved = servers::load();
     assert!(
         saved
@@ -343,7 +369,7 @@ fn alt_n_host_key_rejection_returns_to_the_server_list() {
     let mut app = App::new(Config::load(), Some(local.clone()));
     app.refresh();
     select(&mut app, "a.txt");
-    app.start_remote_upload();
+    app.open_net_window();
     app.server_pick_accept();
     wait_for(&mut app, |a| matches!(a.modal, Modal::Confirm(_)), "host key confirm");
     // No(Esc) → 서버 선택으로 돌아가고 지문은 저장되지 않는다.
@@ -394,7 +420,6 @@ fn compare_w_opens_the_full_warning_list_without_uploading() {
         sel: 0,
         choose_scope: true,
         title: "Compare".to_string(),
-        back: None,
     });
     // Alt-N 흐름 정보(서버가 있어야 업로드 시작 경로를 지난다).
     let mut def = servers::ServerDef::blank();
@@ -406,6 +431,7 @@ fn compare_w_opens_the_full_warning_list_without_uploading() {
         names: None,
         folder_name: None,
         has_folder: true,
+        armed: true,
         server: Some(def),
         password: String::new(),
         remote_target: "/dest".to_string(),
@@ -514,7 +540,7 @@ fn alt_n_host_key_confirm_refuses_y_when_the_fingerprint_does_not_fit() {
     let mut app = App::new(Config::load(), Some(local.clone()));
     app.refresh();
     select(&mut app, "a.txt");
-    app.start_remote_upload();
+    app.open_net_window();
     app.server_pick_accept();
     wait_for(&mut app, |a| matches!(a.modal, Modal::Confirm(_)), "host key confirm");
 
@@ -547,7 +573,7 @@ fn alt_n_host_key_confirm_refuses_y_when_the_fingerprint_does_not_fit() {
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::NONE,
     ));
-    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker after trust");
+    wait_for(&mut app, |a| a.net.is_some(), "network window after trust");
     drop(app);
     std::fs::remove_dir_all(&local).ok();
 }
@@ -780,13 +806,14 @@ fn alt_n_file_selection_uploads_without_compare() {
 
     let mut app = setup(&sshd, &local);
     select(&mut app, "ds.js");
-    app.start_remote_upload();
+    app.open_net_window();
     assert!(matches!(app.modal, Modal::ServerPick(_)));
     app.server_pick_accept();
-    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
-    wait_for(&mut app, |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy), "root listing");
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
 
-    // 원격 폴더를 목표로 확정(Enter) — compare 창이 뜨지 않고 업로드가 시작된다.
+    // Ctrl-C → 원격 폴더를 목표로 확정 — compare 창이 뜨지 않고 업로드가 시작된다.
+    app.begin_net_copy();
     app.accept_remote_target(&dest.to_string_lossy());
     assert!(
         app.compare_job.is_none(),
@@ -817,7 +844,8 @@ fn esc_cancels_a_running_compare() {
     let mut st = RemotePickState::new("nas", "/home/kyle", "/home/kyle", &["/".to_string()]);
     st.busy = true;
     st.status = "Comparing with /home/kyle…".to_string();
-    app.modal = Modal::RemotePick(st);
+    app.net = Some(st);
+    app.net_focus = true;
     let (_tx, rx) = std::sync::mpsc::channel();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     app.compare_job = Some(CompareJob {
@@ -833,12 +861,12 @@ fn esc_cancels_a_running_compare() {
         "Esc 로 비교 작업에 취소를 표시한다"
     );
     assert!(app.compare_job.is_none());
-    match &app.modal {
-        Modal::RemotePick(st) => {
+    match &app.net {
+        Some(st) => {
             assert!(!st.busy, "Esc 뒤에는 다시 키를 받는다");
             assert!(st.status.contains("cancelled"), "상태: {}", st.status);
         }
-        other => panic!("RemotePick 이어야 한다: {}", modal_name(other)),
+        None => panic!("네트워크 창이 유지돼야 한다"),
     }
     let _ = std::sync::atomic::AtomicBool::new(false);
     let _ = RemoteTree::new(&["/".to_string()], "/");
@@ -864,13 +892,14 @@ fn alt_n_file_selection_reports_a_file_that_disappeared() {
     app.toggle_mark();
     select(&mut app, "gone.txt");
     app.toggle_mark();
-    app.start_remote_upload();
+    app.open_net_window();
     assert!(matches!(app.modal, Modal::ServerPick(_)));
     app.server_pick_accept();
-    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
-    wait_for(&mut app, |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy), "root listing");
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
 
     // 목적지를 고르는 동안 선택한 파일 하나가 사라졌다.
+    app.begin_net_copy();
     std::fs::remove_file(local.join("gone.txt")).unwrap();
     app.accept_remote_target(&dest.to_string_lossy());
     wait_for(&mut app, |a| a.task.is_none(), "upload finish");
@@ -917,12 +946,13 @@ fn alt_n_all_missing_files_open_the_detail_window() {
         select(&mut app, &format!("f{i}.txt"));
         app.toggle_mark();
     }
-    app.start_remote_upload();
+    app.open_net_window();
     assert!(matches!(app.modal, Modal::ServerPick(_)));
     app.server_pick_accept();
-    wait_for(&mut app, |a| matches!(a.modal, Modal::RemotePick(_)), "remote picker");
-    wait_for(&mut app, |a| matches!(&a.modal, Modal::RemotePick(st) if !st.busy), "root listing");
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
 
+    app.begin_net_copy();
     for i in 1..=6 {
         std::fs::remove_file(local.join(format!("f{i}.txt"))).unwrap();
     }
@@ -939,10 +969,139 @@ fn alt_n_all_missing_files_open_the_detail_window() {
         );
     }
     assert!(text.contains("could not be read"), "안내 문장: {text}");
-    match app.return_modal.as_deref() {
-        Some(Modal::RemotePick(st)) => assert!(!st.busy, "돌아갈 고르기 창은 다시 입력을 받는다"),
-        _ => panic!("Esc 뒤에는 고르기 창으로 돌아와야 한다"),
-    }
+    // Esc 로 닫으면 네트워크 창은 그대로 열려 있고 다시 입력을 받는다.
+    press(&mut app, crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
+    assert!(matches!(app.modal, Modal::None), "{}", modal_name(&app.modal));
+    assert!(net_ready(&app), "네트워크 창은 열려 있고 다시 쓸 수 있다");
     drop(app);
     std::fs::remove_dir_all(&local).ok();
+}
+
+/// Alt-N → 연결되면 로컬 목록을 그대로 둔 채 네트워크 창이 열린다(모달이 아니다).
+#[test]
+fn alt_n_opens_a_docked_network_window_with_the_local_list_usable() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_dock_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.txt"), b"a").unwrap();
+    std::fs::write(local.join("b.txt"), b"b").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    select(&mut app, "a.txt");
+    app.open_net_window();
+    assert!(matches!(app.modal, Modal::ServerPick(_)), "서버 선택은 모달로 한다");
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+
+    assert!(matches!(app.modal, Modal::None), "네트워크 창은 모달이 아니다");
+    assert!(app.net_focus, "키 포커스는 네트워크 창으로 간다");
+    assert!(!app.net_pick_target);
+    assert!(
+        app.view.iter().any(|&i| app.all[i].name == "a.txt"),
+        "로컬 목록은 그대로 보인다"
+    );
+
+    // Tab 으로 로컬 목록과 네트워크 창을 오간다.
+    press(&mut app, crossterm::event::KeyCode::Tab, crossterm::event::KeyModifiers::NONE);
+    assert!(!app.net_focus, "Tab 은 로컬 목록으로");
+    press(&mut app, crossterm::event::KeyCode::Tab, crossterm::event::KeyModifiers::NONE);
+    assert!(app.net_focus, "Tab 은 네트워크 창으로");
+
+    // 로컬 목록에 포커스가 있을 때 이동 키가 로컬 선택을 움직인다(네트워크 창은 안 움직임).
+    press(&mut app, crossterm::event::KeyCode::Tab, crossterm::event::KeyModifiers::NONE);
+    let before = app.sel;
+    press(&mut app, crossterm::event::KeyCode::Down, crossterm::event::KeyModifiers::NONE);
+    assert_ne!(app.sel, before, "로컬 선택이 움직인다");
+
+    // Esc(네트워크 창)는 창을 닫고 세션·흐름을 정리한다.
+    press(&mut app, crossterm::event::KeyCode::Tab, crossterm::event::KeyModifiers::NONE);
+    press(&mut app, crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
+    assert!(app.net.is_none(), "Esc 는 네트워크 창을 닫는다");
+    assert!(app.remote.is_none());
+    assert!(app.flow.is_none());
+    assert!(!app.net_focus);
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// Ctrl-C: 네트워크 창이 없으면 로컬 복사, 열려 있으면 서버로 복사(목적지 고르기).
+#[test]
+fn ctrl_c_is_local_copy_without_the_window_and_network_copy_with_it() {
+    use crate::remote_ui::RemotePickState;
+    let dir = std::env::temp_dir().join(format!("ndir_ctrlc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    select(&mut app, "a.txt");
+
+    // 창이 없으면 평소대로 로컬 복사 창이 열린다.
+    press(&mut app, crossterm::event::KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL);
+    assert!(
+        matches!(app.modal, Modal::ChooseDir(_)),
+        "평소 Ctrl-C 는 로컬 복사: {}",
+        modal_name(&app.modal)
+    );
+
+    // 네트워크 창이 열려 있으면 목적지 폴더 고르기를 시작한다.
+    app.modal = Modal::None;
+    app.return_modal = None;
+    app.flow = Some(crate::remote_ui::TransferFlow::empty());
+    app.net = Some(RemotePickState::new("nas", "/home/kyle", "/home/kyle", &["/".to_string()]));
+    app.net_focus = false; // 로컬 목록에 포커스가 있어도 Ctrl-C 로 창으로 간다.
+    press(&mut app, crossterm::event::KeyCode::Char('c'), crossterm::event::KeyModifiers::CONTROL);
+    assert!(app.net_pick_target, "Ctrl-C 가 목적지 고르기를 시작한다");
+    assert!(app.net_focus, "포커스가 네트워크 창으로 간다");
+    assert!(
+        matches!(app.modal, Modal::None),
+        "로컬 복사 창이 뜨지 않는다: {}",
+        modal_name(&app.modal)
+    );
+    let flow = app.flow.as_ref().expect("흐름");
+    assert!(flow.armed, "로컬 선택을 담았다");
+    assert_eq!(flow.names, Some(vec!["a.txt".to_string()]));
+    assert!(!flow.has_folder);
+
+    // Esc → 목적지 고르기만 취소되고 창은 남는다.
+    press(&mut app, crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
+    assert!(!app.net_pick_target, "Esc 는 목적지 고르기를 취소한다");
+    assert!(app.net.is_some(), "네트워크 창은 남는다");
+    // Esc 한 번 더 → 창을 닫는다.
+    press(&mut app, crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
+    assert!(app.net.is_none(), "Esc 는 네트워크 창을 닫는다");
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Ctrl-C 없이(armed 전) 목적지를 확정해도 아무것도 올리지 않는다.
+#[test]
+fn accept_target_without_ctrl_c_does_not_upload() {
+    use crate::remote_ui::RemotePickState;
+    let dir = std::env::temp_dir().join(format!("ndir_unarmed_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    select(&mut app, "a.txt");
+    app.flow = Some(crate::remote_ui::TransferFlow::empty());
+    app.net = Some(RemotePickState::new("nas", "/home/kyle", "/home/kyle", &["/".to_string()]));
+    app.net_focus = true;
+    app.accept_remote_target("/dest");
+    assert!(app.task.is_none(), "업로드를 시작하지 않는다");
+    assert!(app.compare_job.is_none(), "비교도 하지 않는다");
+    assert!(
+        net_status(&app).contains("Ctrl-C"),
+        "Ctrl-C 로 복사를 시작하라고 알려 준다: {}",
+        net_status(&app)
+    );
+    drop(app);
+    std::fs::remove_dir_all(&dir).ok();
 }

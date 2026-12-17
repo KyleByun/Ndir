@@ -409,3 +409,30 @@ M1–M2 가 최소 동작(marked 파일/폴더 업로드 + 안전한 덮어쓰�
 | 1 | 최상위 드라이브 행(`/mnt/a`)이 같은 경로의 하위 폴더 노드로 덮여 이름·깊이가 망가짐 | 목록 응답을 **요청한 노드 번호**로 연결한다. `RemoteTree::expand()`·`cycle_drive()` 가 `(노드 번호, 경로)` 를 돌려주고, `RemotePickState.pending_list`·`refresh_path` 가 노드 번호를 함께 보관한다. `set_children(node_id, …)`·`mark_failed(node_id)` 는 경로 조회 대신 그 노드만 다루며, 자식 재사용은 **그 노드의 이전 자식 중 같은 경로**로만 한다(전역 경로 조회 제거). `RemoteTree.root_id` 로 기준 폴더/`reset` 노드를 알고, `parent_id()` 로 삭제·이름 변경 뒤 다시 읽을 부모 노드를 찾는다. `RemoteEvent::Listed` 의 `path` 필드는 더 이상 쓰이지 않아 제거. 테스트: `remote_tree_keeps_drive_rows_separate_from_child_rows`(드라이브 3개 + `/mnt` 펼침 → 드라이브 행 이름·깊이 유지, 하위 `a` 는 별도 노드 depth 2, F3 순환 확인) |
 
 검증: `cargo test --locked` 246 passed, 3타깃 `cargo check` 경고 0.
+
+## 25. 네트워크 창(도킹 패널) + Ctrl-C 복사 (2026-12-17)
+
+Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면을 덮어 로컬 목록을 볼 수 없던
+것을 **오른쪽/하단에 붙는 네트워크 창**으로 바꿨다.
+
+- **배치** — `ui::split_net_pane`: 목록 영역 폭이 120칸 이상이면 오른쪽(폭 = 절반, 40..90),
+  아니면 하단(높이 = 절반, 8..18). 로컬 목록은 왼쪽/위에 그대로 남는다.
+- **상태** — `Modal::RemotePick` 제거, `App.net: Option<RemotePickState>`(패널),
+  `App.net_focus`(키 포커스), `App.net_pick_target`(Ctrl-C 목적지 고르기) 로 옮겼다.
+  `RemoteEvent::Listed`/`Op` 와 `remote_list`/`remote_send_list` 는 `self.net` 을 쓴다.
+  `CompareState.back` 제거(비교 창을 닫으면 네트워크 창으로 돌아간다).
+- **Alt-N** — `open_net_window()`: 이미 열려 있으면 그 창으로 포커스, 아니면 서버 선택 →
+  연결되면 창이 뜨고 로컬 목록 유지(`Modal::None`).
+- **Ctrl-C** — `ctrl_char('c')`: 네트워크 창이 없으면 기존 로컬 복사, 있으면
+  `begin_net_copy()` → 로컬 선택을 `flow` 에 담고(`armed`) 목적지 고르기 모드로 전환.
+  창 안에서 Enter = 선택 폴더로 복사(폴더 포함이면 compare → c/a, 파일만이면 바로 업로드),
+  Esc = 목적지 고르기 취소(창 유지). `accept_remote_target` 은 `armed` 가 아니면 거부한다.
+- **포커스** — 로컬 목록에서 `Tab` → 창으로, 창에서 `Tab` → 로컬로. 창의 보기 모드 Enter 는
+  폴더 접기/펼치기, `t` 는 Target 경로 입력, Esc 는 (고르기 중이면 취소, 아니면) 창 닫기.
+- **그리기** — `ui_dialogs::draw_net_pane`: 포커스/고르기 중 테두리 색, 제목
+  `Network <server>` / `Target folder — <server>`, 트리 + Target 줄 + 상태 줄.
+- 테스트: `split_net_pane_goes_right_when_wide_and_bottom_when_narrow`,
+  `net_pane_is_drawn_alongside_the_local_list`,
+  `alt_n_opens_a_docked_network_window_with_the_local_list_usable`,
+  `ctrl_c_is_local_copy_without_the_window_and_network_copy_with_it`,
+  `accept_target_without_ctrl_c_does_not_upload`.

@@ -313,9 +313,7 @@ pub enum Modal {
     ServerPick(crate::remote_ui::ServerPickState),
     /// 비밀번호 인증 입력.
     ServerAuth(crate::remote_ui::ServerAuthState),
-    /// 원격 폴더 선택(NCD 모양 트리).
-    RemotePick(crate::remote_ui::RemotePickState),
-    /// 로컬/원격 compare 결과(Alt-N 흐름이면 c/a 선택).
+    /// 로컬/원격 compare 결과(네트워크 창 흐름이면 c/a 선택).
     Compare(crate::remote_ui::CompareState),
 }
 
@@ -391,11 +389,17 @@ pub struct App {
     pub info_rx: Option<Receiver<String>>,
     /// 서버 연결 테스트(백그라운드). 진행 중이면 Some.
     pub probe: Option<crate::remote_ui::ProbeJob>,
-    /// 원격 세션(Alt-N 흐름). 열려 있으면 Some.
+    /// 원격 세션(네트워크 창). 열려 있으면 Some.
     pub remote: Option<crate::ssh::session::RemoteSession>,
     /// 비교 작업(백그라운드). 진행 중이면 Some.
     pub compare_job: Option<crate::ssh::transfer::CompareJob>,
-    /// Alt-N 흐름 정보(로컬 선택·서버·원격 목표).
+    /// 네트워크 창(Alt-N, 오른쪽 또는 하단 패널). 열려 있으면 Some.
+    pub net: Option<crate::remote_ui::RemotePickState>,
+    /// 키 입력이 네트워크 창으로 가는지(아니면 로컬 목록).
+    pub net_focus: bool,
+    /// Ctrl-C 로 네트워크 목적지 폴더를 고르는 중인지.
+    pub net_pick_target: bool,
+    /// 네트워크 복사 흐름 정보(로컬 선택·서버·원격 목표).
     pub flow: Option<crate::remote_ui::TransferFlow>,
     /// 마지막으로 그린 화면 크기(폭, 높이). 아직 그리기 전이면 (0, 0).
     pub screen: (u16, u16),
@@ -464,6 +468,9 @@ impl App {
             probe: None,
             remote: None,
             compare_job: None,
+            net: None,
+            net_focus: false,
+            net_pick_target: false,
             flow: None,
             screen: (0, 0),
             measure: None,
@@ -1443,9 +1450,9 @@ impl App {
             Modal::Input(_) | Modal::ChooseDir(_) | Modal::Find(_) => true,
             // 서버 편집 팝업은 글자 칸을 편집할 때만 글자를 받는다.
             Modal::ServerEdit(st) => st.editing,
-            // 로그인 입력과 원격 창의 Target/이름 입력도 글자를 받는다.
+            // 로그인 입력과 네트워크 창의 Target/이름 입력도 글자를 받는다.
             Modal::ServerAuth(_) => true,
-            Modal::RemotePick(st) => st.focus_target || st.prompt.is_some(),
+            Modal::None => self.net_text_entry(),
             _ => false,
         }
     }
@@ -1460,9 +1467,16 @@ impl App {
             // 서버 편집 팝업은 글자를 입력하는 동안에만 커서를 보인다.
             Modal::ServerEdit(st) => st.editing,
             Modal::ServerAuth(_) => true,
-            Modal::RemotePick(st) => st.focus_target || st.prompt.is_some(),
+            Modal::None => self.net_text_entry(),
             _ => false,
         }
+    }
+
+    /// 네트워크 창이 글자 입력(Target 입력줄·이름 입력)을 받는 중인지.
+    fn net_text_entry(&self) -> bool {
+        self.net
+            .as_ref()
+            .is_some_and(|st| st.focus_target || st.prompt.is_some())
     }
 
     pub fn poll_info(&mut self) {

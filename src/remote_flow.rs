@@ -15,10 +15,27 @@ use crate::ssh::transfer::{spawn_compare, spawn_upload, UploadAuth, UploadPlan};
 use crate::ssh::{normalize_remote, remote_join, remote_name, remote_parent};
 
 impl App {
-    /// Alt-N — 커서 항목(또는 마크한 항목들)을 서버로 복사하는 흐름을 시작한다.
-    pub fn start_remote_upload(&mut self) {
+    /// Alt-N — 네트워크 창을 연다(오른쪽/하단에 붙는 패널).
+    ///
+    /// 이미 열려 있으면 그 창으로 키 포커스를 옮긴다. 아니면 서버 선택부터 시작하고,
+    /// 연결이 되면 로컬 목록을 그대로 둔 채 네트워크 창을 띄운다.
+    pub fn open_net_window(&mut self) {
+        if self.net.is_some() {
+            self.net_focus = true;
+            return;
+        }
+        self.flow = Some(TransferFlow::empty());
+        self.modal = Modal::ServerPick(ServerPickState::new());
+    }
+
+    /// Ctrl-C — 네트워크 창이 열려 있으면 로컬 선택을 소스로 목적지 폴더 고르기를 시작한다.
+    pub fn begin_net_copy(&mut self) {
+        if self.net.is_none() {
+            return;
+        }
         let sources = self.sources();
         if sources.is_empty() {
+            self.status = "Nothing selected".to_string();
             return;
         }
         // 폴더가 하나라도 있으면 compare 로 바뀐 것만 고르고, 파일만 있으면 바로 올린다.
@@ -38,17 +55,37 @@ impl App {
                 .collect();
             (self.cwd.clone(), Some(names), None)
         };
-        self.flow = Some(TransferFlow {
-            local_root,
-            names,
-            folder_name,
-            has_folder,
-            server: None,
-            password: String::new(),
-            remote_target: String::new(),
-            remote_root: String::new(),
-        });
-        self.modal = Modal::ServerPick(ServerPickState::new());
+        if self.flow.is_none() {
+            self.flow = Some(TransferFlow::empty());
+        }
+        if let Some(f) = self.flow.as_mut() {
+            f.local_root = local_root;
+            f.names = names;
+            f.folder_name = folder_name;
+            f.has_folder = has_folder;
+            f.armed = true;
+        }
+        self.net_focus = true;
+        self.net_pick_target = true;
+        if let Some(st) = self.net.as_mut() {
+            st.focus_target = false;
+            st.prompt = None;
+            st.confirm = None;
+            st.status = "Choose the target folder — Enter: copy here  Esc: cancel".to_string();
+            st.target_text = st.tree.selected_path().unwrap_or_default();
+        }
+    }
+
+    /// 네트워크 창을 닫는다(세션·비교 작업·흐름 정리).
+    pub fn close_net_window(&mut self) {
+        if let Some(job) = self.compare_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.remote = None;
+        self.net = None;
+        self.net_focus = false;
+        self.net_pick_target = false;
+        self.flow = None;
     }
 
     /// 지금 흐름의 연결 정보(서버 + 비밀번호).
@@ -170,20 +207,14 @@ impl App {
                     }
                     None => (String::new(), info.home.clone()),
                 };
-                self.modal = Modal::RemotePick(RemotePickState::new(
-                    &name,
-                    &info.home,
-                    &root,
-                    &info.drives,
-                ));
-                // 처음 목록은 기준 폴더 노드(root)에 연결한다.
-                let (node, path) = match &self.modal {
-                    Modal::RemotePick(st) => {
-                        let node = st.tree.root_node();
-                        (node, st.tree.nodes[node].path.clone())
-                    }
-                    _ => (0, root.clone()),
-                };
+                // 네트워크 창을 띄운다 — 로컬 목록은 그대로 보이고 키 포커스는 창으로 간다.
+                let st = RemotePickState::new(&name, &info.home, &root, &info.drives);
+                let node = st.tree.root_node();
+                let path = st.tree.nodes[node].path.clone();
+                self.net = Some(st);
+                self.net_focus = true;
+                self.net_pick_target = false;
+                self.modal = Modal::None;
                 self.remote_list(node, &path);
             }
             RemoteEvent::Connected(Err(crate::ssh::SshError::HostKeyUnknown(fp))) => {
@@ -239,7 +270,7 @@ impl App {
                 }
             }
             RemoteEvent::Listed { id, result } => {
-                if let Modal::RemotePick(st) = &mut self.modal {
+                if let Some(st) = self.net.as_mut() {
                     if st.pending_list.as_ref().is_some_and(|(pid, _, _)| *pid == id) {
                         let (_, node, _) = st.pending_list.take().unwrap();
                         st.busy = false;
@@ -255,7 +286,7 @@ impl App {
             }
             RemoteEvent::Op(result) => {
                 let mut refresh: Option<(usize, String)> = None;
-                if let Modal::RemotePick(st) = &mut self.modal {
+                if let Some(st) = self.net.as_mut() {
                     st.busy = false;
                     match result {
                         Ok(msg) => {
@@ -336,16 +367,11 @@ impl App {
 
     /// 원격 폴더 목록을 요청한다(결과는 `poll_remote` 가 채운다).
     pub fn remote_list(&mut self, node: usize, path: &str) {
-        let id = match &mut self.modal {
-            Modal::RemotePick(st) => {
-                let id = st.next_id;
-                st.next_id += 1;
-                st.pending_list = Some((id, node, path.to_string()));
-                st.busy = true;
-                id
-            }
-            _ => return,
-        };
+        let Some(st) = self.net.as_mut() else { return };
+        let id = st.next_id;
+        st.next_id += 1;
+        st.pending_list = Some((id, node, path.to_string()));
+        st.busy = true;
         if let Some(session) = self.remote.as_ref() {
             session.list(id, path);
         }
@@ -353,6 +379,15 @@ impl App {
 
     /// 원격 목표를 확정한다 — 폴더가 선택에 있으면 compare, 파일만 있으면 바로 업로드.
     pub fn accept_remote_target(&mut self, remote_path: &str) {
+        let armed = self.flow.as_ref().is_some_and(|f| f.armed);
+        if !armed {
+            // Ctrl-C 로 로컬 선택을 담기 전에는 복사할 수 없다.
+            if let Some(st) = self.net.as_mut() {
+                st.busy = false;
+                st.status = "Press Ctrl-C in the file list to start a copy".to_string();
+            }
+            return;
+        }
         let has_folder = self.flow.as_ref().map(|f| f.has_folder).unwrap_or(true);
         if has_folder {
             self.begin_compare(remote_path);
@@ -393,15 +428,11 @@ impl App {
                 missing.len(),
                 missing.join("\n")
             );
-            let back = match std::mem::replace(&mut self.modal, Modal::None) {
-                Modal::RemotePick(mut st) => {
-                    st.busy = false;
-                    st.status = format!("Nothing to upload — {} file(s) unreadable", missing.len());
-                    Modal::RemotePick(st)
-                }
-                other => other,
-            };
-            self.open_message_over("Nothing to upload", &body, back);
+            if let Some(st) = self.net.as_mut() {
+                st.busy = false;
+                st.status = format!("Nothing to upload — {} file(s) unreadable", missing.len());
+            }
+            self.open_message("Nothing to upload", &body);
             return;
         }
         if let Some(f) = self.flow.as_mut() {
@@ -435,7 +466,7 @@ impl App {
             f.remote_target = target;
             f.remote_root = remote_root.clone();
         }
-        if let Modal::RemotePick(st) = &mut self.modal {
+        if let Some(st) = self.net.as_mut() {
             st.busy = true;
             st.status = format!("Comparing with {remote_root}…");
         }
@@ -455,29 +486,20 @@ impl App {
         match job.rx.try_recv() {
             Ok(Ok(result)) => {
                 self.compare_job = None;
-                let previous = std::mem::replace(&mut self.modal, Modal::None);
-                let back = match previous {
-                    Modal::RemotePick(mut st) => {
-                        st.busy = false;
-                        Some(Box::new(st))
-                    }
-                    other => {
-                        self.modal = other;
-                        None
-                    }
-                };
+                if let Some(st) = self.net.as_mut() {
+                    st.busy = false;
+                }
                 self.modal = Modal::Compare(CompareState {
                     result,
                     sel: 0,
                     choose_scope: true,
                     title: "Compare".to_string(),
-                    back,
                 });
                 true
             }
             Ok(Err(e)) => {
                 self.compare_job = None;
-                if let Modal::RemotePick(st) = &mut self.modal {
+                if let Some(st) = self.net.as_mut() {
                     st.busy = false;
                     st.status = e.to_string();
                 } else {

@@ -419,21 +419,29 @@ Register a server once, then copy files or folders to it over SFTP.
   returns to the Settings > Network server list (Esc does the same); `t` tests without
   saving. In the pane: `n` add, `e` edit, `d` delete, `t` test, `i` imports the Host
   aliases of `~/.ssh/config`.
-- **`Alt-N`** starts a copy to a server from the file list: pick the server, type
-  user/password when the server uses password auth (skipped while the password is in the
-  vault), then pick the target folder in an NCD-style tree. When the server has more than
-  one drive/volume (Windows `C:`, `D:` … or Unix `/` plus `/Volumes/*`, `/mnt/*`,
-  `/media/*`), each one is a top-level row like in the local NCD; `F3` cycles to the next
-  drive. Inside the tree `F6` rename, `F7` mkdir, `F8` delete (with a `y/n` question),
-  `F2` rescan, `.` hidden files, and `Tab` moves to the `Target:` line where a path can be
-  typed. `Enter` accepts the folder. The current folder, the home folder and a drive root
-  cannot be renamed or deleted there.
-- Choosing the folder for a **folder** selection runs a **compare** first; a selection of
-  plain **files** skips compare and uploads straight away (a conflict box appears when the
-  name already exists on the server). A selected file that can no longer be read is listed
-  as a failure with its reason instead of being dropped silently — every such file is shown,
-  in a scrollable window after the upload (or when nothing could be read at all). Each compare row shows
-  `=` same, `+` local only,
+- **`Alt-N`** opens a **network window** docked beside the local list: on the **right** when
+  the screen is wide enough (120+ columns), otherwise at the **bottom**. First pick the
+  server and type user/password when the server uses password auth (skipped while the
+  password is in the vault); after connecting the network window appears and the local file
+  list stays visible and usable. `Tab` switches the keyboard focus between the local list
+  and the network window (`Alt-N` also focuses the window). The window shows the remote
+  folder tree in NCD style: when the server has more than one drive/volume (Windows `C:`,
+  `D:` … or Unix `/` plus `/Volumes/*`, `/mnt/*`, `/media/*`), each one is a top-level row
+  and `F3` cycles to the next drive. Inside the window `F6` rename, `F7` mkdir, `F8` delete
+  (with a `y/n` question), `F2` rescan, `.` hidden files, `Enter` folds/unfolds a folder,
+  `t` opens the `Target:` line where a path can be typed, and `Esc` closes the window (it
+  is disconnected). The current folder, the home folder and a drive root cannot be renamed
+  or deleted there.
+- **`Ctrl-C`** starts the copy: without the network window it is the normal local copy, and
+  while the network window is open it copies the local selection **to the server**. The
+  network window then asks for the target folder (its title turns into `Target folder —
+  <server>`): move in the remote tree and press `Enter` on the folder to copy into, or `Esc`
+  to cancel (the window stays open). Picking the folder for a **folder** selection runs a
+  **compare** first; a selection of plain **files** skips compare and uploads straight away
+  (a conflict box appears when the name already exists on the server). A selected file that
+  can no longer be read is listed as a failure with its reason instead of being dropped
+  silently — every such file is shown, in a scrollable window after the upload (or when
+  nothing could be read at all). Each compare row shows `=` same, `+` local only,
   `L` local newer, `≠` size differs, `-` remote only, `R` remote newer, `!` type differs.
   `c` uploads the changed files only, `a` uploads every local file, `Esc` goes back (and
   `Esc` during the compare itself cancels it).
@@ -934,17 +942,25 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   **Settings > Network 서버 목록으로 돌아오며**(Esc 도 같은 화면으로), `t` 는 저장 없이
   테스트만 합니다. 목록에서 `n` 추가, `e` 편집, `d` 삭제, `t` 테스트, `i` 는
   `~/.ssh/config` 의 Host 별칭을 가져옵니다.
-- 파일 목록에서 **`Alt-N`** 을 누르면 서버로 복사가 시작됩니다: 서버 선택 → 비밀번호
-  인증이면 id/pwd 입력(볼트에 비밀번호가 있으면 생략) → NCD 모양 트리에서 대상 폴더 선택.
+- 파일 목록에서 **`Alt-N`** 을 누르면 **네트워크 창**이 열립니다 — 화면이 넓으면(120칸
+  이상) **오른쪽**, 좁으면 **하단**에 붙는 패널이라 로컬 목록을 그대로 보면서 쓸 수
+  있습니다. 먼저 서버를 고르고(비밀번호 인증이면 id/pwd 입력 — 볼트에 비밀번호가 있으면
+  생략) 연결되면 창이 뜹니다. `Tab` 으로 로컬 목록과 네트워크 창 사이에서 키 포커스를
+  오가며(`Alt-N` 도 창으로 포커스를 준다), 창에는 NCD 모양의 원격 폴더 트리가 보입니다.
   서버에 드라이브/볼륨이 여러 개면(Windows `C:`, `D:` …, Unix 는 `/` 와 `/Volumes/*`,
   `/mnt/*`, `/media/*`) 로컬 NCD 처럼 각각이 최상위 행이 되고 `F3` 으로 다음 드라이브로
-  옵니다. 트리 안에서 `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제(`y/n` 확인), `F2` 다시 읽기,
-  `.` 숨김, `Tab` 으로 `Target:` 입력줄에 경로를 직접 입력할 수 있고 `Enter` 로 폴더를
-  고릅니다. 현재 기준 폴더·홈 폴더·드라이브 루트는 이름 변경·삭제할 수 없습니다.
-- **폴더**를 골랐을 때만 먼저 **비교**합니다. 파일만 골랐으면 비교 없이 바로 올라가고(원격에
-  같은 이름이 있으면 충돌 창), 비교 중 `Esc` 를 누르면 그 비교를 취소합니다. 고른 파일 중
-  읽을 수 없게 된 항목은 조용히 빠지지 않고 이름과 이유를 실패로 보고하며, 몇 개든 전부
-  스크롤 가능한 창에 보여 줍니다(하나도 못 읽으면 업로드 없이 그 창이 바로 뜹니다). 행마다 `=` 같음,
+  옵니다. 창 안에서 `F6` 이름 변경, `F7` 폴더 생성, `F8` 삭제(`y/n` 확인), `F2` 다시 읽기,
+  `.` 숨김, `Enter` 로 폴더 접기/펼치기, `t` 로 `Target:` 입력줄에 경로 직접 입력,
+  `Esc` 로 창 닫기(연결 해제)를 합니다. 현재 기준 폴더·홈 폴더·드라이브 루트는 이름 변경·
+  삭제할 수 없습니다.
+- **복사는 `Ctrl-C`** 로 시작합니다. 네트워크 창이 없으면 평소대로 로컬 복사이고,
+  네트워크 창이 열려 있으면 로컬 선택을 **서버로** 복사합니다 — 창 제목이
+  `Target folder — <서버>` 로 바뀌며 원격 트리에서 목적지 폴더를 골라 `Enter` 를 누르면
+  됩니다(`Esc` 는 목적지 고르기만 취소). **폴더**를 골랐을 때만 먼저 **비교**합니다.
+  파일만 골랐으면 비교 없이 바로 올라가고(원격에 같은 이름이 있으면 충돌 창), 비교 중
+  `Esc` 를 누르면 그 비교를 취소합니다. 고른 파일 중 읽을 수 없게 된 항목은 조용히 빠지지
+  않고 이름과 이유를 실패로 보고하며, 몇 개든 전부 스크롤 가능한 창에 보여 줍니다(하나도
+  못 읽으면 업로드 없이 그 창이 바로 뜹니다). 행마다 `=` 같음,
   `+` 로컬만, `L` 로컬이 새로움,
   `≠` 크기 다름, `-` 원격만, `R` 원격이 새로움, `!` 종류 다름. `c` 는 변경된 파일만,
   `a` 는 모든 로컬 파일을 올리고 `Esc` 는 돌아갑니다. 폴더 하나만 골랐으면 그 폴더를
