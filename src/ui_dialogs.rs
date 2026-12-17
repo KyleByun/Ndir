@@ -1748,6 +1748,89 @@ fn side_popup_rect(area: Rect, w: u16, h: u16, on_right: bool) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// 파일 고르기 창이 들어갈 만한 최소 폭(이보다 좁으면 더 넓은 쪽을 고른다).
+const MIN_PICK_W: u16 = 20;
+
+/// 지금 커서가 있는 목록 칸의 화면 영역(고르기 창이 그 칸을 가리지 않게 배치하려고 쓴다).
+///
+/// `draw_list` 와 같은 열 계산을 쓴다 — `app.hits.list`·`col_w`·`cols`·`rows` 는 목록을
+/// 그릴 때 남은 값이다. 목록을 아직 그리지 않았으면 None.
+fn source_cell_rect(app: &App) -> Option<Rect> {
+    let list = app.hits.list;
+    let cols = app.cols().max(1);
+    let col_w = app.hits.col_w;
+    if list.width == 0 || list.height == 0 || col_w == 0 {
+        return None;
+    }
+    let rows = app.rows().max(1);
+    let cap = rows * cols;
+    let start = (app.sel / cap) * cap;
+    let k = app.sel.saturating_sub(start);
+    let col = k / rows;
+    if col >= cols {
+        return None;
+    }
+    let x = list.x + col as u16 * col_w;
+    let w = if col + 1 >= cols {
+        (list.x + list.width).saturating_sub(x)
+    } else {
+        col_w.saturating_sub(1)
+    };
+    if w == 0 {
+        return None;
+    }
+    Some(Rect::new(x, list.y + (k % rows) as u16, w, 1))
+}
+
+/// 파일 고르기 창의 자리 — **원본 칸을 가리지 않는 쪽**에, 남는 폭에 맞춰 크기를 줄여 놓는다.
+///
+/// 원본 칸이 화면 왼쪽 절반에 있으면 오른쪽에(화면 가운데부터 원본 칸 오른쪽 끝 중 더 먼
+/// 곳에서 시작), 오른쪽 절반에 있으면 왼쪽에 둔다. 그쪽 폭이 `MIN_PICK_W` 보다 좁으면 원본
+/// 칸을 벗어난 다른 쪽 여유 공간을 쓰고, 둘 다 없으면 화면 가운데 팝업으로 물러난다.
+fn pick_popup_rect(app: &App, area: Rect, st: &crate::app::LocalFilePickState) -> Rect {
+    let want_w = ((area.width as usize * 45) / 100)
+        .max(24)
+        .min(area.width as usize) as u16;
+    let h = area.height.saturating_sub(2).max(8).min(area.height);
+    let Some(cell) = source_cell_rect(app) else {
+        return side_popup_rect(area, want_w, h, st.on_right);
+    };
+    let mid = area.x + area.width / 2;
+    let right_edge = area.x + area.width;
+    // 원본 칸의 오른쪽 여유(화면 가운데와 원본 칸 끝 중 더 먼 곳부터).
+    let right_x = mid.max(cell.x + cell.width);
+    let right_w = right_edge.saturating_sub(right_x);
+    // 원본 칸의 왼쪽 여유(화면 가운데와 원본 칸 앞 중 더 가까운 곳까지).
+    let left_w = cell.x.min(mid).saturating_sub(area.x);
+    let cell_on_left = cell.x + cell.width / 2 < mid;
+    let (use_right, avail) = if cell_on_left {
+        if right_w >= MIN_PICK_W {
+            (true, right_w)
+        } else if left_w > right_w {
+            (false, left_w)
+        } else {
+            (true, right_w)
+        }
+    } else if left_w >= MIN_PICK_W {
+        (false, left_w)
+    } else if right_w > left_w {
+        (true, right_w)
+    } else {
+        (false, left_w)
+    };
+    if avail < 2 {
+        return side_popup_rect(area, want_w, h, st.on_right);
+    }
+    let w = want_w.min(avail).max(2);
+    let x = if use_right {
+        right_edge.saturating_sub(w)
+    } else {
+        area.x
+    };
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
+}
+
 /// Alt-P(네트워크 창 닫힘) 파일 비교 — 고른 폴더의 파일에서 비교 대상을 고른다.
 ///
 /// 창은 **원본 파일의 반대쪽 절반**에 세로로 크게 띄운다(원본이 왼쪽 열에 있으면 오른쪽,
@@ -1758,11 +1841,7 @@ fn draw_local_file_pick(
     area: Rect,
     st: &mut crate::app::LocalFilePickState,
 ) {
-    let w = (area.width as usize * 45 / 100)
-        .max(44)
-        .min(area.width as usize) as u16;
-    let h = area.height.saturating_sub(2).max(8).min(area.height);
-    let rect = side_popup_rect(area, w, h, st.on_right);
+    let rect = pick_popup_rect(app, area, st);
     clear_padded(frame, app, rect);
     let title = format!(
         "Compare {} with — {}",
@@ -1787,7 +1866,10 @@ fn draw_local_file_pick(
     }
     let body_h = (inner.height as usize).saturating_sub(1).max(1);
     st.page = body_h;
-    st.clamp_sel();
+    // 그리면서 선택을 범위 안으로만 맞춘다 — clamp_sel 은 글자 점프 상태까지 지우므로
+    // 여기서는 직접 자른다(같은 글자 반복 점프가 프레임마다 끊기지 않게).
+    let visible_count = st.visible().len();
+    st.sel = st.sel.min(visible_count.saturating_sub(1));
     let visible = st.visible();
     // 선택이 화면 밖으로 나가지 않게 스크롤을 맞춘다.
     let off = st.sel.saturating_sub(body_h.saturating_sub(1));
@@ -4648,13 +4730,16 @@ mod c26_ui_tests {
         let dir = std::env::temp_dir().join(format!("ndir_pickpos_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.txt"), b"a").unwrap();
-        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        // 한 열(26행)을 넘기도록 파일을 넉넉히 만든다 — 2열일 때 오른쪽 열에 고를 항목이 있다.
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("f{i:02}.txt")), b"x").unwrap();
+        }
         let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.cfg.columns = 2;
         app.refresh();
         let make = |on_right: bool| crate::app::LocalFilePickState {
-            source_name: "a.txt".to_string(),
-            source_path: dir.join("a.txt"),
+            source_name: "f05.txt".to_string(),
+            source_path: dir.join("f05.txt"),
             items: vec![
                 ("b.txt".to_string(), dir.join("b.txt"), 1),
                 ("c.txt".to_string(), dir.join("c.txt"), 2048),
@@ -4667,15 +4752,24 @@ mod c26_ui_tests {
             last_jump: None,
         };
 
-        // 원본이 왼쪽 절반 → 창은 오른쪽 절반에.
+        // 원본 칸이 왼쪽 열(0열) → 창은 오른쪽 절반에. 목록 칸(원본)과 가로로 겹치지 않는다.
+        app.sel = 0; // 첫 열
         app.modal = Modal::LocalFilePick(make(true));
         let rows = draw_to_rows(&mut app, 120, 30);
+        let cell = super::source_cell_rect(&app).expect("원본 칸");
+        assert!(cell.x + cell.width <= 60, "원본은 왼쪽 절반: {cell:?}");
         let title_row = rows
             .iter()
-            .position(|r| r.contains("Compare a.txt with"))
+            .position(|r| r.contains("Compare f05.txt with"))
             .expect("제목 줄");
-        let col = rows[title_row].find("Compare a.txt with").unwrap();
+        let col = rows[title_row].find("Compare f05.txt with").unwrap();
         assert!(col >= 60, "오른쪽 절반에서 시작해야 한다: col={col}");
+        assert!(
+            col as u16 >= cell.x + cell.width,
+            "원본 칸(x={}..{})을 덮지 않는다: 창 x={col}",
+            cell.x,
+            cell.x + cell.width
+        );
         assert!(title_row <= 3, "위쪽에서 시작(세로로 큼): y={title_row}");
         let footer_row = rows
             .iter()
@@ -4692,22 +4786,58 @@ mod c26_ui_tests {
             "파일과 크기: {text}"
         );
 
-        // 원본이 오른쪽 절반 → 창은 왼쪽 절반에.
+        // 원본 칸이 오른쪽 열(1열) → 창은 왼쪽 절반에, 원본 칸을 덮지 않는다.
+        app.sel = app.rows().max(1); // 두 번째 열의 첫 행
         app.modal = Modal::LocalFilePick(make(false));
         let rows = draw_to_rows(&mut app, 120, 30);
+        let cell = super::source_cell_rect(&app).expect("원본 칸");
+        assert!(cell.x >= 60, "원본은 오른쪽 절반: {cell:?}");
         let title_row = rows
             .iter()
-            .position(|r| r.contains("Compare a.txt with"))
+            .position(|r| r.contains("Compare f05.txt with"))
             .expect("제목 줄");
-        let col = rows[title_row].find("Compare a.txt with").unwrap();
+        let col = rows[title_row].find("Compare f05.txt with").unwrap();
         assert!(col < 60, "왼쪽 절반에서 시작해야 한다: col={col}");
+        let picker = super::pick_popup_rect(
+            &app,
+            ratatui::layout::Rect::new(0, 0, 120, 30),
+            &make(false),
+        );
+        assert!(
+            picker.x + picker.width <= cell.x,
+            "원본 칸(x={})을 덮지 않는다: 창 {:?}",
+            cell.x,
+            picker
+        );
 
-        // 좁은 화면(60열)에서도 창이 화면을 넘지 않고 파일 이름·크기가 다 보인다.
-        app.modal = Modal::LocalFilePick(make(true));
-        let rows = draw_to_rows(&mut app, 60, 20);
-        let text = rows.join("\n");
-        assert!(text.contains("b.txt"), "파일 이름: {text}");
-        assert!(text.contains("2.0K"), "크기 칸(잘리지 않음): {text}");
+        // 좁은 화면(60열, 2열)에서도: 원본 칸과 창이 겹치지 않고, 파일 이름·크기가 다 보인다.
+        for width in [60u16, 80] {
+            for sel_col in [0usize, 1] {
+                app.sel = sel_col * app.rows().max(1);
+                app.modal = Modal::LocalFilePick(make(sel_col == 0));
+                let rows = draw_to_rows(&mut app, width, 20);
+                let cell = super::source_cell_rect(&app).expect("원본 칸");
+                let picker = super::pick_popup_rect(
+                    &app,
+                    ratatui::layout::Rect::new(0, 0, width, 20),
+                    &make(sel_col == 0),
+                );
+                let overlap = picker.x < cell.x + cell.width && cell.x < picker.x + picker.width;
+                assert!(
+                    !overlap,
+                    "{width}열 열{sel_col}: 창 {picker:?} 이 원본 칸 {cell:?} 을 가린다"
+                );
+                assert!(
+                    picker.x + picker.width <= width,
+                    "{width}열: 창이 화면을 넘는다 {picker:?}"
+                );
+                let text = rows.join("\n");
+                assert!(
+                    text.contains("b.txt") && text.contains("2.0K"),
+                    "{width}열 열{sel_col}: 파일 이름·크기: {text}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

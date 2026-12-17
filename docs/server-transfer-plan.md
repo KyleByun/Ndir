@@ -733,3 +733,12 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   점프·같은 글자 다음 파일·대소문자·`.` 토글·숨김 설정 반영),
   `file_pick_can_show_hidden_files_in_a_hidden_only_folder`(숨김 파일만 있는 폴더에서 `.` 로
   보이게 해 비교).
+
+## 41. C31 리뷰 수정 — 고르기 창 자리·크기와 글자 점프 초기화 (2026-12-17)
+
+| # | 지적 | 수정 |
+| --- | --- | --- |
+| 1 | 좁은 화면에서 파일 선택 창이 원본 파일이 있는 열을 가림(최소 44열 강제) | `ui_dialogs::source_cell_rect` 로 **원본 칸의 실제 화면 영역**(`hits.list`·`col_w`·`cols`·`rows`·`sel` 로 `draw_list` 와 같은 열 계산)을 구하고, `pick_popup_rect` 가 그 칸을 **벗어난 쪽**(원본이 왼쪽 절반이면 화면 가운데 또는 원본 칸 오른쪽 끝 중 더 먼 곳에서 오른쪽 끝까지, 아니면 원본 칸 왼쪽 끝 안에서 왼쪽 끝까지)에 자리를 잡는다. 원하는 폭(화면 45%, 최소 24)은 남는 폭에 맞춰 줄이고(`MIN_PICK_W = 20` 보다 좁으면 더 넓은 쪽을 고름), 양쪽 다 없으면 기존 가운데 팝업으로 물러난다. 60·80열 × 2열에서 원본 칸과 창이 가로로 겹치지 않음을 렌더 시험으로 확인 |
+| 2 | 커서 이동 뒤 같은 첫 글자를 누르면 이전 점프 위치 기준으로 이동 | `LocalFilePickState::move_sel`·`clamp_sel`·`toggle_hidden` 이 `last_jump = None`, Home/End/PageUp/PageDown 은 새 `set_sel` 로 선택을 옮기며 초기화(메인 목록과 같은 규칙). `draw_local_file_pick` 은 그리면서 `last_jump` 를 지우지 않게 범위만 직접 자른다 |
+
+- 테스트: `file_pick_window_opens_on_the_opposite_side_and_is_tall`(120열 좌/우, 60·80열 × 왼/오른 열에서 `pick_popup_rect` 와 `source_cell_rect` 가 겹치지 않음, 파일 이름·크기 보임), `file_pick_lists_in_name_order_and_jumps_by_letter`(방향키로 이동한 뒤 `a` 를 누르면 예전 점프 다음이 아니라 지금 위치부터 찾아 alpha.txt 로 감).

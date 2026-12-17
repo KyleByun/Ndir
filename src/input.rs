@@ -1280,10 +1280,10 @@ impl App {
             KeyCode::Esc => return None,
             KeyCode::Up => st.move_sel(-1),
             KeyCode::Down => st.move_sel(1),
-            KeyCode::Home => st.sel = 0,
-            KeyCode::End => st.sel = last,
-            KeyCode::PageUp => st.sel = st.sel.saturating_sub(page),
-            KeyCode::PageDown => st.sel = (st.sel + page).min(last),
+            KeyCode::Home => st.set_sel(0),
+            KeyCode::End => st.set_sel(last),
+            KeyCode::PageUp => st.set_sel(st.sel.saturating_sub(page)),
+            KeyCode::PageDown => st.set_sel((st.sel + page).min(last)),
             // `.` 숨김 파일 보기 토글(메인 목록과 같은 규칙).
             KeyCode::Char('.') => st.toggle_hidden(),
             KeyCode::Enter => {

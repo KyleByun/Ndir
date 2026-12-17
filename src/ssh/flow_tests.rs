@@ -3974,6 +3974,30 @@ fn file_pick_lists_in_name_order_and_jumps_by_letter() {
     );
     assert_eq!(sel_name(&app), "alpha.txt", "대문자도 같은 글자로 점프");
 
+    // 커서를 방향키로 옮기면 연속 점프가 끊긴다 — 가운데 파일에서 `a` 를 누르면
+    // 이전 점프 위치(alpha)의 다음이 아니라 지금 위치부터 찾아 alpha 로 간다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(sel_name(&app), "middle.txt", "방향키로 이동");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('a'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(
+        sel_name(&app),
+        "alpha.txt",
+        "이동 뒤 첫 `a` 는 지금 위치에서 찾는다(예전 점프 다음이 아니라)"
+    );
+
     // `.` — 숨김 파일 숨기기/보이기.
     press(
         &mut app,

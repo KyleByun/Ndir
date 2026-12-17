@@ -347,10 +347,17 @@ impl LocalFilePickState {
             .collect()
     }
 
-    /// 선택을 보이는 항목 범위 안으로 맞춘다.
+    /// 선택을 보이는 항목 범위 안으로 맞춘다(연속 글자 점프는 끊는다).
     pub fn clamp_sel(&mut self) {
         let n = self.visible().len();
         self.sel = self.sel.min(n.saturating_sub(1));
+        self.last_jump = None;
+    }
+
+    /// 커서를 그 위치로 옮긴다(연속 글자 점프는 끊는다 — 메인 목록과 같은 규칙).
+    pub fn set_sel(&mut self, sel: usize) {
+        self.sel = sel;
+        self.last_jump = None;
     }
 
     /// 위/아래 이동(끝에서 반대 끝으로 돈다).
@@ -358,10 +365,12 @@ impl LocalFilePickState {
         let n = self.visible().len();
         if n == 0 {
             self.sel = 0;
+            self.last_jump = None;
             return;
         }
         let next = self.sel as i32 + delta;
         self.sel = next.rem_euclid(n as i32) as usize;
+        self.last_jump = None;
     }
 
     /// 숨김 표시를 뒤집고 선택을 범위 안으로 맞춘다.
