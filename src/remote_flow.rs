@@ -1426,10 +1426,10 @@ impl App {
         });
     }
 
-    /// Ctrl-D / Del / F8 — 삭제 확인(y/n)을 연다.
+    /// Ctrl-D / Del / F8 — 삭제 확인 팝업(`Modal::Confirm`)을 연다.
     ///
     /// 로컬 목록과 같은 규칙 — 표시한 항목이 있으면 표시한 것이 대상이고(커서 항목이 아니다),
-    /// 없으면 커서 항목 하나다.
+    /// 없으면 커서 항목 하나다. 다른 확인창과 같은 팝업 박스로 보여 주고 Enter/y 로 확인한다.
     pub fn remote_begin_delete(&mut self, st: &mut RemotePaneState) {
         let names = st.copy_names();
         if names.is_empty() {
@@ -1442,15 +1442,22 @@ impl App {
             return;
         }
         paths.sort();
-        st.confirm = Some(paths);
+        let message = remote_delete_confirm_message(&paths);
+        self.modal = Modal::Confirm(ConfirmState {
+            title: "Confirm delete".to_string(),
+            message,
+            action: ConfirmAction::RemoteDelete { paths },
+        });
     }
 
     /// 삭제 확인(y) — 대상들을 차례로 서버로 보낸다(한 항목이 끝나면 다음 항목).
-    pub fn remote_delete_confirmed(&mut self, st: &mut RemotePaneState) {
-        let paths = st.confirm.take().unwrap_or_default();
+    pub fn remote_delete_confirmed(&mut self, paths: Vec<String>) {
         if paths.is_empty() {
             return;
         }
+        let Some(st) = self.net.as_mut() else {
+            return;
+        };
         if self.remote.is_none() {
             st.status = "Not connected".to_string();
             return;
@@ -1570,6 +1577,23 @@ pub fn net_upload_confirm_message(
             existing.join(", ")
         ));
     }
+    msg
+}
+
+/// 원격 삭제 확인창 문구 — 지울 서버 경로 목록(최대 8개 + 나머지 수)을 보여 준다.
+pub fn remote_delete_confirm_message(paths: &[String]) -> String {
+    let mut msg = format!("Delete {} item(s) on the server?", paths.len());
+    msg.push_str("\n\n");
+    const MAX_SHOWN: usize = 8;
+    for p in paths.iter().take(MAX_SHOWN) {
+        msg.push_str("  ");
+        msg.push_str(p);
+        msg.push('\n');
+    }
+    if paths.len() > MAX_SHOWN {
+        msg.push_str("  ...\n");
+    }
+    msg.push_str("\nThis cannot be undone. Directories are removed with all contents.");
     msg
 }
 

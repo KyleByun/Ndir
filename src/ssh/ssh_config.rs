@@ -201,7 +201,12 @@ Host *
         assert_eq!(list[0].hostname.as_deref(), Some("192.168.0.10"));
         assert_eq!(list[0].user.as_deref(), Some("kyle"));
         assert_eq!(list[0].port, Some(2222));
-        assert!(list[0].key_file().unwrap().ends_with("/.ssh/id_ed25519"));
+        let expected_key = std::path::Path::new(".ssh").join("id_ed25519");
+        assert!(
+            std::path::Path::new(&list[0].key_file().unwrap()).ends_with(&expected_key),
+            "기본 키 경로는 OS 구분자 형식을 따른다: {:?}",
+            list[0].key_file()
+        );
         // 기본값 블록이 빈 필드를 채운다.
         assert_eq!(list[1].pattern, "github.com", "첫 패턴만 이름으로 쓴다");
         assert_eq!(list[1].user.as_deref(), Some("git"));

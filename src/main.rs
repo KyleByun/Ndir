@@ -111,24 +111,60 @@ fn pop_keyboard_flags(out: &mut impl io::Write) {
 
 /// 콘솔 키보드 이벤트(crossterm)는 modifier 단독 누름을 보내지 않으므로
 /// Windows 에서는 OS 에 지금 눌려 있는 modifier 상태를 직접 묻는다.
+/// 다른 창이 활성화돼 있으면 이 콘솔이 포커스를 받고 있을 때만 반영한다.
 #[cfg(windows)]
 mod win_mod {
     use crate::app::BarMod;
+    use std::ffi::c_void;
 
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindow(hwnd: *mut c_void, cmd: u32) -> *mut c_void;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
     }
 
     const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12;
+    /// GetWindow 명령 — 소유자 창(`GW_OWNER`).
+    const GW_OWNER: u32 = 4;
+
+    /// 지금 이 콘솔 창이 포그라운드인지 — 다른 앱에 포커스가 있으면 전역 키 상태를 쓰지 않는다.
+    fn console_focused() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let console = GetConsoleWindow();
+            if console.is_null() {
+                return false;
+            }
+            if fg == console {
+                return true;
+            }
+            // Windows Terminal 같은 conpty 호스트: 숨은 의사 콘솔 창의 소유자 창이
+            // 이 콘솔을 담은 터미널 창이다. 그 창이 앞에 있으면 포커스 상태다.
+            let owner = GetWindow(console, GW_OWNER);
+            !owner.is_null() && fg == owner
+        }
+    }
 
     fn down(vk: i32) -> bool {
         unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
     }
 
     pub fn held_modifier() -> BarMod {
+        // 포커스가 없으면 OS 전역 키 상태를 반영하지 않는다.
+        if !console_focused() {
+            return BarMod::Plain;
+        }
         if down(VK_CONTROL) {
             BarMod::Ctrl
         } else if down(VK_SHIFT) {
@@ -362,12 +398,22 @@ fn make_executable(_path: &std::path::Path) -> io::Result<()> {
 
 /// 경로 비교용 정규화. Windows 는 대소문자·구분자·끝 슬래시를 무시한다.
 fn path_key(p: &std::path::Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let s = s.trim_end_matches('/').to_string();
+    let s = p.to_string_lossy().to_string();
     if cfg!(windows) {
+        // Windows 는 `/` 와 `\` 를 모두 받고 대소문자를 구분하지 않는다.
+        // 비교용 키는 시스템 구분자(`\`)로 통일하고 소문자로 맞춘다.
+        let mut s = s.replace('/', "\\");
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
         s.to_lowercase()
     } else {
-        s
+        let s = s.trim_end_matches('/');
+        if s.is_empty() {
+            "/".to_string()
+        } else {
+            s.to_string()
+        }
     }
 }
 
@@ -718,16 +764,25 @@ mod install_tests {
 
     #[test]
     fn path_key_ignores_trailing_separators() {
-        assert_eq!(
-            path_key(std::path::Path::new("/home/a/bin/")),
-            "/home/a/bin"
-        );
-        assert_eq!(path_key(std::path::Path::new("/home/a/bin")), "/home/a/bin");
-        // 백슬래시는 슬래시로 정규화된다(윈도우 경로를 리눅스에서도 비교 가능).
-        assert_eq!(
-            path_key(std::path::Path::new("C:\\Users\\a\\bin")),
-            "C:/Users/a/bin"
-        );
+        if cfg!(windows) {
+            // Windows 는 시스템 구분자(`\`)로 통일하고 소문자로 비교한다.
+            assert_eq!(
+                path_key(std::path::Path::new("C:\\Users\\a\\bin\\")),
+                "c:\\users\\a\\bin"
+            );
+            assert_eq!(
+                path_key(std::path::Path::new("C:/Users/a/bin")),
+                "c:\\users\\a\\bin",
+                "슬래시로 적힌 경로도 같은 키가 된다"
+            );
+        } else {
+            assert_eq!(
+                path_key(std::path::Path::new("/home/a/bin/")),
+                "/home/a/bin"
+            );
+            assert_eq!(path_key(std::path::Path::new("/home/a/bin")), "/home/a/bin");
+            assert_eq!(path_key(std::path::Path::new("/")), "/", "루트는 그대로");
+        }
     }
 
     #[test]

@@ -545,27 +545,21 @@ mod tests {
     fn multi_drive_hidden_toggle_keeps_the_open_chain() {
         let base = std::env::temp_dir().join(format!("ndir_chain2_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("a/b")).unwrap();
+        fs::create_dir_all(base.join("a").join("b")).unwrap();
         let drives = vec![PathBuf::from("/"), base.clone()];
-        let mut st = McdState::with_drives(&base.join("a/b"), drives, true);
-        let before: Vec<String> = st
-            .visible()
-            .iter()
-            .map(|r| r.path.display().to_string())
-            .collect();
+        let mut st = McdState::with_drives(&base.join("a").join("b"), drives, true);
+        // 경로 끝은 OS 구분자 형식을 따른다(Windows `a\b`).
+        let chain_end = Path::new("a").join("b");
         assert!(
-            before.iter().any(|p| p.ends_with("a/b")),
-            "처음부터 펼쳐져야: {before:?}"
+            st.visible().iter().any(|r| r.path.ends_with(&chain_end)),
+            "처음부터 펼쳐져야: {:?}",
+            st.visible().iter().map(|r| &r.path).collect::<Vec<_>>()
         );
         st.set_show_hidden(false);
-        let after: Vec<String> = st
-            .visible()
-            .iter()
-            .map(|r| r.path.display().to_string())
-            .collect();
         assert!(
-            after.iter().any(|p| p.ends_with("a/b")),
-            "토글 뒤에도 펼쳐져야: {after:?}"
+            st.visible().iter().any(|r| r.path.ends_with(&chain_end)),
+            "토글 뒤에도 펼쳐져야: {:?}",
+            st.visible().iter().map(|r| &r.path).collect::<Vec<_>>()
         );
         let _ = fs::remove_dir_all(&base);
     }
@@ -599,17 +593,16 @@ mod tests {
     fn hidden_toggle_keeps_the_open_chain() {
         let base = std::env::temp_dir().join(format!("ndir_chain_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("a/b")).unwrap();
-        let mut st = McdState::with_drives(&base.join("a/b"), vec![PathBuf::from("/")], true);
+        fs::create_dir_all(base.join("a").join("b")).unwrap();
+        let mut st =
+            McdState::with_drives(&base.join("a").join("b"), vec![PathBuf::from("/")], true);
         st.set_show_hidden(false);
-        let paths: Vec<String> = st
-            .visible()
-            .iter()
-            .map(|r| r.path.display().to_string())
-            .collect();
+        // 경로 끝은 OS 구분자 형식을 따른다(Windows `a\b`).
+        let chain_end = Path::new("a").join("b");
         assert!(
-            paths.iter().any(|p| p.ends_with("a/b")),
-            "cwd 까지 펼쳐진 채로 보여야 한다: {paths:?}"
+            st.visible().iter().any(|r| r.path.ends_with(&chain_end)),
+            "cwd 까지 펼쳐진 채로 보여야 한다: {:?}",
+            st.visible().iter().map(|r| &r.path).collect::<Vec<_>>()
         );
         let _ = fs::remove_dir_all(&base);
     }
@@ -838,7 +831,13 @@ mod tests {
             rows[0].label.is_none(),
             "드라이브 목록이 없으면 이름표도 없다"
         );
-        assert_eq!(st.root, PathBuf::from("/"));
+        // 루트는 시스템 형식을 따른다 — Windows 는 현재 드라이브(`C:\`), Unix 는 `/`.
+        let expected_root = if cfg!(windows) {
+            cwd.ancestors().last().unwrap().to_path_buf()
+        } else {
+            PathBuf::from("/")
+        };
+        assert_eq!(st.root, expected_root);
     }
 
     #[test]

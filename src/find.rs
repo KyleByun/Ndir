@@ -402,7 +402,11 @@ mod tests {
             FindResultsState::start(dir.clone(), "*.log".to_string(), String::new(), false);
         let hits = collect(&mut st);
         assert_eq!(hits.len(), 1);
-        assert_eq!(st.line_text(0), "sub/x.log");
+        let expected = std::path::Path::new("sub")
+            .join("x.log")
+            .display()
+            .to_string();
+        assert_eq!(st.line_text(0), expected, "OS 경로 구분자로 표시한다");
         let _ = fs::remove_dir_all(&dir);
     }
 }

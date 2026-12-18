@@ -4128,40 +4128,25 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
             let label = crate::remote_flow::prompt_title(prompt);
             (format!(" {} : {}", label, text), input_field_style(app))
         }
-        None => match &st.confirm {
-            Some(paths) if !paths.is_empty() => {
-                let label = if paths.len() == 1 {
-                    format!(" Delete {} … (y/n)", paths[0])
-                } else {
-                    format!(
-                        " Delete {} items ({}, …) … (y/n)",
-                        paths.len(),
-                        crate::ssh::remote_name(&paths[0])
-                    )
-                };
-                (label, Style::default().fg(Color::LightRed))
-            }
-            Some(_) => (String::new(), Style::default().fg(Color::Gray)),
-            None => {
-                let text = if st.busy {
-                    if st.status.is_empty() {
-                        " Loading…".to_string()
-                    } else {
-                        format!(" {}", st.status)
-                    }
-                } else if st.status.is_empty() {
-                    if focused {
-                        " Tab: local  Ctrl-C: copy  Ctrl-M: move  Alt-P: compare  Esc: close"
-                            .to_string()
-                    } else {
-                        " Tab: network  Ctrl-C: copy  Ctrl-M: move  Alt-P: compare".to_string()
-                    }
+        None => {
+            let text = if st.busy {
+                if st.status.is_empty() {
+                    " Loading…".to_string()
                 } else {
                     format!(" {}", st.status)
-                };
-                (text, Style::default().fg(Color::Gray))
-            }
-        },
+                }
+            } else if st.status.is_empty() {
+                if focused {
+                    " Tab: local  Ctrl-C: copy  Ctrl-M: move  Alt-P: compare  Esc: close"
+                        .to_string()
+                } else {
+                    " Tab: network  Ctrl-C: copy  Ctrl-M: move  Alt-P: compare".to_string()
+                }
+            } else {
+                format!(" {}", st.status)
+            };
+            (text, Style::default().fg(Color::Gray))
+        }
     };
     frame.render_widget(
         Paragraph::new(Span::styled(

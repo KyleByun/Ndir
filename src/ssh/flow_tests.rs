@@ -1978,17 +1978,27 @@ fn remote_pane_renames_and_deletes_with_ctrl_keys() {
     wait_for(&mut app, |_| sshd.dir.join("b.txt").is_file(), "rename");
     wait_for(&mut app, net_ready, "rename refresh");
 
-    // Ctrl-D → 삭제 확인(y/n) → y.
+    // Ctrl-D → 삭제 확인 팝업(Modal::Confirm) → y.
     select_remote(&mut app, "b.txt");
     press(
         &mut app,
         crossterm::event::KeyCode::Char('d'),
         crossterm::event::KeyModifiers::CONTROL,
     );
-    assert!(
-        app.net.as_ref().unwrap().confirm.is_some(),
-        "Ctrl-D 는 삭제 확인을 띄운다"
-    );
+    match &app.modal {
+        Modal::Confirm(st) => {
+            assert!(
+                matches!(st.action, crate::app::ConfirmAction::RemoteDelete { .. }),
+                "Ctrl-D 는 같은 모양의 삭제 확인 팝업을 띄운다"
+            );
+            assert!(
+                st.message.contains("b.txt"),
+                "대상이 보인다: {}",
+                st.message
+            );
+        }
+        other => panic!("삭제 확인 팝업이어야 한다: {}", modal_name(other)),
+    }
     press(
         &mut app,
         crossterm::event::KeyCode::Char('y'),
@@ -2359,13 +2369,13 @@ fn remote_pane_deletes_marked_items_not_the_cursor_item() {
         crossterm::event::KeyCode::Char('d'),
         crossterm::event::KeyModifiers::CONTROL,
     );
-    let confirm = app
-        .net
-        .as_ref()
-        .unwrap()
-        .confirm
-        .clone()
-        .expect("삭제 확인 창");
+    let confirm = match &app.modal {
+        Modal::Confirm(st) => match &st.action {
+            crate::app::ConfirmAction::RemoteDelete { paths } => paths.clone(),
+            _ => panic!("삭제 확인 팝업이어야 한다"),
+        },
+        other => panic!("삭제 확인 팝업이어야 한다: {}", modal_name(other)),
+    };
     assert_eq!(confirm.len(), 2, "표시한 두 항목만 대상: {confirm:?}");
     assert!(confirm.iter().all(|p| !p.ends_with("/c.txt")));
 
@@ -4086,7 +4096,9 @@ fn file_pick_lists_in_name_order_and_jumps_by_letter() {
 /// 숨김 파일만 있는 폴더에서도 `.` 로 숨김 파일을 보이게 해 고를 수 있다.
 #[test]
 fn file_pick_can_show_hidden_files_in_a_hidden_only_folder() {
-    let local = std::env::temp_dir().join(format!("ndir_pickhidden_{}", std::process::id()));
+    // app::tests::folder_picker_toggles_hidden... 와 같은 폴더 이름을 쓰면 병렬 실행에서 섞인다.
+    let local =
+        std::env::temp_dir().join(format!("ndir_pickhidden_filepick_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&local);
     std::fs::create_dir_all(local.join("hid")).unwrap();
     std::fs::write(local.join("source.txt"), b"s").unwrap();
@@ -4440,5 +4452,64 @@ fn net_upload_confirm_ui_without_a_server() {
     );
     assert!(app.task.is_some(), "Enter(yes) 후 업로드 작업이 시작된다");
     wait_for(&mut app, |a| a.task.is_none(), "failed upload finish");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 원격 삭제 확인은 하단 붉은 글씨가 아니라 다른 확인창과 같은 팝업 박스(Modal::Confirm)로 뜬다.
+#[test]
+fn remote_delete_confirmation_uses_the_shared_confirm_popup() {
+    use crate::remote_ui::RemotePaneState;
+    let dir = std::env::temp_dir().join(format!("ndir_rmconfirm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::new(Config::default(), Some(dir.clone()));
+    app.refresh();
+    let mut pane = RemotePaneState::new("nas", "/home/u", "/home/u", &[]);
+    pane.busy = false;
+    for name in ["a.txt", "b.txt"] {
+        pane.entries.push(crate::ssh::sftp::RemoteEntry {
+            name: name.to_string(),
+            is_dir: false,
+            is_symlink: false,
+            size: 1,
+            mtime: None,
+        });
+    }
+    app.net = Some(pane);
+    app.net_focus = true;
+    select_remote(&mut app, "a.txt");
+    // 표시한 항목이 있으면 그것들을 대상으로 한다(b.txt 표시).
+    if let Some(pane) = app.net.as_mut() {
+        pane.marked.insert("b.txt".to_string());
+    }
+
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('d'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    match &app.modal {
+        Modal::Confirm(st) => {
+            assert!(matches!(
+                st.action,
+                crate::app::ConfirmAction::RemoteDelete { .. }
+            ));
+            assert!(st.title.contains("Confirm delete"), "{}", st.title);
+            assert!(
+                st.message.contains("/home/u/b.txt"),
+                "지울 항목이 보인다: {}",
+                st.message
+            );
+        }
+        other => panic!("삭제 확인 팝업이어야 한다: {}", modal_name(other)),
+    }
+    // Esc = 취소 — 삭제를 시작하지 않고 창만 닫는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None));
+    assert!(!app.net.as_ref().unwrap().deleting);
     let _ = std::fs::remove_dir_all(&dir);
 }

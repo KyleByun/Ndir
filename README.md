@@ -440,7 +440,8 @@ Register a server once, then copy files or folders to it over SFTP.
   `%f`/`%F` on a remote file downloads it to a temp file, runs the command (e.g.
   `nano %f`) and uploads it back when the content changed — `Shift-D` opens the server's
   drive/volume list and `Shift-F` a server folder tree to move the pane, `Ctrl-R` renames,
-  `Ctrl-N`/`Ctrl-K` makes a folder, `Ctrl-D`/`Del` deletes (with a `y/n` question; marked items are deleted
+  `Ctrl-N`/`Ctrl-K` makes a folder, `Ctrl-D`/`Del` deletes (a `Confirm delete` popup like the
+  local dialogs: `Enter`/`y` yes, `Esc`/`n` no; marked items are deleted
   one after another, like the local list — the cursor item only when nothing is marked;
   until the queue finishes **all input is locked**, in both panes — keyboard, mouse clicks
   on the bars, and Ctrl-X quit — so no local input window opens and no copy/move between
@@ -1033,7 +1034,8 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   는 설정된 hotkey 실행 — 서버 창에서 `%f`/`%F` 를 쓰는 hotkey(예: `nano %f`)는 원격 파일을
   임시로 받아 명령을 돌리고 내용이 바뀌면 서버로 되올립니다 — `Shift-D` 서버 드라이브/볼륨
   목록, `Shift-F` 서버 폴더 트리 고르기, `Ctrl-R` 이름 변경, `Ctrl-N`/`Ctrl-K` 폴더 생성,
-  `Ctrl-D`/`Del` 삭제(`y/n` 확인 — 표시한 항목이 있으면 그것들을 차례로 지우고,
+  `Ctrl-D`/`Del` 삭제(`Confirm delete` 팝업 — 다른 확인창과 같은 박스에서 `Enter`/`y` 예,
+  `Esc`/`n` 아니오 — 표시한 항목이 있으면 그것들을 차례로 지우고,
   없을 때만 커서 항목; 큐가 끝날 때까지 **양쪽 창 입력이 모두 잠겨**(키보드·마우스 클릭·
   Ctrl-X 종료까지) 로컬 입력창이 열리지 않고 창 사이 복사·이동도 시작할 수 없으며, 실패한
   항목이 있으면 목록을 다시 읽은 뒤 `Delete failed` 창에 경로와 이유를 모두 보여 줌 — 열려

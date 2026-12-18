@@ -85,6 +85,8 @@ pub enum ConfirmAction {
     TrustHostKey { name: String, fingerprint: String },
     /// 원격 업로드·이동 확인 — Enter(yes)를 누르면 보관된 요청(`pending_net_upload`)을 시작한다.
     NetUpload,
+    /// 원격 창에서 고른 항목(서버 경로)을 지운다 — Enter(yes) 로 확인한다.
+    RemoteDelete { paths: Vec<String> },
     /// 바깥 화면에서 Esc — Enter 를 누르면 프로그램을 끝낸다.
     Quit,
 }
@@ -2002,10 +2004,13 @@ mod tests {
     fn expand_command_substitutes_variables() {
         let app = demo_app("expand");
         let cwd = app.cwd.display().to_string();
-        let file = format!("{cwd}/a.txt");
+        let file_path = app.cwd.join("a.txt");
+        let file = file_path.display().to_string();
+        let quoted_file = crate::fsutil::quote_arg(&file_path);
+        let quoted_cwd = crate::fsutil::quote_arg(&app.cwd);
         let out = app.expand_command("nano %F");
-        assert_eq!(out, format!("nano '{}'", file));
-        assert_eq!(app.expand_command("cd %D"), format!("cd '{}'", cwd));
+        assert_eq!(out, format!("nano {quoted_file}"));
+        assert_eq!(app.expand_command("cd %D"), format!("cd {quoted_cwd}"));
         assert_eq!(app.expand_command("echo %f"), format!("echo {}", file));
         assert_eq!(app.expand_command("echo %d"), format!("echo {}", cwd));
         let _ = std::fs::remove_dir_all(&app.cwd);
@@ -2673,7 +2678,9 @@ mod tests {
     fn picker_enter_uses_tree_selection_until_target_is_focused() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = demo_app("pickerenter");
-        let sub = std::fs::canonicalize(&app.cwd).unwrap().join("sub");
+        // 트리 항목은 cwd 에서 바로 만든 경로다 — 시스템 경로 형식을 그대로 쓴다
+        // (Windows 의 canonicalize `\\?\` 접두사가 붙지 않게).
+        let sub = app.cwd.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         open_picker(&mut app);
         // 트리에서 cwd 를 펼치고 첫 폴더(sub)로 이동한다.
@@ -2808,7 +2815,7 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut app = demo_app("qcdpick");
         app.cfg.qcd = vec![None; 10];
-        let sub = std::fs::canonicalize(&app.cwd).unwrap().join("sub");
+        let sub = app.cwd.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
         // 빈 칸에서 Enter → NCD 선택 모드가 열린다.

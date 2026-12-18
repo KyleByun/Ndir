@@ -484,20 +484,18 @@ fn draw_path_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     let t = &app.cfg.theme;
     let bg = color(t.path_bg);
     let style = Style::default().bg(bg).fg(color(t.path_fg));
-    let mut path = fsutil::short_path(&app.cwd);
-    if !path.ends_with('/') && !path.ends_with('\\') {
-        path.push('/');
-    }
-    // 경로 뒤에 3칸을 띄고, 커서가 있는 항목의 이름(파일/디렉터리)을 보여 준다.
+    // 경로 뒤에 `/*` 나 끝 구분자는 붙이지 않는다 — 경로만 보여 주고 3칸 띄어
+    // 커서가 있는 항목의 이름(파일/디렉터리)을 보여 준다.
+    let path = fsutil::short_path(&app.cwd);
     let cursor_name = app
         .current_entry()
         .map(|e| e.name.clone())
         .unwrap_or_default();
     let left = match app.filter.as_deref() {
         Some(f) if !f.is_empty() => {
-            format!(" Path {path}*  [filter: {f}]   {cursor_name} ")
+            format!(" Path {path}  [filter: {f}]   {cursor_name} ")
         }
-        _ => format!(" Path {path}*   {cursor_name} "),
+        _ => format!(" Path {path}   {cursor_name} "),
     };
     let root = drive_label(&app.cwd);
     let right = format!(" Volume [{root}] ");
@@ -987,7 +985,11 @@ mod tests {
         // 첫 줄은 `..`, 그 다음이 폴더, 그 다음이 파일.
         let text = line(&mut app);
         assert!(text.contains(".."), "커서 항목이 보인다: {text:?}");
-        assert!(text.contains("*   "), "경로와 이름 사이 3칸: {text:?}");
+        assert!(text.contains("   .."), "경로와 이름 사이 3칸: {text:?}");
+        assert!(
+            !text.contains("/*"),
+            "경로 뒤에 /* 를 붙이지 않는다: {text:?}"
+        );
         app.move_sel(1);
         let text = line(&mut app);
         assert!(text.contains("adir"), "폴더 이름: {text:?}");

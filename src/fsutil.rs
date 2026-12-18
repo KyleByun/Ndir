@@ -554,7 +554,8 @@ pub fn short_path(path: &Path) -> String {
             if rest.as_os_str().is_empty() {
                 return "~".to_string();
             }
-            return format!("~/{}", rest.display());
+            // 홈 아래 경로는 OS 구분자로 표시한다(Windows `~\foo`, Unix `~/foo`).
+            return format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display());
         }
     }
     path.display().to_string()

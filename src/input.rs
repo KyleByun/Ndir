@@ -1694,17 +1694,6 @@ impl App {
             self.net = Some(st);
             return;
         }
-        // 삭제 확인(y/n) — 표시한 항목이 있으면 그것들을 차례로 지운다.
-        if st.confirm.is_some() {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    self.remote_delete_confirmed(&mut st);
-                }
-                _ => st.confirm = None,
-            }
-            self.net = Some(st);
-            return;
-        }
         // 이름·경로 입력 중(F7 새 폴더 / F6 이름 변경 / Ctrl-T 새 파일 / `t` 경로 이동)
         if let Some(prompt) = st.prompt.clone() {
             let mut text = match &prompt {

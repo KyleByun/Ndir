@@ -381,6 +381,10 @@ impl App {
             ConfirmAction::NetUpload => {
                 self.start_pending_net_upload();
             }
+            ConfirmAction::RemoteDelete { paths } => {
+                self.modal = Modal::None;
+                self.remote_delete_confirmed(paths);
+            }
             ConfirmAction::Quit => {
                 self.cancel_work_for_quit();
                 self.should_quit = true;

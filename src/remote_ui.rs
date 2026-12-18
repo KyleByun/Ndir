@@ -941,8 +941,6 @@ pub struct RemotePaneState {
     pub prompt: Option<RemotePrompt>,
     /// 서버 창 영역의 내장 뷰어(F2/Ctrl-V — 임시로 받은 파일을 창 안에서 보여 준다).
     pub view: Option<crate::viewer::ViewState>,
-    /// 삭제 확인 중인 원격 경로들 — 표시한 항목이 있으면 그것들, 없으면 커서 항목.
-    pub confirm: Option<Vec<String>>,
     /// 삭제를 차례로 보내는 중인지(응답이 오면 다음 항목, 다 지우면 목록을 다시 읽는다).
     pub deleting: bool,
     /// 아직 서버로 보내지 않은 삭제 경로들(앞이 다음 차례).
@@ -984,7 +982,6 @@ impl RemotePaneState {
             status: String::new(),
             prompt: None,
             view: None,
-            confirm: None,
             deleting: false,
             delete_queue: Vec::new(),
             delete_current: None,

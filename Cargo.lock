@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "ndir"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "chrono",
