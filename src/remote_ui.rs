@@ -1707,6 +1707,8 @@ pub struct CompareState {
     pub top: usize,
     /// 목록에 보이는 줄 수(그릴 때 채운다 — PageUp/PageDown·스크롤 판정에 쓴다).
     pub page: usize,
+    /// 스페이스로 표시(선택)한 항목의 rel — 같은 파일도 복사할 수 있게 화살표를 띄운다.
+    pub marked: HashSet<String>,
 }
 
 impl CompareState {
@@ -1724,6 +1726,7 @@ impl CompareState {
             right_local: None,
             top: 0,
             page: 10,
+            marked: HashSet::new(),
         }
     }
 
@@ -1834,6 +1837,7 @@ impl CompareState {
             expanded: self.expanded.clone(),
             sel: self.sel,
             top: self.top,
+            marked: self.marked.clone(),
         }
     }
 
@@ -1843,6 +1847,7 @@ impl CompareState {
         self.expanded = ui.expanded.clone();
         self.sel = ui.sel;
         self.top = ui.top;
+        self.marked = ui.marked.clone();
         self.clamp_compare_sel();
     }
 
@@ -1862,6 +1867,7 @@ pub struct CompareUiState {
     pub expanded: HashSet<String>,
     pub sel: usize,
     pub top: usize,
+    pub marked: HashSet<String>,
 }
 
 /// 폴더 비교 화면에 보이는 한 줄 — 폴더를 접고 펼친 결과.

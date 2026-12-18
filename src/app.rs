@@ -312,6 +312,15 @@ pub enum ActionHit {
     Compare,
 }
 
+/// 비교 화면 가운데의 복사 화살표 클릭 영역 — 어느 줄의 어느 방향인지.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyArrowHit {
+    /// 그린 줄 위치(폴더 비교는 보이는 줄 순번, 파일 비교는 diff 행 번호).
+    pub row: usize,
+    /// true = `→`(오른쪽으로 복사), false = `←`(왼쪽으로 복사).
+    pub to_right: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Hits {
     pub list: Rect,
@@ -330,6 +339,8 @@ pub struct Hits {
     pub actions: Vec<(Rect, ActionHit)>,
     /// 메시지 창에서 클릭할 수 있는 링크 줄의 화면 영역.
     pub message_links: Vec<(Rect, String)>,
+    /// 비교 화면(폴더 비교·파일 비교) 가운데의 복사 화살표 클릭 영역.
+    pub copy_arrows: Vec<(Rect, CopyArrowHit)>,
 }
 
 pub struct QcdState {

@@ -871,3 +871,30 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   `folder_compare_arrow_copies_a_file_both_directions_after_confirm`,
   `file_compare_copies_lines_and_asks_to_save_on_esc`,
   `file_compare_asks_both_sides_in_order_when_both_changed`, 렌더 화살표 검증(폴더 비교·파일 비교).
+
+## 48. 비교 화면 가운데 3칸 띠(→ =/≠ ←), 마우스 클릭 복사, 폴더 비교 Space 선택, 확인창은 비교 창 위에 (2026-12-18)
+
+- **가운데 3칸 띠** (`ui_dialogs::compare_separator_spans`, `CMP_SEP_W = 7`):
+  `│ → │ =·≠ │ ← │` — 왼쪽 칸 `→`(오른쪽으로 복사), 가운데 `=`/`≠`(불확정은 `?`), 오른쪽 칸
+  `←`(왼쪽으로 복사). 폴더 비교·파일 비교 모두 `body_w = width - 7`, `left_w = body_w/2`,
+  `right_w = body_w - left_w`, 머리줄도 같은 띠(화살표는 회색, 가운데 빈칸).
+  - 파일 비교: 화살표는 다른 줄(`kind.is_diff()`)에만 — 왼쪽 줄이 있으면 `→`, 오른쪽 줄이 있으면
+    `←`. 같은 줄은 `=` 이고 화살표 없음.
+  - 폴더 비교: 화살표는 바뀐 줄(`state != Same` 또는 폴더 내용 변경) 또는 **Space 로 표시한 줄**
+    (`CompareState.marked`)에만. 같은 줄은 표시하면 화살표가 뜨고 `*` 표시(메인 목록과 같이
+    `theme.marked` 색 + 굵게).
+- **마우스 클릭** (`Hits.copy_arrows: Vec<(Rect, CopyArrowHit{row, to_right})>`, 그릴 때 채우고
+  `sep_arrow_rect` 로 칸 영역): `input::handle_mouse` 의 모달 처리에서 `Modal::Compare`/
+  `Modal::FileDiff` 일 때 좌클릭이 화살표 칸이면 `click_copy_arrow` — 그 줄로 커서를 옮기고
+  `compare_copy_selected`(폴더 비교) 또는 `DiffState::copy_row`(파일 비교)를 실행.
+- **폴더 비교 Space 선택** (`CompareState.marked: HashSet<String>`, `CompareUiState.marked` 에 포함):
+  `key_compare` 의 `Space` 가 파일 줄의 rel 을 토글. 표시한 줄은 같은 파일이어도 복사 가능
+  (`can_copy = state != Same || folder_has_changes || marked`). 표시 없는 같은 줄에서
+  Left/Right 를 누르면 `Same file — press Space to select it, then copy` 안내만 하고 복사하지 않는다.
+- **확인창은 비교 화면 위에**: `draw_modal` 의 `Modal::Confirm` 가지에서 `app.return_modal` 이
+  `Modal::Compare` 면 먼저 `draw_compare` 로 비교 화면을 그리고 그 위에 `draw_confirm` 을 그린다
+  (폴더 비교창이 닫히지 않는다). `pending_diff_save` 가 있으면 `draw_filediff` 도 뒤에 그린다
+  (파일 비교 저장 확인창도 차이 화면 위에).
+- 테스트: `compare_copy_confirm_is_drawn_over_the_folder_compare`,
+  `compare_copy_arrows_are_clickable_with_the_mouse`, `diff_save_confirm_is_drawn_over_the_file_compare`,
+  기존 렌더 테스트에 `│→│≠│←│` / `│ │=│ │` 검증 추가.

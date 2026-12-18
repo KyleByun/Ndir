@@ -1990,6 +1990,12 @@ impl App {
         st.sel = sel;
         let selected_row = visible.get(sel).map(|v| &st.result.rows[v.row]);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // 이 줄에 복사 화살표가 뜨는지 — 바뀐 줄이거나 스페이스로 표시한 줄만 복사한다.
+        let can_copy = selected_row.is_some_and(|row| {
+            row.state != crate::ssh::compare::CompareState::Same
+                || st.folder_has_changes(&row.rel)
+                || st.marked.contains(&row.rel)
+        });
         // 화살표 복사 — 파일 줄에서 → 는 오른쪽으로, ← 는 왼쪽으로(Alt+→/← 는 폴더 줄 포함).
         if alt && key.code == KeyCode::Right {
             if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Right) {
@@ -2029,12 +2035,30 @@ impl App {
                 st.hidden = !st.hidden;
                 st.clamp_compare_sel();
             }
+            // Space — 파일을 표시(선택)한다. 표시한 줄은 같은 파일이어도 복사 화살표가 뜬다.
+            KeyCode::Char(' ') => {
+                if let Some(v) = visible.get(sel) {
+                    let row = &st.result.rows[v.row];
+                    let is_dir = row.local.as_ref().is_some_and(|e| e.is_dir)
+                        || row.remote.as_ref().is_some_and(|e| e.is_dir);
+                    if !is_dir {
+                        let rel = row.rel.clone();
+                        if !st.marked.remove(&rel) {
+                            st.marked.insert(rel);
+                        }
+                    }
+                }
+            }
             // Left — 폴더면 펼친 것을 접고 아니면 부모로, 파일이면 왼쪽으로 복사(←).
             KeyCode::Left => {
                 let is_dir = visible
                     .get(sel)
                     .is_some_and(|v| v.has_children || selected_row_is_dir(selected_row));
                 if !is_dir {
+                    if !can_copy {
+                        self.status = "Same file — press Space to select it, then copy".to_string();
+                        return Some(Modal::Compare(st));
+                    }
                     if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Left) {
                         return None;
                     }
@@ -2060,6 +2084,10 @@ impl App {
                     .get(sel)
                     .is_some_and(|v| v.has_children || selected_row_is_dir(selected_row));
                 if !is_dir {
+                    if !can_copy {
+                        self.status = "Same file — press Space to select it, then copy".to_string();
+                        return Some(Modal::Compare(st));
+                    }
                     if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Right) {
                         return None;
                     }
@@ -2571,6 +2599,13 @@ impl App {
                     self.open_link(&url);
                 }
             }
+            // 비교 화면 가운데 복사 화살표 클릭 — 폴더 비교는 그 항목을, 파일 비교는 그 줄을
+            // 복사한다(커서도 그 줄로 옮긴다).
+            if ev.kind == MouseEventKind::Down(MouseButton::Left)
+                && matches!(self.modal, Modal::Compare(_) | Modal::FileDiff(_))
+            {
+                self.click_copy_arrow(ev.column, ev.row);
+            }
             return;
         }
         match ev.kind {
@@ -2585,6 +2620,45 @@ impl App {
                 self.mouse_left(ev);
             }
             _ => {}
+        }
+    }
+
+    /// 비교 화면 가운데 복사 화살표 클릭 — 그 줄로 커서를 옮기고 복사한다.
+    fn click_copy_arrow(&mut self, column: u16, row: u16) {
+        let Some(hit) = self
+            .hits
+            .copy_arrows
+            .iter()
+            .find(|(rect, _)| contains(*rect, column, row))
+            .map(|(_, h)| *h)
+        else {
+            return;
+        };
+        match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::Compare(mut st) => {
+                st.set_sel(hit.row);
+                let dir = if hit.to_right {
+                    crate::remote_flow::CompareCopyDir::Right
+                } else {
+                    crate::remote_flow::CompareCopyDir::Left
+                };
+                if !self.compare_copy_selected(&st, dir) {
+                    self.modal = Modal::Compare(st);
+                }
+            }
+            Modal::FileDiff(mut st) => {
+                let h = self.hits.diff_h.max(1) as usize;
+                st.set_sel(hit.row, h);
+                if st.copy_row(hit.to_right, h) {
+                    self.status = if hit.to_right {
+                        "Copied line to the right".to_string()
+                    } else {
+                        "Copied line to the left".to_string()
+                    };
+                }
+                self.modal = Modal::FileDiff(st);
+            }
+            other => self.modal = other,
         }
     }
 

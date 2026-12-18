@@ -216,6 +216,18 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             app.modal = Modal::Input(st);
         }
         Modal::Confirm(st) => {
+            // 폴더 비교에서 띄운 확인창은 그 비교 화면 위에 뜬다 — 비교창이 닫히지 않고
+            // 그대로 보이는 채로 확인창만 위에 올라온다. 파일 비교의 저장 확인도 마찬가지.
+            if let Some(mut back) = app.return_modal.take() {
+                if let Modal::Compare(cmp) = back.as_mut() {
+                    draw_compare(app, frame, area, cmp);
+                }
+                app.return_modal = Some(back);
+            }
+            if let Some(mut flow) = app.pending_diff_save.take() {
+                draw_filediff(app, frame, area, &mut flow.st);
+                app.pending_diff_save = Some(flow);
+            }
             draw_confirm(app, frame, area, &st);
             app.modal = Modal::Confirm(st);
         }
@@ -1641,6 +1653,44 @@ fn diff_side_spans(
     out
 }
 
+/// 비교 화면 가운데 띠의 폭 — 세로선 4개 + 칸 3개(`→` / `=`·`≠` / `←`).
+const CMP_SEP_W: usize = 7;
+
+/// 비교 화면 가운데 띠(7칸) — `│ → │ =/≠ │ ← │`.
+///
+/// 왼쪽 칸은 오른쪽으로 복사(`→`), 가운데는 같은지 다른지(`=`/`≠`, 불확정은 `?`),
+/// 오른쪽 칸은 왼쪽으로 복사(`←`). `to_right`/`to_left` 가 Some 이면 그 칸에 화살표를
+/// 보여 주고(그 스타일로 칠한다), None 이면 빈칸이다. 세로선은 `bar` 스타일.
+fn compare_separator_spans(
+    bar: Style,
+    to_right: Option<Style>,
+    eq: &'static str,
+    eq_style: Style,
+    to_left: Option<Style>,
+) -> Vec<Span<'static>> {
+    let cell = |on: Option<Style>, ch: &'static str| -> Span<'static> {
+        match on {
+            Some(st) => Span::styled(ch, st),
+            None => Span::styled(" ", bar),
+        }
+    };
+    vec![
+        Span::styled("│", bar),
+        cell(to_right, "→"),
+        Span::styled("│", bar),
+        Span::styled(eq, eq_style),
+        Span::styled("│", bar),
+        cell(to_left, "←"),
+        Span::styled("│", bar),
+    ]
+}
+
+/// 가운데 띠의 복사 화살표 칸 화면 영역 — 띠 시작 x(`sep_x`), 줄 y.
+fn sep_arrow_rect(sep_x: u16, y: u16, to_right: bool) -> Rect {
+    let dx: u16 = if to_right { 1 } else { 5 };
+    Rect::new(sep_x + dx, y, 1, 1)
+}
+
 /// 파일 비교 화면 — 좌우로 나눠 로컬/원격 파일을 나란히 보여 주고 다른 줄을 색으로 칠한다.
 ///
 /// 커서 막대가 있어 위/아래로 줄을 옮기며 보고(스크롤 방식은 폴더 비교와 같다 — 화면 안이면
@@ -1700,10 +1750,12 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
     let rdig = rmax.max(1).to_string().len().max(3);
     let lgut = ldig + 1;
     let rgut = rdig + 1;
-    // 가운데 칸 3칸: `→`(왼쪽→오른쪽 복사) `←`(오른쪽→왼쪽 복사) `│`(구분, 불확정은 `?`).
-    let body_w = width.saturating_sub(3);
+    // 가운데 띠 7칸(`│ → │ =/≠ │ ← │`) — 세로선으로 구분된 3칸.
+    let body_w = width.saturating_sub(CMP_SEP_W);
     let left_w = body_w / 2;
     let right_w = body_w - left_w;
+    let sep_x = inner.x + left_w as u16;
+    app.hits.copy_arrows.clear();
     let (cur_start, cur_end) = if st.diff.hunks.is_empty() {
         (0, 0)
     } else {
@@ -1738,38 +1790,63 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
             selected,
             DIFF_CURSOR_LEFT_BG,
         );
-        // 가운데 화살표 — 바뀐 줄에서 왼쪽에 줄이 있으면 `→`(오른쪽으로 복사), 오른쪽에
-        // 있으면 `←`(왼쪽으로 복사). 커서 줄이면 그 쪽 막대 색으로 칠한다.
+        // 가운데 띠 — `→`(왼쪽→오른쪽 복사) `=`/`≠`(같은지 다른지; 불확정은 `?`) `←`(오른쪽→
+        // 왼쪽 복사). 화살표는 이 줄이 다를 때만 뜬다(같은 줄에는 없다). 커서 줄이면 그 쪽
+        // 막대 색으로 칠한다.
+        use crate::diff::RowKind;
         let changed_row = row.kind.is_diff();
-        let left_arrow = if changed_row && row.left.is_some() {
-            "→"
-        } else {
-            " "
+        let to_right = changed_row && row.left.is_some();
+        let to_left = changed_row && row.right.is_some();
+        let eq = match row.kind {
+            RowKind::Same => "=",
+            RowKind::Uncertain => "?",
+            _ => "≠",
         };
-        let right_arrow = if changed_row && row.right.is_some() {
-            "←"
+        let bar_style = if selected {
+            left_cursor
         } else {
-            " "
+            Style::default().fg(Color::DarkGray)
         };
-        let (arrow_l_style, arrow_r_style) = if selected {
-            (left_cursor, right_cursor)
+        let arrow_style = |sel: Style| -> Style {
+            if selected {
+                sel
+            } else {
+                Style::default().fg(Color::LightGreen)
+            }
+        };
+        let eq_style = if selected {
+            left_cursor
+        } else if row.kind == RowKind::Same {
+            Style::default().fg(Color::DarkGray)
         } else {
-            (
-                Style::default().fg(Color::Gray),
-                Style::default().fg(Color::Gray),
-            )
+            Style::default().fg(Color::Yellow)
         };
-        spans.push(Span::styled(left_arrow, arrow_l_style));
-        spans.push(Span::styled(right_arrow, arrow_r_style));
-        // 불확정 행은 구분 칸에 `?` 를 둬 색이 비슷해도 단정하지 않은 줄임을 알린다.
-        let (sep, sep_style) = if selected {
-            ("│", left_cursor)
-        } else if row.kind == crate::diff::RowKind::Uncertain {
-            ("?", Style::default().fg(Color::Yellow))
-        } else {
-            ("│", Style::default().fg(Color::DarkGray))
-        };
-        spans.push(Span::styled(sep, sep_style));
+        spans.extend(compare_separator_spans(
+            bar_style,
+            to_right.then(|| arrow_style(left_cursor)),
+            eq,
+            eq_style,
+            to_left.then(|| arrow_style(right_cursor)),
+        ));
+        let line_y = inner.y + (i - st.top) as u16;
+        if to_right {
+            app.hits.copy_arrows.push((
+                sep_arrow_rect(sep_x, line_y, true),
+                crate::app::CopyArrowHit {
+                    row: i,
+                    to_right: true,
+                },
+            ));
+        }
+        if to_left {
+            app.hits.copy_arrows.push((
+                sep_arrow_rect(sep_x, line_y, false),
+                crate::app::CopyArrowHit {
+                    row: i,
+                    to_right: false,
+                },
+            ));
+        }
         spans.extend(diff_side_spans(
             &row.right,
             right_w,
@@ -2655,7 +2732,9 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Bottom two rows show the cursor line in full (left above, right below) in the same blue/magenta"
             .to_string(),
-        "  File compare →/← (middle arrows): copy the cursor line to the other side; Esc asks to save (both sides in turn)"
+        "  Middle strip (3 cells between lines): → copy right, =/≠ same or different, ← copy left; click an arrow or use keys"
+            .to_string(),
+        "  File compare arrows show only on different lines; Esc asks to save the changed side(s), left then right"
             .to_string(),
         "  Folder compare (LOCAL | REMOTE): folder tree (Enter/Right expand, Left collapse), . hidden toggle"
             .to_string(),
@@ -2663,7 +2742,7 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Enter on a file opens the file compare, Esc returns to the folder compare (F3/F4 next/prev diff)"
             .to_string(),
-        "  Folder compare →/← (middle arrows): copy a file to the right/left after a Yes/No confirm (Alt+→/← folder too)"
+        "  Folder compare: Space selects a file (even an identical one) so its copy arrows appear; ←/→ confirms over the compare"
             .to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
@@ -4619,6 +4698,8 @@ struct CompareTreeInfo {
     has_children: bool,
     expanded: bool,
     folder_changes: bool,
+    /// 스페이스로 표시(선택)한 항목 — 이름 앞에 `*`, 색은 표시 색.
+    marked: bool,
 }
 
 /// 폴더 비교 한 줄의 한쪽 칸 — 기호·(트리 들여쓰기와 화살표)·이름·크기·수정 시각.
@@ -4637,6 +4718,7 @@ fn compare_side_line(
         has_children,
         expanded,
         folder_changes,
+        marked,
     } = info;
     if width == 0 {
         return Vec::new();
@@ -4648,6 +4730,11 @@ fn compare_side_line(
     let color = folder_compare_color(row, side, folder_changes);
     let style = if selected {
         sel_style(app)
+    } else if marked {
+        // 표시(선택)한 항목 — 메인 목록과 같이 표시 색과 `*`.
+        Style::default()
+            .fg(crate::ui::color(app.cfg.theme.marked))
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(color)
     };
@@ -4663,10 +4750,11 @@ fn compare_side_line(
             if has_children {
                 prefix.push_str(if expanded { "▾ " } else { "▸ " });
             }
-            let prefix_w = prefix.width();
+            let prefix_w = prefix.width() + usize::from(marked);
             let name = e.rel.rsplit('/').next().unwrap_or(&e.rel);
             let room = cols.name_w.saturating_sub(prefix_w);
-            let name = format!("{prefix}{}", trunc(name, room));
+            let star = if marked { "*" } else { "" };
+            let name = format!("{prefix}{star}{}", trunc(name, room));
             let name = pad_name(&name, cols.name_w);
             spans.push(Span::styled(name, style));
             if cols.size_w > 0 {
@@ -4705,7 +4793,12 @@ fn compare_side_line(
 /// 폴더는 화살표(`▸`/`▾`)로 접고 펼친다(기본은 모두 접힘). 숨김 항목은 기본으로 감추고
 /// `.` 로 토글한다. 날짜가 더 나중인(변경된) 쪽은 붉게, 한쪽에만 새로 생긴 항목은 푸르게,
 /// 폴더는 기본이 어두운 빨강이고 안에 바뀐 것이 있으면 밝은 빨강이다.
-fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote_ui::CompareState) {
+fn draw_compare(
+    app: &mut App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &mut crate::remote_ui::CompareState,
+) {
     let w = (area.width * 90 / 100).max(50).min(area.width);
     let h = area.height.saturating_sub(2).max(10);
     let rect = popup_rect(area, w, h);
@@ -4727,6 +4820,7 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
         keys.push(("F3/F4", "next/prev diff"));
     }
     if st.left_root.is_some() && (st.right_local.is_some() || st.upload.is_some()) {
+        keys.push(("Space", "select"));
         keys.push(("→/←", "copy"));
     }
     keys.push(("Esc", if st.choose_scope { "back" } else { "close" }));
@@ -4740,10 +4834,12 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
     let warn_line = !st.result.warnings.is_empty();
     let rows_sub: u16 = if warn_line { 4 } else { 3 };
     let body_h = inner.height.saturating_sub(rows_sub).max(1) as usize;
-    // 가운데 칸 3칸: `→`(왼쪽→오른쪽 복사) `←`(오른쪽→왼쪽 복사) `│`(구분).
-    let body_w = width.saturating_sub(3);
+    // 가운데 띠 7칸(`│ → │ =/≠ │ ← │`) — 세로선으로 구분된 3칸.
+    let body_w = width.saturating_sub(CMP_SEP_W);
     let left_w = body_w / 2;
     let right_w = body_w - left_w;
+    let sep_x = inner.x + left_w as u16;
+    app.hits.copy_arrows.clear();
     // 머리줄 — 원격 서버와의 비교면 왼쪽 `LOCAL`·오른쪽 `REMOTE`, 로컬 폴더끼리 비교면
     // 양쪽 폴더의 전체 경로를 보여 준다(어느 폴더끼리 비교 중인지 바로 알게).
     let (left_label, right_label) = match (&st.left_root, &st.right_local) {
@@ -4752,7 +4848,13 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
     };
     let sep_style = Style::default().fg(Color::DarkGray);
     let mut header = compare_side_header(left_w, &left_label);
-    header.push(Span::styled(" → ", sep_style));
+    header.extend(compare_separator_spans(
+        sep_style,
+        Some(sep_style),
+        " ",
+        sep_style,
+        Some(sep_style),
+    ));
     header.extend(compare_side_header(right_w, &right_label));
     frame.render_widget(
         Paragraph::new(Line::from(header)).style(popup_style(app)),
@@ -4771,41 +4873,68 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
     for (i, vrow) in visible.iter().enumerate().skip(off).take(body_h) {
         let row = &st.result.rows[vrow.row];
         let selected = i == sel;
+        let marked = st.marked.contains(&row.rel);
+        let folder_changes = st.folder_has_changes(&row.rel);
         let info = CompareTreeInfo {
             depth: vrow.depth,
             has_children: vrow.has_children,
             expanded: vrow.expanded,
-            folder_changes: st.folder_has_changes(&row.rel),
+            folder_changes,
+            marked,
         };
         let mut spans = compare_side_line(app, row, CompareSide::Local, left_w, selected, info);
-        // 가운데 화살표 — 바뀐 줄에서 왼쪽에 있으면 `→`(오른쪽으로 복사), 오른쪽에 있으면
-        // `←`(왼쪽으로 복사). 커서 줄이면 선택 막대 색으로 칠한다.
-        let changed = row.state != crate::ssh::compare::CompareState::Same;
-        let arrow_style = if selected {
-            sel_style(app)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        let right_arrow = if changed && row.local.is_some() {
-            "→"
-        } else {
-            " "
-        };
-        let left_arrow = if changed && row.remote.is_some() {
-            "←"
-        } else {
-            " "
-        };
-        spans.push(Span::styled(
-            format!("{right_arrow}{left_arrow}"),
-            arrow_style,
-        ));
-        let sep_style = if selected {
+        // 가운데 띠 — `→`(오른쪽으로 복사) `=`/`≠`(같은지 다른지) `←`(왼쪽으로 복사).
+        // 화살표는 바뀐 줄이거나(다름) 스페이스로 표시한 줄(같아도 복사 가능)에만 뜬다.
+        let differs = row.state != crate::ssh::compare::CompareState::Same || folder_changes;
+        let show_arrows = differs || marked;
+        let bar_style = if selected {
             sel_style(app)
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        spans.push(Span::styled("│", sep_style));
+        let arrow_style = if selected {
+            Style::default()
+                .fg(Color::White)
+                .bg(color(app.cfg.theme.sel_bg))
+        } else {
+            Style::default().fg(Color::LightGreen)
+        };
+        let to_right = show_arrows && row.local.is_some();
+        let to_left = show_arrows && row.remote.is_some();
+        let eq = if differs { "≠" } else { "=" };
+        let eq_style = if selected {
+            bar_style
+        } else if differs {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        spans.extend(compare_separator_spans(
+            bar_style,
+            to_right.then_some(arrow_style),
+            eq,
+            eq_style,
+            to_left.then_some(arrow_style),
+        ));
+        let line_y = inner.y + 1 + (i - off) as u16;
+        if to_right {
+            app.hits.copy_arrows.push((
+                sep_arrow_rect(sep_x, line_y, true),
+                crate::app::CopyArrowHit {
+                    row: i,
+                    to_right: true,
+                },
+            ));
+        }
+        if to_left {
+            app.hits.copy_arrows.push((
+                sep_arrow_rect(sep_x, line_y, false),
+                crate::app::CopyArrowHit {
+                    row: i,
+                    to_right: false,
+                },
+            ));
+        }
         spans.extend(compare_side_line(
             app,
             row,
@@ -4836,7 +4965,7 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
         );
     }
     let foot = format!(
-        " {} changed, {} same, {} remote only   row {}/{}   →/← copy (file)  Alt+→/← copy (folder)  . hidden  Enter compare  Esc close ",
+        " {} changed, {} same, {} remote only   row {}/{}   Space select  →/← copy (click/key)  Alt+→/← folder  . hidden  Enter compare  Esc close ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,
@@ -5620,7 +5749,25 @@ mod c26_ui_tests {
             C::LightRed,
             "날짜가 나중인 원격은 붉게"
         );
-        assert_eq!(rows[sy].matches('≠').count(), 2, "양쪽 ≠: {}", rows[sy]);
+        // 양쪽 칸의 ≠ 표시 + 가운데 띠의 ≠(다름 표시) = 모두 3개.
+        assert_eq!(
+            rows[sy].matches('≠').count(),
+            3,
+            "양쪽 ≠ + 가운데 ≠: {}",
+            rows[sy]
+        );
+        assert!(
+            rows[sy].contains("│→│≠│←│"),
+            "가운데 3칸(세로선 구분) 띠: {}",
+            rows[sy]
+        );
+        // 같은 줄의 가운데 띠는 `=`, 화살표는 없다.
+        let same_row = find_row("same.txt");
+        assert!(
+            rows[same_row].contains("│ │=│ │"),
+            "같은 줄은 = 와 빈 화살표 칸: {}",
+            rows[same_row]
+        );
 
         // 새로 추가 — 로컬만(왼쪽) 푸르게, 원격만(오른쪽) 푸르게.
         let ay = find_row("added_local.txt");
@@ -6015,5 +6162,192 @@ mod c26_ui_tests {
         app.handle_key(key(crossterm::event::KeyCode::Home));
         assert_eq!(pos(&app), (0, 0), "Home → 처음");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 폴더 비교 복사 확인창은 비교 화면 **위에** 뜬다 — 비교창이 닫히고 빈 화면 위에 뜨지
+    /// 않는다. 같은 파일도 스페이스로 표시하면 가운데 화살표가 떠서 복사할 수 있다.
+    #[test]
+    fn compare_copy_confirm_is_drawn_over_the_folder_compare() {
+        let base = std::env::temp_dir().join(format!("ndir_cmpoverlay_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (left, right) = (base.join("left"), base.join("right"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("same.txt"), b"same\n").unwrap();
+        std::fs::write(right.join("same.txt"), b"same\n").unwrap();
+        // 크기를 다르게 해 폴더 비교에서 바뀐 줄(≠)이 되게 한다.
+        std::fs::write(left.join("diff.txt"), b"a-longer\n").unwrap();
+        std::fs::write(right.join("diff.txt"), b"b\n").unwrap();
+        let mut app = App::new(Config::default(), Some(left.clone()));
+        app.refresh();
+        app.local_compare_folders(left.clone(), right.clone());
+        let key =
+            |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        // 보이는 순서: diff.txt(0), same.txt(1).
+        let rows = draw_to_rows(&mut app, 120, 30);
+        let diff_row = rows
+            .iter()
+            .find(|r| r.contains("diff.txt"))
+            .expect("diff 줄")
+            .clone();
+        assert!(
+            diff_row.contains("│→│≠│←│"),
+            "바뀐 줄의 가운데 3칸 띠: {diff_row}"
+        );
+        let same_row = rows
+            .iter()
+            .find(|r| r.contains("same.txt"))
+            .expect("same 줄")
+            .clone();
+        assert!(
+            same_row.contains("│ │=│ │"),
+            "같은 줄은 = 이고 화살표가 없다: {same_row}"
+        );
+
+        // same.txt 로 커서를 옮겨 스페이스로 표시 — 같은 파일이어도 화살표가 뜬다.
+        app.handle_key(key(crossterm::event::KeyCode::Down));
+        app.handle_key(key(crossterm::event::KeyCode::Char(' ')));
+        let rows = draw_to_rows(&mut app, 120, 30);
+        let same_row = rows
+            .iter()
+            .find(|r| r.contains("same.txt"))
+            .expect("same 줄")
+            .clone();
+        assert!(
+            same_row.contains("│→│=│←│"),
+            "표시하면 같은 줄에도 화살표: {same_row}"
+        );
+        assert!(same_row.contains("*same.txt"), "표시 표시 *: {same_row}");
+
+        // Right → 확인창은 비교 화면 **위에** 뜬다(비교 화면이 뒤에 그대로 보인다).
+        app.handle_key(key(crossterm::event::KeyCode::Right));
+        assert!(
+            matches!(app.modal, Modal::Confirm(_)),
+            "복사 확인창이어야 한다"
+        );
+        let rows = draw_to_rows(&mut app, 120, 30);
+        let text = rows.join("\n");
+        assert!(text.contains("[ Copy ]"), "확인창 제목: {text}");
+        assert!(
+            text.contains("[ Compare "),
+            "뒤에 비교 창 제목이 그대로: {text}"
+        );
+        assert!(
+            text.contains("diff.txt"),
+            "비교 화면 내용이 확인창 뒤에 보인다: {text}"
+        );
+        // Esc → 취소하면 비교 화면으로 돌아온다.
+        app.handle_key(key(crossterm::event::KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::Compare(_)), "취소하면 비교 화면");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 가운데 화살표는 마우스로 클릭해도 복사된다 — 폴더 비교는 확인창이 뜨고,
+    /// 파일 비교는 그 줄을 복사한다(커서도 그 줄로 옮긴다).
+    #[test]
+    fn compare_copy_arrows_are_clickable_with_the_mouse() {
+        use crate::diff::DiffState;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let base = std::env::temp_dir().join(format!("ndir_cmpclick_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (left, right) = (base.join("left"), base.join("right"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"left\n").unwrap();
+        std::fs::write(right.join("b.txt"), b"right\n").unwrap();
+        let mut app = App::new(Config::default(), Some(left.clone()));
+        app.refresh();
+        app.local_compare_folders(left.clone(), right.clone());
+        let _rows = draw_to_rows(&mut app, 120, 30);
+        // a.txt(0) 의 `→` 화살표 칸을 찾아 클릭한다.
+        let hit = app
+            .hits
+            .copy_arrows
+            .iter()
+            .find(|(_, h)| h.row == 0 && h.to_right)
+            .map(|(r, _)| *r)
+            .expect("a.txt → 화살표 클릭 영역");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.x,
+            row: hit.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(
+            matches!(app.modal, Modal::Confirm(_)),
+            "화살표 클릭 → 복사 확인창: {}",
+            "other"
+        );
+        // 취소하고 파일 비교로 넘어간다.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        app.modal = Modal::FileDiff(DiffState::new("l.txt", "r.txt", b"a\nb\n", b"a\nB\n"));
+        let _rows = draw_to_rows(&mut app, 120, 24);
+        let hit = app
+            .hits
+            .copy_arrows
+            .iter()
+            .find(|(_, h)| h.row == 1 && h.to_right)
+            .map(|(r, _)| *r)
+            .expect("바뀐 줄(1번) 의 → 화살표 클릭 영역");
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.x,
+            row: hit.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        match &app.modal {
+            Modal::FileDiff(st) => {
+                assert_eq!(
+                    st.right_bytes(),
+                    b"a\nb\n",
+                    "클릭한 줄이 오른쪽으로 복사됐다"
+                );
+                assert_eq!(st.sel, 1, "커서도 그 줄로");
+            }
+            _ => panic!("파일 비교 창이어야 한다"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    /// 파일 비교에서 고친 뒤 Esc 로 닫을 때 뜨는 저장 확인창도 차이 화면 위에 뜬다.
+    #[test]
+    fn diff_save_confirm_is_drawn_over_the_file_compare() {
+        let base = std::env::temp_dir().join(format!("ndir_diffsaveui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (left, right) = (base.join("left"), base.join("right"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"one\ntwo\n").unwrap();
+        std::fs::write(right.join("a.txt"), b"one\nTWO\n").unwrap();
+        let mut app = App::new(Config::default(), Some(left.clone()));
+        app.refresh();
+        app.local_compare_folders(left.clone(), right.clone());
+        let key =
+            |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        // a.txt 에서 Enter → 파일 비교.
+        app.handle_key(key(crossterm::event::KeyCode::Enter));
+        assert!(matches!(app.modal, Modal::FileDiff(_)), "파일 비교 창");
+        app.handle_key(key(crossterm::event::KeyCode::Down));
+        app.handle_key(key(crossterm::event::KeyCode::Right));
+        app.handle_key(key(crossterm::event::KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::Confirm(_)), "저장 확인창");
+        let rows = draw_to_rows(&mut app, 120, 30);
+        let text = rows.join("\n");
+        assert!(text.contains("[ Save ]"), "저장 확인창 제목: {text}");
+        assert!(
+            text.contains("[ Compare a.txt"),
+            "뒤에 파일 비교 창이 그대로: {text}"
+        );
+        // 줄을 복사했으니 이제 두 줄이 같다 — 가운데 띠 `=` 와 줄 내용이 확인창 뒤에 보인다.
+        assert!(
+            text.contains("│ │=│ │"),
+            "차이 화면의 가운데 띠가 확인창 뒤에 보인다: {text}"
+        );
+        assert!(
+            text.contains("two"),
+            "차이 화면 내용이 확인창 뒤에 보인다: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
