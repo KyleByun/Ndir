@@ -4162,9 +4162,7 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
                 #[cfg(not(target_os = "macos"))]
                 let compare = "Alt-P: compare";
                 if focused {
-                    format!(
-                        " Tab: local  Ctrl-C: copy  Ctrl-M: move  {compare}  Esc: close"
-                    )
+                    format!(" Tab: local  Ctrl-C: copy  Ctrl-M: move  {compare}  Esc: close")
                 } else {
                     format!(" Tab: network  Ctrl-C: copy  Ctrl-M: move  {compare}")
                 }

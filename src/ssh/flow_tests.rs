@@ -4637,10 +4637,7 @@ fn remote_pane_ctrl_keys_replace_the_alt_combinations() {
         }]
     };
     let (id, path) = app.net.as_ref().unwrap().pending.clone().unwrap();
-    app.net
-        .as_mut()
-        .unwrap()
-        .apply_list(id, &path, Ok(row()));
+    app.net.as_mut().unwrap().apply_list(id, &path, Ok(row()));
     app.net.as_mut().unwrap().status.clear();
 
     // Shift-R — 같은 일을 한다(로컬 Shift-R 과 같은 규칙).
@@ -4654,10 +4651,7 @@ fn remote_pane_ctrl_keys_replace_the_alt_combinations() {
         "Shift-R 도 원격 목록을 다시 요청한다"
     );
     let (id, path) = app.net.as_ref().unwrap().pending.clone().unwrap();
-    app.net
-        .as_mut()
-        .unwrap()
-        .apply_list(id, &path, Ok(row()));
+    app.net.as_mut().unwrap().apply_list(id, &path, Ok(row()));
     app.net.as_mut().unwrap().status.clear();
 
     // Ctrl-P — Alt-P 와 같이 반대쪽(로컬)에서 비교 짝을 고르게 한다.
