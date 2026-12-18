@@ -508,8 +508,12 @@ Register a server once, then copy files or folders to it over SFTP.
   `Enter` compares the picked file. A file–file compare opens
   a **side-by-side diff view** (left = local, right = the other file; different lines are
   highlighted in red, the current hunk in orange, lines present on one side only are
-  hatched; `F3` jumps to the next difference, `F4` to the previous one, `Up/Down/PgUp/PgDn`
-  scroll, `Esc` closes). Lines are compared byte-for-byte including the line ending — a
+  hatched; the **cursor bar** moves line by line with `Up/Down` and scrolls only when it
+  leaves the visible page, like the folder compare; the **bottom two rows show the full
+  text of the cursor line** — left above, right below — across the whole window width so
+  a long line that is cut off in the side-by-side panes can still be read; `F3` jumps to
+  the next difference, `F4` to the previous one, `Esc` closes). Lines are compared
+  byte-for-byte including the line ending — a
   missing final newline shows `∎` and a CRLF line shows `␍`, and invalid UTF-8 bytes are
   shown as `\xNN` instead of being lost — so `hello\n` vs `hello`, CRLF vs LF and 0x80 vs
   0x81 are reported as differences. The text is escaped so different bytes never look the
@@ -1114,8 +1118,10 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   다음 파일; 방향키·Home/End·PageUp/Down·숨김 토글로 커서를 옮기면 연속 점프가 끊깁니다 —
   메인 목록과 같은 규칙), `.` 로 숨김 파일을 보이거나 숨길 수 있습니다(처음엔 메인 목록의 숨김
   설정을 따르므로 숨김 파일만 있는 폴더도 고를 수 있음). 파일 비교는 **좌우 분할 차이 화면**으로 열립니다(왼쪽 = 로컬, 오른쪽 = 비교 대상; 다른 줄은 빨간 배경, 지금
-  묶음은 주황 배경, 한쪽에만 있는 줄은 빗금; `F3` 다음 차이, `F4` 이전 차이,
-  `Up/Down/PgUp/PgDn` 스크롤, `Esc` 닫기). 줄은 줄 끝까지 바이트 그대로 견줍니다 — 마지막
+  묶음은 주황 배경, 한쪽에만 있는 줄은 빗금; **커서 막대**가 있어 `Up/Down` 으로 줄을 옮기고
+  화면 밖으로 나갈 때만 스크롤됩니다(폴더 비교와 같은 규칙); **맨 아래 두 줄**에는 커서가 놓인
+  줄의 왼쪽 문자열(위)과 오른쪽 문자열(아래)을 창 전체 폭으로 길게 보여 주어 좌우 칸에서
+  잘린 긴 줄도 다 읽을 수 있습니다; `F3` 다음 차이, `F4` 이전 차이, `Esc` 닫기). 줄은 줄 끝까지 바이트 그대로 견줍니다 — 마지막
   개행이 없으면 `∎`, CRLF 줄은 `␍`, 잘못된 UTF-8 바이트는 `\xNN` 으로 보여 주므로
   `hello\n` 과 `hello`, CRLF 와 LF, 0x80 과 0x81 이 모두 차이로 드러납니다. 표시는 서로
   다른 바이트가 같은 글로 보이지 않게 이스케이프합니다 — 탭은 `\t`(공백 아님), `\` 는 `\\`

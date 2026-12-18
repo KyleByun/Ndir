@@ -1284,12 +1284,13 @@ impl App {
                     self.status = "No differences".to_string();
                 }
             }
-            KeyCode::Up => st.scroll(-1, h),
-            KeyCode::Down => st.scroll(1, h),
-            KeyCode::PageUp => st.scroll(-(h as i32), h),
-            KeyCode::PageDown => st.scroll(h as i32, h),
-            KeyCode::Home => st.goto(false, h),
-            KeyCode::End => st.goto(true, h),
+            // 폴더 비교와 같은 스크롤 — 화면 안이면 커서만 움직이고, 화면 밖으로 나갈 때만 스크롤.
+            KeyCode::Up => st.move_sel(-1, h),
+            KeyCode::Down => st.move_sel(1, h),
+            KeyCode::PageUp => st.move_sel(-(h as i32), h),
+            KeyCode::PageDown => st.move_sel(h as i32, h),
+            KeyCode::Home => st.set_sel(0, h),
+            KeyCode::End => st.set_sel(usize::MAX, h),
             _ => {}
         }
         Some(Modal::FileDiff(st))

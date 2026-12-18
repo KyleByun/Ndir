@@ -808,3 +808,17 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   `folder_compare_scrolls_only_when_the_cursor_leaves_the_view`,
   `folder_compare_toggles_hidden_folds_folders_and_views_a_file`(Enter → `Modal::FileDiff` 의 양쪽 내용,
   Esc → 비교 복귀).
+
+## 45. 파일 비교 — 커서 막대·폴더 비교와 같은 스크롤·하단 두 줄에 긴 줄 표시 (2026-12-18)
+
+- `diff::DiffState`: `sel: usize` 추가, `clamp_top`·`scroll`·`goto` 를 `adjust_top_for(page)`·
+  `set_sel(sel, page)`·`move_sel(delta, page)` 로 바꿈(화면 안이면 `top` 유지, 화면 밖으로
+  나갈 때만 민다 — 폴더 비교 `CompareState` 와 같은 규칙). `jump_hunk` 는 커서를 묶음 첫 줄로.
+- `input::key_filediff`: Up/Down/PageUp/PageDown/Home/End 가 커서를 옮긴다(`hits.diff_h` 가 화면).
+- `ui_dialogs::draw_filediff`: `&mut DiffState` 로 받아 `top` 을 맞추고, 커서 줄에 `sel_style`
+  막대(가운데 구분선 포함). 맨 아래 두 줄(`detail_h = 2`, inner 높이 >= 5)에 `◀ <왼쪽>`·
+  `▶ <오른쪽>` 로 커서 줄의 문자열을 창 전체 폭으로 표시. 그 위에 요약 줄, (한도 경고).
+  요약은 `hunk i/n  row i/total`.
+- `diff_side_spans` 에 `selected`·`sel` 인자 추가(선택 줄은 테마 선택 배경).
+- 테스트: `file_compare_shows_the_cursor_bar_and_both_lines_at_the_bottom`,
+  `file_compare_scrolls_only_when_the_cursor_leaves_the_view`.

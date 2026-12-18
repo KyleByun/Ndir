@@ -420,8 +420,10 @@ pub struct DiffState {
     /// 오른쪽(원격/비교 대상) 파일 이름.
     pub right_title: String,
     pub diff: FileDiff,
-    /// 화면 맨 위에 보이는 행 번호.
+    /// 화면 맨 위에 보이는 행 번호(커서가 화면 밖으로 나갈 때만 움직인다).
     pub top: usize,
+    /// 커서(선택) 행 번호 — 위/아래로 옮기고, 고른 줄을 하단 두 줄에 길게 보여 준다.
+    pub sel: usize,
     /// 지금 보고 있는 차이 묶음 번호(F3/F4 로 옮긴다).
     pub cur_hunk: usize,
 }
@@ -434,33 +436,43 @@ impl DiffState {
             right_title: right_title.to_string(),
             diff: FileDiff::build_bytes(left, right),
             top: 0,
+            sel: 0,
             cur_hunk: 0,
         }
     }
 
-    /// 화면 높이 `height` 를 기준으로 `top` 을 행 범위 안으로 맞춘다.
-    pub fn clamp_top(&mut self, height: usize) {
-        let max = self.diff.rows.len().saturating_sub(height.max(1));
-        self.top = self.top.min(max);
+    /// 커서가 보이는 화면 안에 있도록 `top` 만 맞춘다(화면 안이면 그대로 — 커서만 움직인다).
+    pub fn adjust_top_for(&mut self, page: usize) {
+        let page = page.max(1);
+        let total = self.diff.rows.len();
+        self.top = self.top.min(total.saturating_sub(page));
+        if self.sel < self.top {
+            self.top = self.sel;
+        } else if self.sel >= self.top + page {
+            self.top = self.sel + 1 - page;
+        }
     }
 
-    /// 스크롤(행 단위).
-    pub fn scroll(&mut self, delta: i32, height: usize) {
-        let max = self.diff.rows.len().saturating_sub(height.max(1));
-        let next = self.top as i32 + delta;
-        self.top = next.clamp(0, max as i32) as usize;
+    /// 커서를 그 행으로 옮긴다 — 화면 안이면 스크롤하지 않고, 화면 밖으로 나갈 때만 `top` 을 민다.
+    pub fn set_sel(&mut self, sel: usize, page: usize) {
+        let total = self.diff.rows.len();
+        self.sel = sel.min(total.saturating_sub(1));
+        self.adjust_top_for(page);
     }
 
-    /// 맨 위/맨 아래로.
-    pub fn goto(&mut self, end: bool, height: usize) {
-        self.top = if end {
-            self.diff.rows.len().saturating_sub(height.max(1))
-        } else {
-            0
-        };
+    /// 위/아래 이동(보이는 줄 기준, 끝에서 멈춤).
+    pub fn move_sel(&mut self, delta: i32, page: usize) {
+        if self.diff.rows.is_empty() {
+            self.sel = 0;
+            self.top = 0;
+            return;
+        }
+        let last = self.diff.rows.len() - 1;
+        let next = (self.sel as i32 + delta).clamp(0, last as i32) as usize;
+        self.set_sel(next, page);
     }
 
-    /// 다음(forward)/이전 차이 묶음으로 옮기고 그 묶음이 보이게 스크롤한다.
+    /// 다음(forward)/이전 차이 묶음으로 옮기고 커서를 그 묶음 첫 줄에 둔다(보이게 스크롤).
     /// 차이가 없으면 false.
     pub fn jump_hunk(&mut self, forward: bool, height: usize) -> bool {
         let n = self.diff.hunks.len();
@@ -473,12 +485,13 @@ impl DiffState {
             (self.cur_hunk + n - 1) % n
         };
         let (start, end) = self.diff.hunk_range(self.cur_hunk);
+        self.sel = start;
         let h = height.max(1);
         if start < self.top || end > self.top + h {
             // 묶음이 화면 밖이면 위쪽에 조금 여유를 두고 보여 준다.
             self.top = start.saturating_sub(1);
         }
-        self.clamp_top(height);
+        self.adjust_top_for(height);
         true
     }
 }

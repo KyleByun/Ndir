@@ -289,8 +289,8 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_remote_tree_pick(app, frame, area, &st);
             app.modal = Modal::RemoteTreePick(st);
         }
-        Modal::FileDiff(st) => {
-            draw_filediff(app, frame, area, &st);
+        Modal::FileDiff(mut st) => {
+            draw_filediff(app, frame, area, &mut st);
             app.modal = Modal::FileDiff(st);
         }
         Modal::LocalFilePick(mut st) => {
@@ -1579,6 +1579,8 @@ fn diff_side_spans(
     gutter: usize,
     kind: crate::diff::RowKind,
     current: bool,
+    selected: bool,
+    sel: Style,
 ) -> Vec<Span<'static>> {
     use crate::diff::RowKind;
     if width == 0 {
@@ -1586,7 +1588,10 @@ fn diff_side_spans(
     }
     let uncertain = kind == RowKind::Uncertain;
     let changed = kind.is_diff();
-    let (bg, fg) = if uncertain && current {
+    let (bg, fg) = if selected {
+        // 커서가 놓인 줄 — 다른 팝업과 같은 선택 막대로 칠한다.
+        (sel.bg, sel.fg.unwrap_or(Color::White))
+    } else if uncertain && current {
         (Some(DIFF_UNCERTAIN_CURRENT_BG), Color::White)
     } else if current {
         (Some(DIFF_CURRENT_BG), Color::White)
@@ -1602,6 +1607,9 @@ fn diff_side_spans(
     let mut style = Style::default().fg(fg);
     if let Some(b) = bg {
         style = style.bg(b);
+    }
+    if selected && sel.add_modifier.contains(Modifier::BOLD) {
+        style = style.add_modifier(Modifier::BOLD);
     }
     let gutter_w = gutter.min(width);
     let text_w = width.saturating_sub(gutter_w);
@@ -1631,7 +1639,11 @@ fn diff_side_spans(
 }
 
 /// 파일 비교 화면 — 좌우로 나눠 로컬/원격 파일을 나란히 보여 주고 다른 줄을 색으로 칠한다.
-fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff::DiffState) {
+///
+/// 커서 막대가 있어 위/아래로 줄을 옮기며 보고(스크롤 방식은 폴더 비교와 같다 — 화면 안이면
+/// 커서만, 화면 밖으로 나갈 때만 스크롤), 맨 아래 두 줄에는 커서가 놓인 줄의 왼쪽/오른쪽
+/// 문자열을 화면 너비로 길게 보여 준다(좌우 칸이 좁아 다 안 보이는 긴 줄을 읽기 위한 것).
+fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::diff::DiffState) {
     let rect = popup_rect(
         area,
         area.width.saturating_sub(2).max(40).min(area.width),
@@ -1654,25 +1666,38 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    // 계산 한도 경고는 폭과 관계없이 **제 줄**에 먼저 보여 준다(안내가 잘려 사라지지 않게).
-    let warn_line = st.diff.limited && inner.height >= 3;
-    let sub = if warn_line { 2 } else { 1 };
+    // 맨 아래 두 줄(커서 줄의 왼쪽·오른쪽 문자열) + 그 위 요약 줄 + (한도 경고) 를 떼고 본문 높이.
+    let detail_h: u16 = if inner.height >= 5 { 2 } else { 0 };
+    let warn_line = st.diff.limited && inner.height >= detail_h + 3;
+    let sub: u16 = 1 + detail_h + u16::from(warn_line);
     let body_h = inner.height.saturating_sub(sub).max(1) as usize;
     app.hits.diff_h = body_h as u16;
+    let width = inner.width as usize;
     let total = st.diff.rows.len();
+    // 커서 — 폴더 비교와 같은 스크롤 규칙: 화면 안이면 top 그대로, 밖으로 나갈 때만 민다.
+    let sel = st.sel.min(total.saturating_sub(1));
+    st.sel = sel;
+    let mut off = st.top.min(total.saturating_sub(body_h));
+    if sel < off {
+        off = sel;
+    } else if sel >= off + body_h {
+        off = sel + 1 - body_h;
+    }
+    st.top = off;
     let (lmax, rmax) = st.diff.max_lines();
     let ldig = lmax.max(1).to_string().len().max(3);
     let rdig = rmax.max(1).to_string().len().max(3);
     let lgut = ldig + 1;
     let rgut = rdig + 1;
-    let half = (inner.width as usize) / 2;
+    let half = width / 2;
     let left_w = half.saturating_sub(1);
-    let right_w = (inner.width as usize).saturating_sub(half + 1);
+    let right_w = width.saturating_sub(half + 1);
     let (cur_start, cur_end) = if st.diff.hunks.is_empty() {
         (0, 0)
     } else {
         st.diff.hunk_range(st.cur_hunk)
     };
+    let cursor_style = sel_style(app);
     let mut lines: Vec<Line> = Vec::new();
     for (i, row) in st
         .diff
@@ -1684,16 +1709,33 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
     {
         let changed = row.kind.is_diff();
         let current = changed && i >= cur_start && i < cur_end;
-        let mut spans = diff_side_spans(&row.left, left_w, lgut, row.kind, current);
+        let selected = i == sel;
+        let mut spans = diff_side_spans(
+            &row.left,
+            left_w,
+            lgut,
+            row.kind,
+            current,
+            selected,
+            cursor_style,
+        );
         // 불확정 행은 가운데 칸에 `?` 를 둬 색이 비슷해도 단정하지 않은 줄임을 알린다.
-        let (sep, sep_style) = if row.kind == crate::diff::RowKind::Uncertain {
+        let (sep, sep_style) = if selected {
+            ("│", cursor_style)
+        } else if row.kind == crate::diff::RowKind::Uncertain {
             ("?", Style::default().fg(Color::Yellow))
         } else {
             ("│", Style::default().fg(Color::DarkGray))
         };
         spans.push(Span::styled(sep, sep_style));
         spans.extend(diff_side_spans(
-            &row.right, right_w, rgut, row.kind, current,
+            &row.right,
+            right_w,
+            rgut,
+            row.kind,
+            current,
+            selected,
+            cursor_style,
         ));
         lines.push(Line::from(spans));
     }
@@ -1701,15 +1743,16 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
         Paragraph::new(lines).style(popup_style(app)),
         Rect::new(inner.x, inner.y, inner.width, body_h as u16),
     );
+    let footer_y = inner.y + inner.height - 1 - detail_h;
     if warn_line {
         let warn = " ⚠ comparison limited — uncertain (?) rows may contain equal lines ";
         frame.render_widget(
             Paragraph::new(Span::styled(
-                trunc(warn, inner.width as usize),
+                trunc(warn, width),
                 Style::default().fg(Color::LightYellow),
             ))
             .style(popup_style(app)),
-            Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+            Rect::new(inner.x, footer_y - 1, inner.width, 1),
         );
     }
     let diffs = st.diff.diff_count();
@@ -1717,21 +1760,47 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::diff:
         " identical — no differences   Up/Down PgUp/PgDn  Esc close".to_string()
     } else {
         format!(
-            " {diffs} difference(s)   hunk {}/{}   rows {}-{} of {total}   F3 next  F4 prev  Esc close",
+            " {diffs} difference(s)   hunk {}/{}   row {}/{total}   F3 next  F4 prev  Esc close",
             st.cur_hunk + 1,
             diffs,
-            st.top + 1,
-            (st.top + body_h).min(total)
+            if total == 0 { 0 } else { sel + 1 },
         )
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            trunc(&foot, inner.width as usize),
+            trunc(&foot, width),
             Style::default().fg(Color::Gray),
         ))
         .style(popup_style(app)),
-        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        Rect::new(inner.x, footer_y, inner.width, 1),
     );
+    if detail_h == 2 {
+        // 커서가 놓인 줄의 왼쪽/오른쪽 문자열을 화면 너비로 길게 — 긴 줄도 다 읽을 수 있게.
+        let row = st.diff.rows.get(sel);
+        let mut detail = |mark: &str, cell: Option<&(usize, String)>, y: u16| {
+            let text = cell.map(|(_, t)| t.as_str()).unwrap_or("");
+            let line = trunc(&format!(" {mark} {text}"), width);
+            let pad = width.saturating_sub(line.width());
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    format!("{line}{}", " ".repeat(pad)),
+                    Style::default().fg(Color::White),
+                ))
+                .style(popup_style(app)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        };
+        detail(
+            "◀",
+            row.and_then(|r| r.left.as_ref()),
+            inner.y + inner.height - 2,
+        );
+        detail(
+            "▶",
+            row.and_then(|r| r.right.as_ref()),
+            inner.y + inner.height - 1,
+        );
+    }
 }
 
 /// Alt-P(네트워크 창 닫힘) 파일 비교 — 비교할 다른 파일을 고르는 창.
@@ -2534,7 +2603,9 @@ fn help_lines() -> Vec<String> {
         #[cfg(not(target_os = "macos"))]
         "  Alt-P: pick the counterpart on the other side, then compare (files or folders)".to_string(),
         "  Ctrl-Shift-R (or Shift-R): reload the remote folder (same as Alt-R)".to_string(),
-        "  File compare opens a side-by-side diff: different lines highlighted, F3 next / F4 prev"
+        "  File compare: side-by-side diff, cursor bar (Up/Down; scroll only past the page), F3/F4 next/prev"
+            .to_string(),
+        "  Bottom two rows of the file compare show the cursor line in full (left above, right below)"
             .to_string(),
         "  Folder compare (LOCAL | REMOTE): folder tree (Enter/Right expand, Left collapse), . hidden toggle"
             .to_string(),
@@ -5171,6 +5242,7 @@ mod c26_ui_tests {
             right_title: "b".to_string(),
             diff,
             top: 0,
+            sel: 0,
             cur_hunk: 0,
         });
         let rows = draw_to_rows(&mut app, 80, 24);
@@ -5657,6 +5729,118 @@ mod c26_ui_tests {
         // 맨 위 줄을 넘어가면 그때부터 화면이 따라 올라간다.
         app.handle_key(key(crossterm::event::KeyCode::Up));
         assert_eq!(pos(&app), (6, 6), "맨 위를 넘으면 위로 스크롤");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 파일 비교 — 커서 줄에 선택 막대가 칠해지고, 맨 아래 두 줄에는 커서가 놓인 줄의
+    /// 왼쪽·오른쪽 문자열이 화면 너비로 길게(좁은 칸에서 잘리던 긴 줄까지) 보인다.
+    #[test]
+    fn file_compare_shows_the_cursor_bar_and_both_lines_at_the_bottom() {
+        use crate::diff::DiffState;
+        use ratatui::style::Color as C;
+        let dir = std::env::temp_dir().join(format!("ndir_diffbot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        // 좌우 칸 절반 폭보다는 길고 팝업 전체 폭보다는 짧은 긴 줄 — 하단에서 온전히 보여야 한다.
+        let long_left = format!("left-{}", "L".repeat(70));
+        let long_right = format!("right-{}", "R".repeat(70));
+        let left = format!("one\n{long_left}\nthree\n");
+        let right = format!("one\n{long_right}\nthree\n");
+        app.modal = Modal::FileDiff(DiffState::new(
+            "l.txt",
+            "r.txt",
+            left.as_bytes(),
+            right.as_bytes(),
+        ));
+        let rows = draw_to_rows(&mut app, 120, 24);
+        let bottom2 = rows[rows.len() - 3..rows.len() - 1].join("\n");
+        assert!(
+            rows[rows.len() - 4].contains("◀ one") && rows[rows.len() - 3].contains("▶ one"),
+            "커서가 첫 줄에 있을 때 하단 두 줄: {bottom2}"
+        );
+        // 커서를 아래(긴 줄)로 → 하단 두 줄에 긴 문자열이 잘리지 않고 온전히 나온다.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let rows = draw_to_rows(&mut app, 120, 24);
+        let left_bottom = &rows[rows.len() - 4];
+        let right_bottom = &rows[rows.len() - 3];
+        assert!(
+            left_bottom.contains(&long_left),
+            "왼쪽 긴 줄이 하단에 온전히: {left_bottom:?}"
+        );
+        assert!(
+            right_bottom.contains(&long_right),
+            "오른쪽 긴 줄이 하단에 온전히: {right_bottom:?}"
+        );
+        // 커서 줄(1번)에는 선택 막대 배경이, 나머지 바뀐 줄(2번? same)에는 아니다.
+        let backend = TestBackend::new(120, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let bg_of = |needle: &str| -> C {
+            let y = rows
+                .iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} 줄이 없다: {rows:?}"))
+                as u16;
+            let x = rows[y as usize].find(needle).unwrap() as u16;
+            buf[(x, y)].bg
+        };
+        let sel_bg = crate::ui::color(app.cfg.theme.sel_bg);
+        assert_eq!(bg_of("left-L"), sel_bg, "커서 줄에 선택 막대");
+        assert_ne!(bg_of("one"), sel_bg, "커서가 아닌 줄에는 막대가 없다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 파일 비교 스크롤 — 화면 안 이동은 커서만 움직이고, 화면 밖으로 나갈 때만 스크롤된다
+    /// (폴더 비교와 같은 규칙). 위로 올릴 때도 맨 위 보이는 줄까지는 커서만 올라간다.
+    #[test]
+    fn file_compare_scrolls_only_when_the_cursor_leaves_the_view() {
+        use crate::diff::DiffState;
+        let dir = std::env::temp_dir().join(format!("ndir_diffscroll_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let text: String = (0..14).map(|i| format!("line {i}\n")).collect();
+        app.modal = Modal::FileDiff(DiffState::new(
+            "l.txt",
+            "r.txt",
+            text.as_bytes(),
+            text.as_bytes(),
+        ));
+        app.hits.diff_h = 4;
+        let key =
+            |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        let pos = |app: &App| -> (usize, usize) {
+            match &app.modal {
+                Modal::FileDiff(st) => (st.sel, st.top),
+                _ => panic!("파일 비교 창"),
+            }
+        };
+        for _ in 0..3 {
+            app.handle_key(key(crossterm::event::KeyCode::Down));
+        }
+        assert_eq!(pos(&app), (3, 0), "화면 안 이동은 스크롤하지 않는다");
+        app.handle_key(key(crossterm::event::KeyCode::Down));
+        assert_eq!(pos(&app), (4, 1), "끝을 넘으면 스크롤");
+        for _ in 0..7 {
+            app.handle_key(key(crossterm::event::KeyCode::Down));
+        }
+        assert_eq!(pos(&app), (11, 8), "끝까지 내려가면 마지막 줄이 보이게");
+        for _ in 0..3 {
+            app.handle_key(key(crossterm::event::KeyCode::Up));
+        }
+        assert_eq!(pos(&app), (8, 8), "맨 위 보이는 줄까지는 커서만 올라간다");
+        app.handle_key(key(crossterm::event::KeyCode::Up));
+        assert_eq!(pos(&app), (7, 7), "맨 위를 넘으면 위로 스크롤");
+        app.handle_key(key(crossterm::event::KeyCode::End));
+        assert_eq!(pos(&app), (13, 10), "End → 마지막 줄, 화면도 끝까지");
+        app.handle_key(key(crossterm::event::KeyCode::Home));
+        assert_eq!(pos(&app), (0, 0), "Home → 처음");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
