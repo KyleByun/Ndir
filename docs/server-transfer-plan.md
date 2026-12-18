@@ -742,3 +742,23 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 | 2 | 커서 이동 뒤 같은 첫 글자를 누르면 이전 점프 위치 기준으로 이동 | `LocalFilePickState::move_sel`·`clamp_sel`·`toggle_hidden` 이 `last_jump = None`, Home/End/PageUp/PageDown 은 새 `set_sel` 로 선택을 옮기며 초기화(메인 목록과 같은 규칙). `draw_local_file_pick` 은 그리면서 `last_jump` 를 지우지 않게 범위만 직접 자른다 |
 
 - 테스트: `file_pick_window_opens_on_the_opposite_side_and_is_tall`(120열 좌/우, 60·80열 × 왼/오른 열에서 `pick_popup_rect` 와 `source_cell_rect` 가 겹치지 않음, 파일 이름·크기 보임), `file_pick_lists_in_name_order_and_jumps_by_letter`(방향키로 이동한 뒤 `a` 를 누르면 예전 점프 다음이 아니라 지금 위치부터 찾아 alpha.txt 로 감).
+
+## 42. 폴더 비교 — Beyond Compare 식 좌우 두 칸 + 색 구분 (2026-12-18)
+
+- `draw_compare` 를 다시 짰다. 머리줄 `LOCAL | REMOTE`(각 칸에 `SIZE`, `MODIFIED` 열 이름)에
+  이어 본문은 같은 줄에 왼쪽 로컬 항목과 오른쪽 원격 항목을 나란히 둔다(`compare_side_line`,
+  `compare_side_header`, `compare_cols`). 칸 폭이 좁으면 수정 시각 → 크기 칸을 차례로 뺀다.
+- 색(`folder_compare_color`):
+  - 수정 시각이 더 나중인(변경된) 쪽 = **LightRed** (`L` 로컬 새로움, `R` 원격 새로움). 반대쪽은
+    흐린 회색. 크기만 다르면(`≠` 양쪽) 날짜를 견줘 늦은 쪽이 붉고, 날짜도 같으면 양쪽 붉게.
+  - 한쪽에만 새로 생긴 항목 = **LightBlue** (`+` 로컬만, `-` 원격만).
+  - 파일↔폴더 종류 다름 = LightMagenta (`!` 양쪽).
+  - 같은 항목 = DarkGray(표시 없음).
+  - 상태 기호는 그 상태의 주인인 쪽에만 찍는다(`compare_side_mark`) — `CompareState::mark` 제거.
+- `F3` 다음 차이 줄, `F4` 이전 차이 줄(같은 항목 건너뜀, 끝에서 멈춤 — `next_compare_diff`),
+  제목에 `F3/F4 next/prev diff` 안내.
+- 하단 요약: `N changed, N same, N remote only   row i/N   red=newer  blue=added  L local newer
+  R remote newer  ≠ size  ! type`.
+- 테스트: `folder_compare_draws_two_panes_with_red_newer_and_blue_added`(머리줄 LOCAL/REMOTE,
+  좌우 이름 같은 줄, 로컬/원격 새로움 각각 붉은 쪽과 회색 쪽, 크기 다름 날짜 판정, 로컬만/원격만
+  푸르게, 같은 항목 회색, 기호 L/R/+/−/≠), `folder_compare_f3_f4_jump_between_changed_rows`.

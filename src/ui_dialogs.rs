@@ -2536,7 +2536,7 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-Shift-R (or Shift-R): reload the remote folder (same as Alt-R)".to_string(),
         "  File compare opens a side-by-side diff: different lines highlighted, F3 next / F4 prev"
             .to_string(),
-        "  Folder compare colours: yellow size differs, green local newer, cyan remote newer"
+        "  Folder compare (two panes, LOCAL | REMOTE): red = newer/changed side, blue = added, ! = type differs"
             .to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
@@ -4282,6 +4282,212 @@ fn net_time(app: &App, mtime: Option<u64>) -> String {
 }
 
 /// compare 결과 창.
+/// 폴더 비교 한쪽(로컬/원격).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompareSide {
+    Local,
+    Remote,
+}
+
+/// 폴더 비교 한쪽 칸의 색 — 날짜가 더 나중인(변경된) 쪽은 붉게, 한쪽에만 새로 생긴 쪽은 푸르게.
+///
+/// 같은 항목은 흐린 회색, 종류(파일↔폴더)가 다른 항목은 자홍(표시 `!`), 크기만 다른 항목은
+/// 날짜를 견줘 더 나중인 쪽을 붉게 칠한다(날짜도 같으면 양쪽 모두 붉게).
+fn folder_compare_color(row: &crate::ssh::compare::CompareRow, side: CompareSide) -> Color {
+    use crate::ssh::compare::CompareState as CS;
+    use crate::ssh::compare::MTIME_TOLERANCE_SECS;
+    let newer = |is_local: bool| {
+        if is_local == (side == CompareSide::Local) {
+            Color::LightRed
+        } else {
+            Color::DarkGray
+        }
+    };
+    match row.state {
+        CS::Same => Color::DarkGray,
+        CS::LocalOnly => match side {
+            CompareSide::Local => Color::LightBlue,
+            CompareSide::Remote => Color::DarkGray,
+        },
+        CS::RemoteOnly => match side {
+            CompareSide::Remote => Color::LightBlue,
+            CompareSide::Local => Color::DarkGray,
+        },
+        CS::LocalNewer => newer(true),
+        CS::RemoteNewer => newer(false),
+        CS::TypeDiffers => Color::LightMagenta,
+        CS::SizeDiffers => {
+            let lt = row.local.as_ref().and_then(|e| e.mtime);
+            let rt = row.remote.as_ref().and_then(|e| e.mtime);
+            match (lt, rt) {
+                (Some(l), Some(r)) if l > r.saturating_add(MTIME_TOLERANCE_SECS) => newer(true),
+                (Some(l), Some(r)) if r > l.saturating_add(MTIME_TOLERANCE_SECS) => newer(false),
+                _ => Color::LightRed,
+            }
+        }
+    }
+}
+
+/// 한쪽 칸에 찍는 상태 기호 — 그 상태의 주인인 쪽에만 찍는다(같으면 빈칸).
+fn compare_side_mark(state: crate::ssh::compare::CompareState, side: CompareSide) -> &'static str {
+    use crate::ssh::compare::CompareState as CS;
+    let local = side == CompareSide::Local;
+    match state {
+        CS::Same => " ",
+        CS::LocalOnly => {
+            if local {
+                "+"
+            } else {
+                " "
+            }
+        }
+        CS::RemoteOnly => {
+            if local {
+                " "
+            } else {
+                "-"
+            }
+        }
+        CS::LocalNewer => {
+            if local {
+                "L"
+            } else {
+                " "
+            }
+        }
+        CS::RemoteNewer => {
+            if local {
+                " "
+            } else {
+                "R"
+            }
+        }
+        CS::SizeDiffers => "≠",
+        CS::TypeDiffers => "!",
+    }
+}
+
+/// 폴더 비교 한쪽 칸의 고정 칼럼 폭 — 기호 2칸 + 이름 + 크기 + 수정 시각.
+const CMP_MARK_W: usize = 3;
+const CMP_SIZE_W: usize = 7;
+const CMP_TIME_W: usize = 16;
+
+/// 한쪽 칸의 폭 분배 — 좁으면 시각, 그다음 크기 칸을 차례로 뺀다.
+struct CompareCols {
+    name_w: usize,
+    size_w: usize,
+    time_w: usize,
+}
+
+fn compare_cols(width: usize) -> CompareCols {
+    if width >= CMP_MARK_W + 6 + CMP_SIZE_W + 1 + CMP_TIME_W {
+        CompareCols {
+            name_w: width - CMP_MARK_W - CMP_SIZE_W - 1 - CMP_TIME_W,
+            size_w: CMP_SIZE_W,
+            time_w: CMP_TIME_W,
+        }
+    } else if width >= CMP_MARK_W + 4 + CMP_SIZE_W {
+        CompareCols {
+            name_w: width - CMP_MARK_W - CMP_SIZE_W,
+            size_w: CMP_SIZE_W,
+            time_w: 0,
+        }
+    } else {
+        CompareCols {
+            name_w: width.saturating_sub(CMP_MARK_W),
+            size_w: 0,
+            time_w: 0,
+        }
+    }
+}
+
+/// 폴더 비교 목록의 머리줄 — 한쪽 칸의 이름(`label`)·크기·시각 열 이름.
+fn compare_side_header(width: usize, label: &str) -> Vec<Span<'static>> {
+    let style = Style::default()
+        .fg(Color::Gray)
+        .add_modifier(Modifier::BOLD);
+    let cols = compare_cols(width);
+    let name_area = CMP_MARK_W + cols.name_w;
+    let mut spans = vec![Span::styled(
+        pad_name(&trunc(&format!("  {label}"), name_area), name_area),
+        style,
+    )];
+    if cols.size_w > 0 {
+        spans.push(Span::styled(pad_left("SIZE", cols.size_w), style));
+    }
+    if cols.time_w > 0 {
+        spans.push(Span::styled(" ", style));
+        spans.push(Span::styled(pad_left("MODIFIED", cols.time_w), style));
+    }
+    spans
+}
+
+/// 폴더 비교 한 줄의 한쪽 칸 — 기호·이름·크기·수정 시각. 칸 폭을 꼭 채운다.
+fn compare_side_line(
+    app: &App,
+    row: &crate::ssh::compare::CompareRow,
+    side: CompareSide,
+    width: usize,
+    selected: bool,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let entry = match side {
+        CompareSide::Local => row.local.as_ref(),
+        CompareSide::Remote => row.remote.as_ref(),
+    };
+    let color = folder_compare_color(row, side);
+    let style = if selected {
+        sel_style(app)
+    } else {
+        Style::default().fg(color)
+    };
+    let cols = compare_cols(width);
+    let mark = match entry {
+        Some(_) => compare_side_mark(row.state, side),
+        None => " ",
+    };
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(format!(" {mark} "), style)];
+    match entry {
+        Some(e) => {
+            let name = pad_name(&trunc(&e.rel, cols.name_w), cols.name_w);
+            spans.push(Span::styled(name, style));
+            if cols.size_w > 0 {
+                let size = if e.is_dir {
+                    "<DIR>".to_string()
+                } else {
+                    crate::fsutil::size_with_unit(e.size)
+                };
+                spans.push(Span::styled(
+                    pad_left(&trunc(&size, cols.size_w), cols.size_w),
+                    style,
+                ));
+            }
+            if cols.time_w > 0 {
+                let time = e.mtime.map(format_epoch).unwrap_or_else(|| "-".to_string());
+                spans.push(Span::styled(" ", style));
+                spans.push(Span::styled(
+                    pad_left(&trunc(&time, cols.time_w), cols.time_w),
+                    style,
+                ));
+            }
+        }
+        None => {
+            let rest =
+                cols.name_w + cols.size_w + if cols.time_w > 0 { cols.time_w + 1 } else { 0 };
+            if rest > 0 {
+                spans.push(Span::styled(" ".repeat(rest), style));
+            }
+        }
+    }
+    spans
+}
+
+/// 폴더 비교 화면 — 좌우로 나눠 로컬(왼쪽)·원격(오른쪽) 항목을 같은 줄에 놓고 색으로 구분한다.
+///
+/// 날짜가 더 나중인(변경된) 쪽은 붉게, 한쪽에만 새로 생긴 항목은 푸르게, 같은 항목은 흐린
+/// 회색으로 칠한다(Beyond Compare 식).
 fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui::CompareState) {
     let w = (area.width * 90 / 100).max(50).min(area.width);
     let h = area.height.saturating_sub(2).max(10);
@@ -4295,6 +4501,14 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
     if !st.result.warnings.is_empty() {
         keys.push(("w", "warnings"));
     }
+    if st
+        .result
+        .rows
+        .iter()
+        .any(|r| r.state != crate::ssh::compare::CompareState::Same)
+    {
+        keys.push(("F3/F4", "next/prev diff"));
+    }
     keys.push(("Esc", if st.choose_scope { "back" } else { "close" }));
     frame.render_widget(frame_block(app, &popup_title(&st.title, &keys)), rect);
     let inner = inner_of(rect);
@@ -4302,94 +4516,45 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
         return;
     }
     let width = inner.width as usize;
-    // 경고가 있으면 마지막 줄 위에 한 줄을 따로 써서 비교가 불완전함을 알린다.
+    // 머리줄(열 이름) + 본문 + (경고 줄) + 하단 요약 줄.
     let warn_line = !st.result.warnings.is_empty();
-    let rows_sub = if warn_line { 3 } else { 2 };
+    let rows_sub: u16 = if warn_line { 4 } else { 3 };
     let body_h = inner.height.saturating_sub(rows_sub).max(1) as usize;
+    let half = width / 2;
+    let left_w = half.saturating_sub(1);
+    let right_w = width.saturating_sub(half + 1);
+    // 머리줄 — 왼쪽 `LOCAL`, 오른쪽 `REMOTE` 와 각 칸의 크기·시각 열 이름.
+    let sep_style = Style::default().fg(Color::DarkGray);
+    let mut header = compare_side_header(left_w, "LOCAL");
+    header.push(Span::styled("│", sep_style));
+    header.extend(compare_side_header(right_w, "REMOTE"));
+    frame.render_widget(
+        Paragraph::new(Line::from(header)).style(popup_style(app)),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
     let off = st.sel.saturating_sub(body_h.saturating_sub(1));
     let mut lines: Vec<Line> = Vec::new();
     for (i, row) in st.result.rows.iter().enumerate().skip(off).take(body_h) {
         let selected = i == st.sel;
-        let mark = row.state.mark();
-        // 상태별 색 — 크기 다름(노랑) / 로컬이 새로움(초록) / 원격이 새로움(하늘) /
-        // 한쪽만 있음(진한 초록·진한 하늘) / 종류 다름(빨강)을 서로 다른 색으로 구분한다.
-        let mark_color = match row.state {
-            crate::ssh::compare::CompareState::Same => Color::DarkGray,
-            crate::ssh::compare::CompareState::LocalOnly => Color::Green,
-            crate::ssh::compare::CompareState::LocalNewer => Color::LightGreen,
-            crate::ssh::compare::CompareState::RemoteOnly => Color::Cyan,
-            crate::ssh::compare::CompareState::RemoteNewer => Color::LightCyan,
-            crate::ssh::compare::CompareState::SizeDiffers => Color::LightYellow,
-            crate::ssh::compare::CompareState::TypeDiffers => Color::LightRed,
-        };
-        let local_size = row
-            .local
-            .as_ref()
-            .map(|l| {
-                if l.is_dir {
-                    "<DIR>".to_string()
-                } else {
-                    crate::fsutil::size_with_unit(l.size)
-                }
-            })
-            .unwrap_or_else(|| "-".to_string());
-        let remote_size = row
-            .remote
-            .as_ref()
-            .map(|r| {
-                if r.is_dir {
-                    "<DIR>".to_string()
-                } else {
-                    crate::fsutil::size_with_unit(r.size)
-                }
-            })
-            .unwrap_or_else(|| "-".to_string());
-        let tail = format!("{} / {}", local_size, remote_size);
-        let tail_w = tail.width();
-        let name_w = width.saturating_sub(tail_w + 6);
-        let name = trunc(&row.rel, name_w);
-        let style = if selected {
+        let mut spans = compare_side_line(app, row, CompareSide::Local, left_w, selected);
+        let sep_style = if selected {
             sel_style(app)
         } else {
-            popup_style(app)
+            Style::default().fg(Color::DarkGray)
         };
-        let mark_style = if selected {
-            sel_style(app)
-        } else {
-            Style::default().fg(mark_color)
-        };
-        // 줄 이름과 크기도 같은 색으로 칠해 한눈에 구분되게 한다(같은 줄은 기본색).
-        let name_style = if selected || row.state == crate::ssh::compare::CompareState::Same {
-            style
-        } else {
-            Style::default().fg(mark_color)
-        };
-        let used = 1 + 1 + 1 + name.width();
-        let rest = width.saturating_sub(used + tail_w + 1);
-        lines.push(Line::from(vec![
-            Span::styled(" ", style),
-            Span::styled(mark, mark_style),
-            Span::styled(" ", style),
-            Span::styled(name, name_style),
-            Span::styled(" ".repeat(rest), style),
-            Span::styled(format!("{tail} "), name_style),
-        ]));
+        spans.push(Span::styled("│", sep_style));
+        spans.extend(compare_side_line(
+            app,
+            row,
+            CompareSide::Remote,
+            right_w,
+            selected,
+        ));
+        lines.push(Line::from(spans));
     }
     frame.render_widget(
         Paragraph::new(lines).style(popup_style(app)),
-        Rect::new(inner.x, inner.y, inner.width, body_h as u16),
-    );
-    let foot = format!(
-        " {} changed, {} same, {} remote only   (row {}/{})   L local newer  R remote newer  ≠ size differs  ! type differs ",
-        st.result.changed,
-        st.result.same,
-        st.result.remote_only,
-        if st.result.rows.is_empty() {
-            0
-        } else {
-            st.sel + 1
-        },
-        st.result.rows.len()
+        Rect::new(inner.x, inner.y + 1, inner.width, body_h as u16),
     );
     if warn_line {
         let warn_text = format!(
@@ -4406,6 +4571,18 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
             Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
         );
     }
+    let foot = format!(
+        " {} changed, {} same, {} remote only   row {}/{}   red=newer  blue=added   L local newer  R remote newer  ≠ size  ! type ",
+        st.result.changed,
+        st.result.same,
+        st.result.remote_only,
+        if st.result.rows.is_empty() {
+            0
+        } else {
+            st.sel + 1
+        },
+        st.result.rows.len()
+    );
     frame.render_widget(
         Paragraph::new(Span::styled(
             trunc(&foot, width),
@@ -4923,9 +5100,73 @@ mod c26_ui_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 폴더 비교 — 사이즈 다름과 새로 수정됨을 서로 다른 색으로 보여 준다.
+    /// 폴더 비교에서 F3 은 다음 차이 줄로, F4 는 이전 차이 줄로 옮긴다(같은 항목은 건너뜀).
     #[test]
-    fn folder_compare_uses_distinct_colors_for_size_and_newer() {
+    fn folder_compare_f3_f4_jump_between_changed_rows() {
+        let dir = std::env::temp_dir().join(format!("ndir_cmpjump_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let entry = |rel: &str| TreeEntry {
+            rel: rel.to_string(),
+            size: 1,
+            mtime: Some(100),
+            is_dir: false,
+        };
+        let row = |rel: &str, state: CS, l: bool, r: bool| CompareRow {
+            rel: rel.to_string(),
+            state,
+            local: l.then(|| entry(rel)),
+            remote: r.then(|| entry(rel)),
+        };
+        let result = CompareResult {
+            rows: vec![
+                row("same1", CS::Same, true, true),
+                row("newer", CS::LocalNewer, true, true),
+                row("same2", CS::Same, true, true),
+                row("added", CS::LocalOnly, true, false),
+                row("same3", CS::Same, true, true),
+                row("remote_only", CS::RemoteOnly, false, true),
+                row("same4", CS::Same, true, true),
+            ],
+            ..Default::default()
+        };
+        app.modal = Modal::Compare(crate::remote_ui::CompareState {
+            result,
+            sel: 0,
+            choose_scope: false,
+            title: "Compare a ↔ b".to_string(),
+            upload: None,
+        });
+        let key =
+            |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        let sel = |app: &App| match &app.modal {
+            Modal::Compare(st) => st.sel,
+            _ => panic!("비교 창"),
+        };
+        app.handle_key(key(crossterm::event::KeyCode::F(3)));
+        assert_eq!(sel(&app), 1, "F3 → 첫 차이");
+        app.handle_key(key(crossterm::event::KeyCode::F(3)));
+        assert_eq!(sel(&app), 3, "같은 줄은 건너뛴다");
+        app.handle_key(key(crossterm::event::KeyCode::F(3)));
+        assert_eq!(sel(&app), 5, "원격만 있는 줄도 차이다");
+        app.handle_key(key(crossterm::event::KeyCode::F(3)));
+        assert_eq!(sel(&app), 5, "끝에서는 그대로");
+        app.handle_key(key(crossterm::event::KeyCode::F(4)));
+        assert_eq!(sel(&app), 3, "F4 → 이전 차이");
+        app.handle_key(key(crossterm::event::KeyCode::F(4)));
+        assert_eq!(sel(&app), 1);
+        app.handle_key(key(crossterm::event::KeyCode::F(4)));
+        assert_eq!(sel(&app), 1, "처음에서는 그대로");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 폴더 비교 — 로컬(왼쪽)·원격(오른쪽)을 좌우로 나눠 한 줄에 놓고, 날짜가 더 나중인 쪽은
+    /// 붉게, 한쪽에만 새로 생긴 항목은 푸르게, 같은 항목은 회색으로 보여 준다.
+    #[test]
+    fn folder_compare_draws_two_panes_with_red_newer_and_blue_added() {
+        use ratatui::style::Color as C;
         let dir = std::env::temp_dir().join(format!("ndir_drawcmp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4939,20 +5180,40 @@ mod c26_ui_tests {
         };
         let mut result = CompareResult::default();
         result.rows.push(CompareRow {
-            rel: "size.txt".to_string(),
-            state: CS::SizeDiffers,
-            local: Some(entry("size.txt", 10, 100)),
-            remote: Some(entry("size.txt", 20, 100)),
+            rel: "local_newer.txt".to_string(),
+            state: CS::LocalNewer,
+            local: Some(entry("local_newer.txt", 10, 200)),
+            remote: Some(entry("local_newer.txt", 10, 100)),
         });
         result.changed += 1;
         result.rows.push(CompareRow {
-            rel: "newer.txt".to_string(),
-            state: CS::LocalNewer,
-            local: Some(entry("newer.txt", 10, 200)),
-            remote: Some(entry("newer.txt", 10, 100)),
+            rel: "remote_newer.txt".to_string(),
+            state: CS::RemoteNewer,
+            local: Some(entry("remote_newer.txt", 10, 100)),
+            remote: Some(entry("remote_newer.txt", 10, 200)),
         });
         result.changed += 1;
-        // 선택은 맨 아래 'same.txt' 줄에 둔다 — 나머지 두 줄의 색을 그대로 볼 수 있게.
+        result.rows.push(CompareRow {
+            rel: "size_diff.txt".to_string(),
+            state: CS::SizeDiffers,
+            local: Some(entry("size_diff.txt", 10, 100)),
+            remote: Some(entry("size_diff.txt", 20, 300)),
+        });
+        result.changed += 1;
+        result.rows.push(CompareRow {
+            rel: "added_local.txt".to_string(),
+            state: CS::LocalOnly,
+            local: Some(entry("added_local.txt", 5, 100)),
+            remote: None,
+        });
+        result.changed += 1;
+        result.rows.push(CompareRow {
+            rel: "added_remote.txt".to_string(),
+            state: CS::RemoteOnly,
+            local: None,
+            remote: Some(entry("added_remote.txt", 5, 100)),
+        });
+        result.remote_only += 1;
         result.rows.push(CompareRow {
             rel: "same.txt".to_string(),
             state: CS::Same,
@@ -4960,9 +5221,17 @@ mod c26_ui_tests {
             remote: Some(entry("same.txt", 5, 100)),
         });
         result.same += 1;
+        result.rows.push(CompareRow {
+            rel: "same2.txt".to_string(),
+            state: CS::Same,
+            local: Some(entry("same2.txt", 7, 100)),
+            remote: Some(entry("same2.txt", 7, 100)),
+        });
+        result.same += 1;
+        // 선택은 맨 아래 'same2.txt' 줄에 둔다 — 나머지 줄의 색을 그대로 볼 수 있게.
         app.modal = Modal::Compare(crate::remote_ui::CompareState {
             result,
-            sel: 2,
+            sel: 6,
             choose_scope: false,
             title: "Compare a ↔ b".to_string(),
             upload: None,
@@ -4972,38 +5241,104 @@ mod c26_ui_tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
         let buf = terminal.backend().buffer();
-        let color_of = |needle: &str| -> ratatui::style::Color {
-            let y = rows
-                .iter()
+        let text = rows.join("\n");
+        // 머리줄에 LOCAL / REMOTE 와 열 이름이 보인다.
+        assert!(
+            text.contains("LOCAL") && text.contains("REMOTE"),
+            "머리줄: {text}"
+        );
+        assert!(
+            text.contains("SIZE") && text.contains("MODIFIED"),
+            "열 이름: {text}"
+        );
+        // 한 줄에 로컬(왼쪽)과 원격(오른쪽) 이름이 함께 있다 — 좌우 분할.
+        let find_row = |needle: &str| -> usize {
+            rows.iter()
                 .position(|r| r.contains(needle))
                 .unwrap_or_else(|| panic!("{needle} 줄이 없다: {rows:?}"))
-                as u16;
-            let x = rows[y as usize].find(needle).unwrap() as u16;
-            buf[(x, y)].fg
         };
-        let size_color = color_of("size.txt");
-        let newer_color = color_of("newer.txt");
+        // 그 줄에서 nth 번째 needle 이 있는 칸의 글자색(행은 모두 ASCII — 한 칸에 글자 하나).
+        let color_of = |needle: &str, nth: usize| -> C {
+            let y = find_row(needle);
+            let chars: Vec<(u16, char)> = (0..140u16)
+                .filter_map(|x| buf[(x, y as u16)].symbol().chars().next().map(|c| (x, c)))
+                .collect();
+            let hay: String = chars.iter().map(|(_, c)| *c).collect();
+            let byte = hay
+                .match_indices(needle)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("{needle}#{nth} 없음: {hay}"))
+                .0;
+            let cidx = hay[..byte].chars().count();
+            buf[(chars[cidx].0, y as u16)].fg
+        };
+
+        // 로컬만 새로움 — 왼쪽(로컬)이 붉고, 오른쪽(원격)은 흐린 회색. 표시는 왼쪽에 L.
+        let ly = find_row("local_newer.txt");
         assert_eq!(
-            color_of("≠"),
-            ratatui::style::Color::LightYellow,
-            "사이즈 다름 표시는 노랑"
+            color_of("local_newer.txt", 0),
+            C::LightRed,
+            "로컬이 새로우면 로컬 붉게"
         );
         assert_eq!(
-            color_of("L"),
-            ratatui::style::Color::LightGreen,
-            "로컬이 새로움 표시는 연초록"
+            color_of("local_newer.txt", 1),
+            C::DarkGray,
+            "원격은 흐린 회색"
+        );
+        assert!(rows[ly].contains(" L "), "로컬 쪽 L 표시: {}", rows[ly]);
+        assert!(!rows[ly].contains(" R "), "원격 쪽 R 는 없다: {}", rows[ly]);
+
+        // 원격이 새로움 — 오른쪽(원격)이 붉고, 왼쪽은 회색. 표시는 오른쪽에 R.
+        let ry = find_row("remote_newer.txt");
+        assert_eq!(
+            color_of("remote_newer.txt", 0),
+            C::DarkGray,
+            "로컬은 흐린 회색"
         );
         assert_eq!(
-            size_color,
-            ratatui::style::Color::LightYellow,
-            "사이즈 다름 이름도 같은 색"
+            color_of("remote_newer.txt", 1),
+            C::LightRed,
+            "원격이 새로우면 원격 붉게"
+        );
+        assert!(rows[ry].contains(" R "), "원격 쪽 R 표시: {}", rows[ry]);
+
+        // 크기 다름 — 날짜가 더 나중인 원격이 붉고, 왼쪽은 회색. 양쪽에 ≠ 표시.
+        let sy = find_row("size_diff.txt");
+        assert_eq!(
+            color_of("size_diff.txt", 0),
+            C::DarkGray,
+            "날짜가 이른 로컬은 회색"
         );
         assert_eq!(
-            newer_color,
-            ratatui::style::Color::LightGreen,
-            "새로움 이름도 같은 색"
+            color_of("size_diff.txt", 1),
+            C::LightRed,
+            "날짜가 나중인 원격은 붉게"
         );
-        assert_ne!(size_color, newer_color, "두 상태가 다른 색");
+        assert_eq!(rows[sy].matches('≠').count(), 2, "양쪽 ≠: {}", rows[sy]);
+
+        // 새로 추가 — 로컬만(왼쪽) 푸르게, 원격만(오른쪽) 푸르게.
+        let ay = find_row("added_local.txt");
+        assert_eq!(
+            color_of("added_local.txt", 0),
+            C::LightBlue,
+            "로컬에 새로 생긴 것은 푸르게"
+        );
+        assert!(rows[ay].contains(" + "), "왼쪽 + 표시: {}", rows[ay]);
+        let by = find_row("added_remote.txt");
+        assert_eq!(
+            color_of("added_remote.txt", 0),
+            C::LightBlue,
+            "원격에 새로 생긴 것은 푸르게"
+        );
+        assert!(rows[by].contains(" - "), "오른쪽 - 표시: {}", rows[by]);
+
+        // 같은 항목은 흐린 회색.
+        assert_eq!(color_of("same.txt", 0), C::DarkGray, "같은 항목은 회색");
+        assert_eq!(
+            color_of("same.txt", 1),
+            C::DarkGray,
+            "같은 항목은 회색(양쪽)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

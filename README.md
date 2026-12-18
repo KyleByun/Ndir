@@ -521,10 +521,13 @@ Register a server once, then copy files or folders to it over SFTP.
   the change orange) and its own yellow line above the footer says `⚠ comparison limited`
   even at 80 columns — equal lines are never reported as changed, and a one-sided row in
   that block is marked uncertain instead of "local only"/"remote only". A
-  folder–folder compare runs the full tree compare. Each compare row shows `=` same, `+`
-  local only, `L` local newer, `≠` size differs, `-` remote only, `R` remote newer, `!` type
-  differs, and the rows are colour-coded: `≠` yellow, `L` light green, `R` light cyan,
-  `+` green, `-` cyan, `!` light red. For a folder compare `c` uploads the changed files and `a`
+  folder–folder compare runs the full tree compare in a **two-pane Beyond-Compare style
+  window**: the left half lists the local items (mark · name · size · modified), the right
+  half the remote items, aligned on the same rows. Colours say what changed: the side with
+  the **newer modified date is red** (`L` local newer, `R` remote newer; for a size-only
+  difference the later date decides, and if the dates match both sides are red with `≠`),
+  an item that exists on **one side only is blue** (`+` local only, `-` remote only), a
+  file-vs-folder mismatch is light magenta with `!`, and identical items stay grey. For a folder compare `c` uploads the changed files and `a`
   uploads every local file to the compared remote folder; `Esc` closes the window (and
   `Esc` while the compare is still running cancels it). Folders that could not be read are
   never dropped silently: the window shows a yellow `… could not be read — press w for
@@ -1110,9 +1113,12 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   줄을 변경으로 단정하지 않고 `?` 를 둔 회색(현재 묶음은 밝은 회색, 주황이 아님)으로 칠하며
   아래 **제 줄**에 노란 `⚠ comparison limited` 를 80열에서도 보이게 표시합니다 — 그 안의
   한쪽만 있는 줄도 확정(로컬만/원격만)이 아니라 불확실로 표시합니다. 폴더
-  비교는 트리 전체를 비교하며 행마다 `=` 같음, `+` 로컬만, `L` 로컬이 새로움, `≠` 크기
-  다름, `-` 원격만, `R` 원격이 새로움, `!` 종류 다름 표시에 색을 달리합니다(`≠` 노랑,
-  `L` 연초록, `R` 하늘, `+` 초록, `-` 하늘, `!` 빨강). 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
+  비교는 트리 전체를 **Beyond Compare 식 좌우 두 칸 창**에서 보여 줍니다 — 왼쪽 칸은 로컬
+  항목(표시 · 이름 · 크기 · 수정 시각), 오른쪽 칸은 원격 항목을 같은 줄에 맞춰 놓습니다.
+  색으로 무엇이 바뀌었는지 알려 줍니다: **수정 시각이 더 나중인(변경된) 쪽이 붉은색**
+  (`L` 로컬이 새로움, `R` 원격이 새로움; 크기만 다르면 날짜를 견줘 늦은 쪽이 붉고, 날짜도
+  같으면 양쪽 다 붉게 `≠`), **한쪽에만 새로 생긴 항목은 푸른색**(`+` 로컬만, `-` 원격만),
+  파일↔폴더가 다른 항목은 자홍(`!`), 같은 항목은 회색입니다. 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
   파일을 비교한 원격 폴더로 올리고 `Esc` 로 닫습니다(비교가 도는 중 `Esc` 는 취소).
   읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽지 못함 — w 로 상세` 와 첫
   경로를 보여 주고 **`w`** 를 누르면 모든 경로와 원인을 전체 목록으로 보여 줍니다(그릴

@@ -29,19 +29,6 @@ pub enum CompareState {
 }
 
 impl CompareState {
-    /// 목록에 찍는 한 글자 표시.
-    pub fn mark(self) -> &'static str {
-        match self {
-            CompareState::Same => "=",
-            CompareState::LocalOnly => "+",
-            CompareState::RemoteOnly => "-",
-            CompareState::LocalNewer => "L",
-            CompareState::RemoteNewer => "R",
-            CompareState::SizeDiffers => "≠",
-            CompareState::TypeDiffers => "!",
-        }
-    }
-
     /// 업로드해야 할 변경인지(로컬이 있거나 내용이 다른 상태).
     pub fn is_change(self) -> bool {
         matches!(

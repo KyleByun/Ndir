@@ -1965,6 +1965,17 @@ impl App {
             KeyCode::PageDown => st.sel = (st.sel + 10).min(len.saturating_sub(1)),
             KeyCode::Home => st.sel = 0,
             KeyCode::End => st.sel = len.saturating_sub(1),
+            // F3 다음 차이, F4 이전 차이 — 같은 항목은 건너뛴다(파일 차이 화면과 같은 키).
+            KeyCode::F(3) => {
+                if let Some(pos) = next_compare_diff(&st.result.rows, st.sel, true) {
+                    st.sel = pos;
+                }
+            }
+            KeyCode::F(4) => {
+                if let Some(pos) = next_compare_diff(&st.result.rows, st.sel, false) {
+                    st.sel = pos;
+                }
+            }
             KeyCode::Char('c') | KeyCode::Char('C') if st.choose_scope => {
                 self.modal = Modal::Compare(st);
                 self.compare_start_upload(crate::ssh::compare::UploadScope::Changed);
@@ -2747,6 +2758,21 @@ fn view_key_action(st: &mut ViewState, key: KeyEvent, h: usize) -> ViewKeyResult
             ViewKeyResult::Stay
         }
         _ => ViewKeyResult::Stay,
+    }
+}
+
+/// 폴더 비교에서 다음(forward)/이전 차이 줄의 위치 — 같은 항목은 건너뛴다(끝에서 돌지 않음).
+fn next_compare_diff(
+    rows: &[crate::ssh::compare::CompareRow],
+    from: usize,
+    forward: bool,
+) -> Option<usize> {
+    if forward {
+        (from + 1..rows.len()).find(|&i| rows[i].state != crate::ssh::compare::CompareState::Same)
+    } else {
+        (0..from)
+            .rev()
+            .find(|&i| rows[i].state != crate::ssh::compare::CompareState::Same)
     }
 }
 
