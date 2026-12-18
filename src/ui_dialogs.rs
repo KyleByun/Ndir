@@ -1571,6 +1571,9 @@ const DIFF_MISSING_BG: Color = Color::Indexed(236);
 const DIFF_UNCERTAIN_BG: Color = Color::Indexed(238);
 /// 그 구간 중 지금 보고 있는 묶음 — 일반 변경의 주황과 구분되는 밝은 회색.
 const DIFF_UNCERTAIN_CURRENT_BG: Color = Color::Indexed(246);
+/// 파일 비교 커서 막대 — 왼쪽(로컬)은 파랑, 오른쪽(원격)은 자주. 하단 두 줄도 같은 색을 쓴다.
+const DIFF_CURSOR_LEFT_BG: Color = Color::Indexed(25);
+const DIFF_CURSOR_RIGHT_BG: Color = Color::Indexed(91);
 
 /// 차이 화면 한쪽(왼쪽 또는 오른쪽)의 한 줄 스팬 — 줄 번호와 내용, 폭을 꼭 채운다.
 fn diff_side_spans(
@@ -1580,7 +1583,7 @@ fn diff_side_spans(
     kind: crate::diff::RowKind,
     current: bool,
     selected: bool,
-    sel: Style,
+    cursor_bg: Color,
 ) -> Vec<Span<'static>> {
     use crate::diff::RowKind;
     if width == 0 {
@@ -1589,8 +1592,8 @@ fn diff_side_spans(
     let uncertain = kind == RowKind::Uncertain;
     let changed = kind.is_diff();
     let (bg, fg) = if selected {
-        // 커서가 놓인 줄 — 다른 팝업과 같은 선택 막대로 칠한다.
-        (sel.bg, sel.fg.unwrap_or(Color::White))
+        // 커서가 놓인 줄 — 왼쪽/오른쪽 칸마다 다른 색의 막대로 칠한다.
+        (Some(cursor_bg), Color::White)
     } else if uncertain && current {
         (Some(DIFF_UNCERTAIN_CURRENT_BG), Color::White)
     } else if current {
@@ -1608,7 +1611,7 @@ fn diff_side_spans(
     if let Some(b) = bg {
         style = style.bg(b);
     }
-    if selected && sel.add_modifier.contains(Modifier::BOLD) {
+    if selected {
         style = style.add_modifier(Modifier::BOLD);
     }
     let gutter_w = gutter.min(width);
@@ -1697,7 +1700,14 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
     } else {
         st.diff.hunk_range(st.cur_hunk)
     };
-    let cursor_style = sel_style(app);
+    let left_cursor = Style::default()
+        .fg(Color::White)
+        .bg(DIFF_CURSOR_LEFT_BG)
+        .add_modifier(Modifier::BOLD);
+    let right_cursor = Style::default()
+        .fg(Color::White)
+        .bg(DIFF_CURSOR_RIGHT_BG)
+        .add_modifier(Modifier::BOLD);
     let mut lines: Vec<Line> = Vec::new();
     for (i, row) in st
         .diff
@@ -1717,11 +1727,11 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
             row.kind,
             current,
             selected,
-            cursor_style,
+            DIFF_CURSOR_LEFT_BG,
         );
         // 불확정 행은 가운데 칸에 `?` 를 둬 색이 비슷해도 단정하지 않은 줄임을 알린다.
         let (sep, sep_style) = if selected {
-            ("│", cursor_style)
+            ("│", left_cursor)
         } else if row.kind == crate::diff::RowKind::Uncertain {
             ("?", Style::default().fg(Color::Yellow))
         } else {
@@ -1735,7 +1745,7 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
             row.kind,
             current,
             selected,
-            cursor_style,
+            DIFF_CURSOR_RIGHT_BG,
         ));
         lines.push(Line::from(spans));
     }
@@ -1777,16 +1787,15 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
     if detail_h == 2 {
         // 커서가 놓인 줄의 왼쪽/오른쪽 문자열을 화면 너비로 길게 — 긴 줄도 다 읽을 수 있게.
         let row = st.diff.rows.get(sel);
-        let mut detail = |mark: &str, cell: Option<&(usize, String)>, y: u16| {
+        // 하단 두 줄도 커서 막대와 같은 색(왼쪽 파랑·오른쪽 자주)으로 칠해 어느 쪽 줄인지
+        // 한눈에 알게 한다.
+        let mut detail = |mark: &str, cell: Option<&(usize, String)>, y: u16, style: Style| {
             let text = cell.map(|(_, t)| t.as_str()).unwrap_or("");
             let line = trunc(&format!(" {mark} {text}"), width);
             let pad = width.saturating_sub(line.width());
             frame.render_widget(
-                Paragraph::new(Span::styled(
-                    format!("{line}{}", " ".repeat(pad)),
-                    Style::default().fg(Color::White),
-                ))
-                .style(popup_style(app)),
+                Paragraph::new(Span::styled(format!("{line}{}", " ".repeat(pad)), style))
+                    .style(popup_style(app)),
                 Rect::new(inner.x, y, inner.width, 1),
             );
         };
@@ -1794,11 +1803,13 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
             "◀",
             row.and_then(|r| r.left.as_ref()),
             inner.y + inner.height - 2,
+            left_cursor,
         );
         detail(
             "▶",
             row.and_then(|r| r.right.as_ref()),
             inner.y + inner.height - 1,
+            right_cursor,
         );
     }
 }
@@ -2603,9 +2614,9 @@ fn help_lines() -> Vec<String> {
         #[cfg(not(target_os = "macos"))]
         "  Alt-P: pick the counterpart on the other side, then compare (files or folders)".to_string(),
         "  Ctrl-Shift-R (or Shift-R): reload the remote folder (same as Alt-R)".to_string(),
-        "  File compare: side-by-side diff, cursor bar (Up/Down; scroll only past the page), F3/F4 next/prev"
+        "  File compare: side-by-side diff, cursor bar (blue left / magenta right; Up/Down; scroll only past the page)"
             .to_string(),
-        "  Bottom two rows of the file compare show the cursor line in full (left above, right below)"
+        "  Bottom two rows show the cursor line in full (left above, right below) in the same blue/magenta"
             .to_string(),
         "  Folder compare (LOCAL | REMOTE): folder tree (Enter/Right expand, Left collapse), . hidden toggle"
             .to_string(),
@@ -5789,9 +5800,29 @@ mod c26_ui_tests {
             let x = rows[y as usize].find(needle).unwrap() as u16;
             buf[(x, y)].bg
         };
-        let sel_bg = crate::ui::color(app.cfg.theme.sel_bg);
-        assert_eq!(bg_of("left-L"), sel_bg, "커서 줄에 선택 막대");
-        assert_ne!(bg_of("one"), sel_bg, "커서가 아닌 줄에는 막대가 없다");
+        // 커서 막대는 왼쪽(파랑)·오른쪽(자주)이 서로 다르고, 하단 두 줄도 같은 색을 쓴다.
+        let left_bg = bg_of("left-L");
+        let right_bg = bg_of("right-R");
+        assert_eq!(left_bg, C::Indexed(25), "왼쪽 커서 막대는 파랑");
+        assert_eq!(right_bg, C::Indexed(91), "오른쪽 커서 막대는 자주");
+        let left_detail_y = (rows.len() - 4) as u16;
+        let right_detail_y = (rows.len() - 3) as u16;
+        let mark_bg = |y: u16, mark: char| -> C {
+            let x = rows[y as usize].find(mark).expect("표시") as u16;
+            buf[(x, y)].bg
+        };
+        assert_eq!(
+            mark_bg(left_detail_y, '◀'),
+            left_bg,
+            "하단 왼쪽 줄은 커서 막대와 같은 색"
+        );
+        assert_eq!(
+            mark_bg(right_detail_y, '▶'),
+            right_bg,
+            "하단 오른쪽 줄은 커서 막대와 같은 색"
+        );
+        assert_ne!(bg_of("one"), left_bg, "커서가 아닌 줄에는 막대가 없다");
+        assert_ne!(bg_of("one"), right_bg, "커서가 아닌 줄에는 막대가 없다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

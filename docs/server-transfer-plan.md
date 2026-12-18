@@ -822,3 +822,13 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 - `diff_side_spans` 에 `selected`·`sel` 인자 추가(선택 줄은 테마 선택 배경).
 - 테스트: `file_compare_shows_the_cursor_bar_and_both_lines_at_the_bottom`,
   `file_compare_scrolls_only_when_the_cursor_leaves_the_view`.
+
+## 46. 파일 비교 — 커서 막대 왼쪽/오른쪽 색 구분, 하단 두 줄도 같은 색 (2026-12-18)
+
+- `DIFF_CURSOR_LEFT_BG = Indexed(25)`(파랑), `DIFF_CURSOR_RIGHT_BG = Indexed(91)`(자주).
+  `diff_side_spans` 의 `sel: Style` 인자를 `cursor_bg: Color` 로 바꿔 왼쪽/오른쪽 칸이 각자의
+  막대 색을 쓰게 했다(굵게, 흰 글자). 선택 줄의 가운데 구분선은 왼쪽 막대 색.
+- `draw_filediff` 의 하단 두 줄(`◀ 왼쪽` / `▶ 오른쪽`)도 같은 `left_cursor`/`right_cursor`
+  스타일로 채워 커서 막대와 색을 맞춘다.
+- 테스트: `file_compare_shows_the_cursor_bar_and_both_lines_at_the_bottom` — 왼쪽 Indexed(25),
+  오른쪽 Indexed(91), 하단 `◀`/`▶` 줄의 배경이 각각 같은 색, 커서가 아닌 줄은 아니다.
