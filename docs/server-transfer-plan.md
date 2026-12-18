@@ -898,3 +898,23 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 - 테스트: `compare_copy_confirm_is_drawn_over_the_folder_compare`,
   `compare_copy_arrows_are_clickable_with_the_mouse`, `diff_save_confirm_is_drawn_over_the_file_compare`,
   기존 렌더 테스트에 `│→│≠│←│` / `│ │=│ │` 검증 추가.
+
+## 49. C43 리뷰 수정 + 다른 파일에만 화살표·≠, 상위 폴더로 나오면 커서 유지 (2026-12-19)
+
+- **화살표·`≠` 는 실제로 다른 항목에만**: `CompareState::is_different()`(LocalOnly | RemoteOnly |
+  SizeDiffers | TypeDiffers) 추가. 폴더 비교의 `differs`·`folder_has_changes`·`can_copy` 가
+  `state != Same` 대신 `is_different()` 를 쓴다 — 수정 시각만 다른 Newer(L/R)는 붉은색으로만
+  보여 주고 가운데 `=`·화살표 없음(같은 파일로 취급, Space 로 표시하면 복사 가능).
+- **[P1] 로컬 폴더 비교 `←` 확인창 목적지**: `compare_copy_selected` 의 `(Left, Some(_))` 목적지를
+  `left_root` 로 고침(전에는 오른쪽 폴더를 표시). 확인 문구와 실제 복사 대상이 같은 폴더.
+- **[P2] 저장 확인창 오른쪽 클릭**: `cancel_modal` 의 `Modal::Confirm` 에서 `ConfirmAction::DiffSave
+  { side }` 는 `diff_save_answer(side, false)` 로 "아니오" 와 같게 처리(다음 쪽을 묻거나 닫는다 —
+  수정한 비교 상태를 잃지 않는다). `CompareCopy` 는 `compare_copy` 를 비우고 `return_modal` 복원.
+- **상위 폴더로 나오면 커서 유지**: `App::chdir`·`go_prev` 뒤 `select_leaving_child` 가 방금 나온
+  하위 폴더 이름에 커서를 둔다. 원격 창도 `RemotePaneState::apply_list` 에서 경로가 하위 폴더의
+  부모로 바뀌면 그 폴더 이름을 선택한다.
+- 테스트: `going_back_to_the_parent_puts_the_cursor_on_the_folder_we_left`,
+  `remote_pane_puts_the_cursor_on_the_folder_we_left_when_going_up`,
+  `right_click_on_save_confirm_answers_no_and_keeps_the_edited_diff_flow`,
+  `folder_compare_arrow_copies_a_file_both_directions_after_confirm`(← 목적지 확인),
+  `compare_copy_arrows_are_clickable_with_the_mouse`(← 클릭 목적지), 폴더 비교 렌더 테스트 갱신.

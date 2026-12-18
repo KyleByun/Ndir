@@ -29,6 +29,20 @@ pub enum CompareState {
 }
 
 impl CompareState {
+    /// 화면의 복사 화살표·`≠` 표시 대상 — 실제로 다른 항목(한쪽에만 있거나 크기·종류가 다름).
+    ///
+    /// 수정 시각만 다른 Newer 상태(같은 크기)는 붉은색으로 보여 줄 뿐 "다른 파일"로 치지
+    /// 않는다 — 내용이 같은데 시각만 다른 파일에까지 화살표가 뜨지 않게.
+    pub fn is_different(self) -> bool {
+        matches!(
+            self,
+            CompareState::LocalOnly
+                | CompareState::RemoteOnly
+                | CompareState::SizeDiffers
+                | CompareState::TypeDiffers
+        )
+    }
+
     /// 업로드해야 할 변경인지(로컬이 있거나 내용이 다른 상태).
     pub fn is_change(self) -> bool {
         matches!(

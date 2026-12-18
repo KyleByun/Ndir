@@ -4993,6 +4993,11 @@ fn folder_compare_arrow_copies_a_file_both_directions_after_confirm() {
                 "오른쪽으로 복사 표시: {}",
                 st.message
             );
+            assert!(
+                st.message.contains(&right.display().to_string()),
+                "→ 목적지는 오른쪽 폴더: {}",
+                st.message
+            );
         }
         other => panic!("복사 확인창이어야 한다: {}", modal_name(other)),
     }
@@ -5046,11 +5051,24 @@ fn folder_compare_arrow_copies_a_file_both_directions_after_confirm() {
         crossterm::event::KeyModifiers::NONE,
     );
     match &app.modal {
-        Modal::Confirm(st) => assert!(
-            st.message.contains("←"),
-            "왼쪽으로 복사 표시: {}",
-            st.message
-        ),
+        Modal::Confirm(st) => {
+            assert!(
+                st.message.contains("←"),
+                "왼쪽으로 복사 표시: {}",
+                st.message
+            );
+            // 목적지는 왼쪽 폴더여야 한다 — 확인 문구와 실제 복사 대상이 같은 곳.
+            assert!(
+                st.message.contains(&left.display().to_string()),
+                "← 목적지는 왼쪽 폴더: {}",
+                st.message
+            );
+            assert!(
+                !st.message.contains(&right.display().to_string()),
+                "← 확인창에 오른쪽 폴더가 나오면 안 된다: {}",
+                st.message
+            );
+        }
         other => panic!("복사 확인창이어야 한다: {}", modal_name(other)),
     }
     press(
@@ -5256,6 +5274,148 @@ fn file_compare_asks_both_sides_in_order_when_both_changed() {
         std::fs::read(right.join("a.txt")).unwrap(),
         b"r1\nr2\nr3\n",
         "오른쪽은 아니오라 저장하지 않았다"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 상위 폴더로 나올 때 방금 있던 하위 폴더에 커서가 있어야 한다(맨 위로 튀지 않는다).
+#[test]
+fn going_back_to_the_parent_puts_the_cursor_on_the_folder_we_left() {
+    let base = std::env::temp_dir().join(format!("ndir_curback_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let sub = base.join("sub");
+    let inner = sub.join("deep");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(base.join("aaa.txt"), b"a").unwrap();
+    std::fs::write(base.join("zzz.txt"), b"z").unwrap();
+    std::fs::write(sub.join("inner.txt"), b"i").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(base.clone()));
+    app.refresh();
+    // sub 폴더로 들어간다(커서는 맨 위).
+    app.chdir(sub.clone());
+    assert_eq!(app.sel, 0, "들어간 폴더에서는 처음에서 시작");
+    // 상위로 나오면(sub 로 들어왔던 자리) 커서가 sub 에 있어야 한다.
+    app.go_parent();
+    assert_eq!(app.cwd, base);
+    let cur = app
+        .current_entry()
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
+    assert_eq!(cur, "sub", "나온 폴더(sub)에 커서");
+    // deep 폴더로 들어갔다가 Ctrl-Backspace(상위) 로 나와도 deep 에 커서.
+    app.chdir(inner.clone());
+    app.go_parent();
+    assert_eq!(app.cwd, sub);
+    let cur = app
+        .current_entry()
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
+    assert_eq!(cur, "deep", "나온 폴더(deep)에 커서");
+    // go_prev(직전 폴더) 로 돌아올 때도 그 폴더가 하위 폴더면 그 자리에 커서.
+    app.chdir(inner.clone());
+    app.go_prev();
+    assert_eq!(app.cwd, sub);
+    let cur = app
+        .current_entry()
+        .map(|e| e.name.clone())
+        .unwrap_or_default();
+    assert_eq!(cur, "deep", "직전 폴더에서 나온 하위 폴더(deep) 자리");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 파일 비교 저장 확인창을 마우스 오른쪽 버튼으로 닫아도 키보드 n 과 같이 "저장하지 않음"
+/// 으로 답한다 — 수정하던 비교 화면을 잃지 않는다(양쪽 고친 경우 다음 쪽을 이어서 묻는다).
+#[test]
+fn right_click_on_save_confirm_answers_no_and_keeps_the_edited_diff_flow() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let base = std::env::temp_dir().join(format!("ndir_diffrclick_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (left, right) = (base.join("left"), base.join("right"));
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    std::fs::write(left.join("a.txt"), b"l1\nl2\n").unwrap();
+    std::fs::write(right.join("a.txt"), b"r1\nr2\n").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(left.clone()));
+    app.refresh();
+    app.local_compare_folders(left.clone(), right.clone());
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        matches!(app.modal, Modal::FileDiff(_)),
+        "파일 비교 창: {}",
+        modal_name(&app.modal)
+    );
+    // 왼쪽(→) · 오른쪽(←) 둘 다 고친다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Left,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    // Esc → 첫 번째 저장 확인(왼쪽). 오른쪽 버튼으로 닫으면 "아니오" 로 답한다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        matches!(&app.modal, Modal::Confirm(st) if st.title == "Save"),
+        "첫 저장 확인: {}",
+        modal_name(&app.modal)
+    );
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 1,
+        row: 1,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    // 다음 쪽(오른쪽)을 이어서 묻는다 — 수정된 비교 상태가 살아 있다.
+    assert!(
+        matches!(&app.modal, Modal::Confirm(st) if st.title == "Save"),
+        "오른쪽 저장 확인이 이어서: {}",
+        modal_name(&app.modal)
+    );
+    assert!(
+        app.pending_diff_save.is_some(),
+        "수정하던 비교 상태가 남아 있다"
+    );
+    // 이번엔 키보드 n — 다 물었으니 저장하지 않고 폴더 비교로 돌아간다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('n'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        matches!(app.modal, Modal::Compare(_)),
+        "묻기가 끝나면 비교 화면: {}",
+        modal_name(&app.modal)
+    );
+    assert!(app.pending_diff_save.is_none(), "흐름 상태 정리");
+    assert_eq!(
+        std::fs::read(left.join("a.txt")).unwrap(),
+        b"l1\nl2\n",
+        "왼쪽은 저장하지 않는다(아니오)"
+    );
+    assert_eq!(
+        std::fs::read(right.join("a.txt")).unwrap(),
+        b"r1\nr2\n",
+        "오른쪽도 저장하지 않는다(아니오)"
     );
     drop(app);
     let _ = std::fs::remove_dir_all(&base);

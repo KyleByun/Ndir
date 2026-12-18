@@ -639,6 +639,17 @@ pub struct App {
     pub tree_after_task: bool,
 }
 
+/// 상위 폴더로 돌아온 직후 — 방금 나온 폴더(하위 폴더) 이름에 커서를 둔다.
+fn select_leaving_child(app: &mut App, left: &std::path::Path) {
+    let Some(name) = left.file_name() else {
+        return;
+    };
+    if left.parent() != Some(app.cwd.as_path()) {
+        return;
+    }
+    app.select_name(&name.to_string_lossy());
+}
+
 impl App {
     pub fn new(cfg: Config, start: Option<PathBuf>) -> App {
         let cwd = start
@@ -928,7 +939,8 @@ impl App {
             self.status = format!("Permission denied: {}", path.display());
             return;
         }
-        self.prev_dirs.push(self.cwd.clone());
+        let from = self.cwd.clone();
+        self.prev_dirs.push(from.clone());
         if self.prev_dirs.len() > 40 {
             self.prev_dirs.remove(0);
         }
@@ -939,6 +951,8 @@ impl App {
         self.marked.clear();
         self.save_last_dir();
         self.refresh();
+        // 상위 폴더로 나오면 방금 있던 폴더(하위 폴더)에 커서를 둔다 — 맨 위로 튀지 않게.
+        select_leaving_child(self, &from);
     }
 
     pub fn go_parent(&mut self) {
@@ -965,10 +979,12 @@ impl App {
         if let Some(p) = self.prev_dirs.pop() {
             let cur = self.cwd.clone();
             self.cwd = p;
-            self.prev_dirs.push(cur);
+            self.prev_dirs.push(cur.clone());
             self.sel = 0;
             self.filter = None;
             self.refresh();
+            // 바로 전에 있던 폴더가 지금 폴더의 하위 폴더면 그 폴더에 커서를 둔다.
+            select_leaving_child(self, &cur);
         }
     }
 

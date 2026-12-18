@@ -437,7 +437,8 @@ Register a server once, then copy files or folders to it over SFTP.
   in the same style as the local one (name, size, time, and the same 2–4 column layout —
   `Ctrl-Left`/`Ctrl-Right` changes both panes). It uses the **same keys as the local list**,
   applied to the remote folder: `Enter` on a folder opens it (on a file it views it),
-  `Backspace` or the `..` row goes up, `Left`/`Right` move by column, `Home`/`End`/`PgUp`/
+  `Backspace` or the `..` row goes up (the cursor lands on the folder you just left, both
+  in the local and the remote list), `Left`/`Right` move by column, `Home`/`End`/`PgUp`/
   `PgDn` move, `.` toggles hidden files, `Space` marks an item, `Ctrl-A` marks/unmarks all,
   `t` types a path to jump to, `F2`/`Ctrl-V` views the selected file, `F1`–`F9` (also with
   Shift/Ctrl) run the configured hotkeys — with the server pane focused a hotkey that uses
@@ -555,9 +556,12 @@ Register a server once, then copy files or folders to it over SFTP.
   compare with the fold state and selection kept. Between the two panes is a **three-cell
   strip divided by vertical lines**: `│ → │ =·≠ │ ← │` — left cell the copy-right arrow,
   middle `=` (same) or `≠` (different), right cell the copy-left arrow. The **arrows show
-  on rows that differ**; on a row that matches they are hidden until you **select it with
-  `Space`** (a `*` mark appears, as in the main list) — so an identical file can be copied
-  too. Clicking an arrow with the mouse copies that item; the keys work as well: on a file
+  only on rows whose content/size/type really differ** (one side only, size differs, type
+  differs, or a folder holding such a change) — a file whose **modification time alone**
+  differs is drawn in the newer-side red with `L`/`R` but is *not* treated as a different
+  file: its middle cell stays `=` with no arrows. A matching row can still be copied —
+  **select it with `Space`** (a `*` mark appears, as in the main list) and its arrows
+  appear. Clicking an arrow with the mouse copies that item; the keys work as well: on a file
   row `Right` (`→`) copies the file to the right and `Left` (`←`) copies it to the left
   (`Alt+Right` / `Alt+Left` does the same for a folder row and its whole tree). Each copy
   asks `Copy → <item> to <dest>?` in a **confirmation box drawn on top of the compare
@@ -1089,7 +1093,8 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   오갑니다(`Alt-N` 도 창으로 포커스를 준다). 창은 로컬 목록과 **같은 모양의 원격 파일
   목록**입니다(이름·크기·시각, 열 수도 같은 2~4열 — `Ctrl-Left`/`Ctrl-Right` 로 두 창이
   함께 바뀝니다). **로컬 목록과 같은 키**를 원격 폴더에 대해 씁니다: 폴더에서 `Enter`
-  로 들어가고(파일에서는 보기), `Backspace` 또는 `..` 행으로 올라가며, `Left`/`Right` 는
+  로 들어가고(파일에서는 보기), `Backspace` 또는 `..` 행으로 올라가면 방금 나온 폴더에
+  커서가 머무릅니다(로컬·원격 목록 모두), `Left`/`Right` 는
   열 이동, `Home`/`End`/`PgUp`/`PgDn` 이동, `.` 숨김, `Space` 표시, `Ctrl-A` 전체
   표시/해제, `t` 경로 직접 입력, `F2`/`Ctrl-V` 선택한 파일 보기, `F1`~`F9`(Shift·Ctrl 조합도)
   는 설정된 hotkey 실행 — 서버 창에서 `%f`/`%F` 를 쓰는 hotkey(예: `nano %f`)는 원격 파일을
@@ -1179,8 +1184,10 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   차이 화면)로 열고, `Esc` 를 누르면 접기·펼침과 선택을 그대로 둔 채 폴더 비교로 돌아옵니다.
   두 칸 사이에는 **세로선으로 구분된 3칸 띠**(`│ → │ =·≠ │ ← │`)가 있습니다 — 왼쪽 칸은 오른쪽으로
   복사 화살표, 가운데는 `=`(같음) 또는 `≠`(다름), 오른쪽 칸은 왼쪽으로 복사 화살표입니다.
-  **화살표는 바뀐 줄에만** 뜨고, 같은 줄은 **`Space` 로 표시(선택)** 하면 `*` 표시와 함께 화살표가
-  떠서 같은 파일도 복사할 수 있습니다. 화살표를 **마우스로 클릭해도** 복사되고 키보드도 그대로
+  **화살표는 실제로 다른 줄에만** 뜹니다 — 한쪽에만 있는 항목, 크기 다름, 종류(파일↔폴더) 다름,
+  또는 그런 변경이 들어 있는 폴더. **수정 시각만 다른 파일**(`L`/`R`, 같은 크기)은 새로움 쪽이
+  붉게 칠해질 뿐 다른 파일로 치지 않으므로 가운데는 `=` 이고 화살표가 없습니다. 같은 줄도
+  **`Space` 로 표시(선택)** 하면 `*` 표시와 함께 화살표가 떠서 같은 파일도 복사할 수 있습니다. 화살표를 **마우스로 클릭해도** 복사되고 키보드도 그대로
   동작합니다 — 파일 줄에서 `Right`(`→`)는 그 파일을 오른쪽으로, `Left`(`←`)는 왼쪽으로 복사
   (`Alt+Right`/`Alt+Left` 는 폴더 줄과 그 아래 전체도 복사). 복사는 먼저 `Copy → <항목> to
   <대상>?` 확인(예/아니오)을 **폴더 비교 창 위에 뜨는 확인창**으로 묻고(비교창은 그대로 보임)

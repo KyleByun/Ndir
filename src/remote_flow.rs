@@ -1462,9 +1462,11 @@ impl App {
         } else {
             (Vec::new(), Vec::new())
         };
+        // 목적지 — `→` 는 오른쪽 폴더, `←` 는 왼쪽 폴더로 간다(확인 문구와 실제 복사 대상이
+        // 같은 폴더를 가리켜야 한다).
         let (dest, kind) = match (dir, &st.right_local) {
             (CompareCopyDir::Right, Some(right)) => (right.display().to_string(), "folder"),
-            (CompareCopyDir::Left, Some(right)) => (right.display().to_string(), "folder"),
+            (CompareCopyDir::Left, Some(_)) => (left_root.display().to_string(), "folder"),
             (CompareCopyDir::Right, None) => (
                 st.upload
                     .as_ref()

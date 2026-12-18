@@ -2734,6 +2734,7 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Middle strip (3 cells between lines): → copy right, =/≠ same or different, ← copy left; click an arrow or use keys"
             .to_string(),
+        "  Arrows/≠ appear only for truly different items (one side, size, type); mtime-only newer files get colour only".to_string(),
         "  File compare arrows show only on different lines; Esc asks to save the changed side(s), left then right"
             .to_string(),
         "  Folder compare (LOCAL | REMOTE): folder tree (Enter/Right expand, Left collapse), . hidden toggle"
@@ -4885,7 +4886,9 @@ fn draw_compare(
         let mut spans = compare_side_line(app, row, CompareSide::Local, left_w, selected, info);
         // 가운데 띠 — `→`(오른쪽으로 복사) `=`/`≠`(같은지 다른지) `←`(왼쪽으로 복사).
         // 화살표는 바뀐 줄이거나(다름) 스페이스로 표시한 줄(같아도 복사 가능)에만 뜬다.
-        let differs = row.state != crate::ssh::compare::CompareState::Same || folder_changes;
+        // 가운데 `≠`·화살표는 실제로 다른 항목(한쪽만·크기·종류)에만 — 시각만 다른 Newer 는
+        // 붉은색으로만 알리고 화살표를 띄우지 않는다(같으면 Space 로 표시해야 복사 가능).
+        let differs = row.state.is_different() || folder_changes;
         let show_arrows = differs || marked;
         let bar_style = if selected {
             sel_style(app)
@@ -5666,18 +5669,31 @@ mod c26_ui_tests {
             "원격만 있는 줄에 → 없음: {}",
             rows[by]
         );
+        // 수정 시각만 다른 줄(Newer)은 붉은색으로만 알리고 다른 파일로 치지 않는다 — 같은
+        // 크기·같은 내용일 수 있으므로 가운데는 `=` 이고 화살표가 없다(실제로 다른 줄에만 화살표).
         let ly = find_row("local_newer.txt");
         assert_eq!(
             rows[ly].matches('→').count(),
-            1,
-            "양쪽인 바뀐 줄 →: {}",
+            0,
+            "시각만 다른 줄엔 → 없음: {}",
             rows[ly]
         );
         assert_eq!(
             rows[ly].matches('←').count(),
-            1,
-            "양쪽인 바뀐 줄 ←: {}",
+            0,
+            "시각만 다른 줄엔 ← 없음: {}",
             rows[ly]
+        );
+        assert!(
+            rows[ly].contains("│ │=│ │"),
+            "시각만 다른 줄은 = 와 빈 화살표 칸: {}",
+            rows[ly]
+        );
+        let ry = find_row("remote_newer.txt");
+        assert!(
+            rows[ry].contains("│ │=│ │"),
+            "원격만 시각이 달라도 다른 파일이 아니다: {}",
+            rows[ry]
         );
         let sy = find_row("same.txt");
         assert_eq!(
@@ -5834,9 +5850,22 @@ mod c26_ui_tests {
                 },
                 CompareRow {
                     rel: "updated/b.txt".to_string(),
-                    state: CS::LocalNewer,
-                    local: Some(dent("updated/b.txt", false, 4, 200)),
+                    state: CS::SizeDiffers,
+                    local: Some(dent("updated/b.txt", false, 8, 200)),
                     remote: Some(dent("updated/b.txt", false, 4, 100)),
+                },
+                // 안에 시각만 다른 파일이 있는 폴더 — 다른 파일로 치지 않으므로 어두운 빨강.
+                CompareRow {
+                    rel: "touched".to_string(),
+                    state: CS::Same,
+                    local: Some(dent("touched", true, 0, 100)),
+                    remote: Some(dent("touched", true, 0, 100)),
+                },
+                CompareRow {
+                    rel: "touched/t.txt".to_string(),
+                    state: CS::LocalNewer,
+                    local: Some(dent("touched/t.txt", false, 4, 200)),
+                    remote: Some(dent("touched/t.txt", false, 4, 100)),
                 },
                 // 한쪽에만 새로 생긴 폴더 + 그 안 파일.
                 CompareRow {
@@ -5910,6 +5939,11 @@ mod c26_ui_tests {
             color_of("added_dir", 0),
             C::LightBlue,
             "새로 생긴 폴더는 푸르게"
+        );
+        assert_eq!(
+            color_of("touched", 0),
+            C::Red,
+            "시각만 다른 파일이 있는 폴더는 바뀐 것이 아니다(어두운 빨강)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

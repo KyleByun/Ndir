@@ -786,6 +786,45 @@ mod tests {
         assert!(st.status.contains("no such dir"));
     }
 
+    /// 상위 폴더로 나오면 방금 있던 하위 폴더에 커서가 있어야 한다(맨 위로 튀지 않는다).
+    #[test]
+    fn remote_pane_puts_the_cursor_on_the_folder_we_left_when_going_up() {
+        let mut st = loaded_pane(
+            "/home/kyle/work",
+            vec![
+                dir_entry("a_dir"),
+                dir_entry("deep"),
+                file_entry("x.txt", 1, 1),
+            ],
+        );
+        // `deep` 폴더로 들어간다.
+        st.pending = Some((2, "/home/kyle/work/deep".to_string()));
+        assert!(st.apply_list(
+            2,
+            "/home/kyle/work/deep",
+            Ok(vec![file_entry("inner.txt", 1, 1)])
+        ));
+        assert_eq!(st.path, "/home/kyle/work/deep");
+        assert_eq!(st.sel, 0);
+        // 상위로 나온다 — 커서가 deep 에.
+        st.pending = Some((3, "/home/kyle/work".to_string()));
+        assert!(st.apply_list(
+            3,
+            "/home/kyle/work",
+            Ok(vec![
+                dir_entry("a_dir"),
+                dir_entry("deep"),
+                file_entry("x.txt", 1, 1)
+            ])
+        ));
+        assert_eq!(st.path, "/home/kyle/work");
+        assert_eq!(
+            st.selected().map(|e| e.name.as_str()),
+            Some("deep"),
+            "나온 폴더(deep)에 커서"
+        );
+    }
+
     /// Shift-D 드라이브 목록의 처음 선택 — 소속 드라이브를 가장 긴 일치로 찾는다.
     #[test]
     fn remote_pane_finds_the_current_drive_index() {
@@ -1225,7 +1264,16 @@ impl RemotePaneState {
                 let keep_sel = if same_path {
                     self.selected().map(|e| e.name.clone())
                 } else {
-                    None
+                    // 상위 폴더로 나오면 방금 있던 하위 폴더에 커서를 둔다 — 맨 위로 튀지 않게.
+                    let old = self.path.clone();
+                    if crate::remote_flow::parent_of(&old) == new_path {
+                        old.rsplit('/')
+                            .next()
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
                 };
                 let keep_marked: HashSet<String> = if same_path {
                     std::mem::take(&mut self.marked)
@@ -1851,12 +1899,14 @@ impl CompareState {
         self.clamp_compare_sel();
     }
 
-    /// 그 폴더 아래에 같은 것이 아닌 항목이 있는지 — 폴더를 밝게 칠할지 판단한다.
+    /// 그 폴더 아래에 실제로 다른 항목(한쪽만·크기·종류)이 있는지 — 폴더를 밝게 칠할지,
+    /// 화살표를 띄울지 판단한다(시각만 다른 Newer 항목은 치지 않는다).
     pub fn folder_has_changes(&self, rel: &str) -> bool {
         let prefix = format!("{rel}/");
-        self.result.rows.iter().any(|r| {
-            r.rel.starts_with(&prefix) && r.state != crate::ssh::compare::CompareState::Same
-        })
+        self.result
+            .rows
+            .iter()
+            .any(|r| r.rel.starts_with(&prefix) && r.state.is_different())
     }
 }
 

@@ -1990,9 +1990,9 @@ impl App {
         st.sel = sel;
         let selected_row = visible.get(sel).map(|v| &st.result.rows[v.row]);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
-        // 이 줄에 복사 화살표가 뜨는지 — 바뀐 줄이거나 스페이스로 표시한 줄만 복사한다.
+        // 이 줄에 복사 화살표가 뜨는지 — 실제로 다른 줄이거나 스페이스로 표시한 줄만 복사한다.
         let can_copy = selected_row.is_some_and(|row| {
-            row.state != crate::ssh::compare::CompareState::Same
+            row.state.is_different()
                 || st.folder_has_changes(&row.rel)
                 || st.marked.contains(&row.rel)
         });
@@ -2717,7 +2717,18 @@ impl App {
                 }
                 self.restore_return_modal();
             }
-            Modal::Confirm(_) => self.restore_return_modal(),
+            // 파일 비교 저장 확인 — 키보드 Esc/n 과 같이 "저장하지 않음"으로 답하고 다음 쪽을
+            // 묻거나(수정된 비교 상태 보존) 닫는다. 일반 확인창만 아래 화면을 되살린다.
+            Modal::Confirm(st) => {
+                if let crate::app::ConfirmAction::DiffSave { side } = st.action {
+                    self.diff_save_answer(side, false);
+                } else {
+                    if matches!(st.action, crate::app::ConfirmAction::CompareCopy) {
+                        self.compare_copy = None;
+                    }
+                    self.restore_return_modal();
+                }
+            }
             Modal::Settings(_) => self.close_settings(),
             // 메시지 창을 마우스 오른쪽으로 닫아도 Esc 와 같이 아래 화면으로 돌아간다.
             Modal::Message(_) => self.restore_return_modal(),
