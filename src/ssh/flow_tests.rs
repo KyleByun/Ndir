@@ -16,6 +16,7 @@ fn wait_for(app: &mut App, mut pred: impl FnMut(&App) -> bool, what: &str) {
         app.poll_remote();
         app.poll_compare();
         app.poll_task();
+        approve_net_upload(app);
         if pred(app) {
             return;
         }
@@ -176,6 +177,21 @@ fn press(app: &mut App, code: crossterm::event::KeyCode, mods: crossterm::event:
     app.handle_key(crossterm::event::KeyEvent::new(code, mods));
 }
 
+/// 업로드 전 확인창(Yes/No)이 떠 있으면 Enter(yes)로 답한다(테스트 편의).
+fn approve_net_upload(app: &mut App) {
+    let pending = matches!(
+        &app.modal,
+        Modal::Confirm(st) if matches!(st.action, crate::app::ConfirmAction::NetUpload)
+    );
+    if pending {
+        press(
+            app,
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
+    }
+}
+
 /// 네트워크 창 목록에서 이름이 `name` 인 항목을 고른다.
 fn select_remote(app: &mut App, name: &str) {
     let st = app.net.as_mut().expect("network window");
@@ -195,6 +211,7 @@ fn wait_task(app: &mut App) {
         app.poll_remote();
         app.poll_compare();
         app.poll_task();
+        approve_net_upload(app);
         if matches!(app.modal, Modal::Conflict(_)) {
             press(
                 app,
@@ -892,7 +909,22 @@ fn alt_n_file_selection_uploads_without_compare() {
         app.compare_job.is_none(),
         "파일 복사는 compare 를 하지 않는다"
     );
-    assert!(app.task.is_some(), "바로 업로드가 시작된다");
+    // 이제는 무엇을 올릴지 확인창이 먼저 뜬다 — Enter(yes) 전에는 시작하지 않는다.
+    match &app.modal {
+        Modal::Confirm(st) => {
+            assert!(matches!(st.action, crate::app::ConfirmAction::NetUpload));
+            assert!(
+                st.message.contains("ds.js"),
+                "올릴 파일 목록: {}",
+                st.message
+            );
+            assert!(st.message.contains("dest"), "대상 폴더: {}", st.message);
+        }
+        other => panic!("업로드 확인창이어야 한다: {}", modal_name(other)),
+    }
+    assert!(app.task.is_none(), "확인 전에는 시작하지 않는다");
+    approve_net_upload(&mut app);
+    assert!(app.task.is_some(), "확인하면 업로드가 시작된다");
     wait_for(&mut app, |a| a.task.is_none(), "upload finish");
     assert_eq!(
         std::fs::read(dest.join("ds.js")).unwrap(),
@@ -1518,7 +1550,19 @@ fn starting_a_copy_cancels_the_running_compare() {
     );
     assert!(app.compare_job.is_none(), "비교 결과를 버린다");
     assert!(app.compare_ctx.is_none());
-    // 업로드 작업은 새 선택(B) 기준이다.
+    // 확인창에 새 선택(B)이 보이고, Enter(yes) 뒤 업로드 작업이 시작된다.
+    match &app.modal {
+        Modal::Confirm(st) => {
+            assert!(matches!(st.action, crate::app::ConfirmAction::NetUpload));
+            assert!(st.message.contains("B/"), "{}", st.message);
+        }
+        other => panic!("업로드 확인창이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
     assert!(app.task.is_some(), "B 를 올리는 작업이 시작된다");
     let h = app.task.as_ref().unwrap();
     assert_eq!(h.title, "Upload");
@@ -4105,4 +4149,296 @@ fn file_pick_can_show_hidden_files_in_a_hidden_only_folder() {
     }
     drop(app);
     std::fs::remove_dir_all(&local).ok();
+}
+
+#[test]
+fn closing_the_net_window_cancels_the_remote_transfer_and_clears_pending_work() {
+    use crate::remote_flow::{PendingDiff, PendingEdit};
+    use crate::task::TaskHandle;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("ndir_netclose_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.task = Some(TaskHandle {
+        title: "Upload".to_string(),
+        rx,
+        cancel: Arc::clone(&cancel),
+        done: 0,
+        total: 10,
+        done_bytes: 0,
+        total_bytes: 10,
+        current: String::new(),
+    });
+    app.pending_diff = Some(PendingDiff {
+        local_name: "a.txt".to_string(),
+        local_path: dir.join("a.txt"),
+        remote_name: "a.txt".to_string(),
+    });
+    app.pending_edit = Some(PendingEdit {
+        template: "nano %F".to_string(),
+        remote_dir: "/tmp".to_string(),
+        name: "a.txt".to_string(),
+    });
+
+    app.close_net_window();
+
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "닫으면 진행 중인 원격 전송을 취소한다"
+    );
+    assert!(app.pending_diff.is_none(), "대기 중인 비교 요청을 버린다");
+    assert!(app.pending_edit.is_none(), "대기 중인 편집 요청을 버린다");
+    assert!(app.remote.is_none() && app.net.is_none() && app.net_conn.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Ctrl-C 업로드는 먼저 무엇을 어디로 올릴지 Yes/No 확인창을 띄우고, Enter(yes) 전에는 시작하지 않는다.
+#[test]
+fn net_upload_asks_yes_no_before_starting_and_can_be_cancelled() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_upconfirm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("up.txt"), b"up").unwrap();
+    let dest = sshd.remote_dir("dest");
+
+    let mut app = setup(&sshd, &local);
+    select(&mut app, "up.txt");
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    enter_remote_dir(&mut app, "dest");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+
+    // Ctrl-C → 확인창만 뜨고 작업은 아직 시작하지 않는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('c'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(app.task.is_none(), "확인 전에는 업로드를 시작하지 않는다");
+    match &app.modal {
+        Modal::Confirm(st) => {
+            assert!(matches!(st.action, crate::app::ConfirmAction::NetUpload));
+            assert!(st.message.contains("Upload 1 item"), "{}", st.message);
+            assert!(st.message.contains("up.txt"), "올릴 파일: {}", st.message);
+            assert!(
+                st.message.contains(&dest.to_string_lossy().to_string()),
+                "대상: {}",
+                st.message
+            );
+        }
+        other => panic!("업로드 확인창이어야 한다: {}", modal_name(other)),
+    }
+
+    // Esc(no) → 취소. 아무것도 올라가지 않는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None));
+    assert!(app.task.is_none());
+    assert!(!dest.join("up.txt").exists(), "취소하면 올리지 않는다");
+
+    // 다시 Ctrl-C → Enter(yes) → 그때 업로드가 시작된다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('c'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(app.task.is_none(), "아직 확인 대기");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.task.is_some(), "Enter(yes) 후 업로드 시작");
+    wait_for(&mut app, |a| a.task.is_none(), "upload finish");
+    assert_eq!(std::fs::read(dest.join("up.txt")).unwrap(), b"up");
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// 서버에 같은 이름이 있으면 확인창에 미리 알리고, 업로드 중 덮어쓸지(Conflict) 묻는다.
+#[test]
+fn net_upload_prompts_before_overwriting_a_same_name_file() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_upover_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("same.txt"), b"new-content").unwrap();
+    let dest = sshd.remote_dir("dest");
+    std::fs::write(dest.join("same.txt"), b"old").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    select(&mut app, "same.txt");
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    enter_remote_dir(&mut app, "dest");
+    wait_for(&mut app, net_ready, "dest listing");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    );
+
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('c'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    match &app.modal {
+        Modal::Confirm(st) => {
+            assert!(
+                st.message
+                    .contains("Same name already exists on the server"),
+                "겹치는 이름을 미리 알린다: {}",
+                st.message
+            );
+            assert!(st.message.contains("same.txt"), "{}", st.message);
+        }
+        other => panic!("업로드 확인창이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+
+    // 워커가 원격의 같은 이름을 보고 덮어쓸지 묻는다.
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !matches!(app.modal, Modal::Conflict(_)) && Instant::now() < deadline {
+        app.poll_remote();
+        app.poll_task();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    match &app.modal {
+        Modal::Conflict(st) => {
+            assert!(st.dst.ends_with("same.txt"), "대상: {}", st.dst.display());
+            assert!(st.src.ends_with("same.txt"), "원본: {}", st.src.display());
+        }
+        other => panic!("덮어쓰기 확인창이어야 한다: {}", modal_name(other)),
+    }
+    assert_eq!(
+        std::fs::read(dest.join("same.txt")).unwrap(),
+        b"old",
+        "확인 전에는 기존 파일을 덮어쓰지 않는다"
+    );
+    // Enter = 첫 항목(Overwrite).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_for(&mut app, |a| a.task.is_none(), "upload finish");
+    assert_eq!(
+        std::fs::read(dest.join("same.txt")).unwrap(),
+        b"new-content",
+        "확인 후 덮어쓴다"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
+}
+
+/// sshd 없이도 확인창 문구·취소·진행을 검증한다(원격은 닫힌 포트로 연결 실패).
+#[test]
+fn net_upload_confirm_ui_without_a_server() {
+    use crate::remote_ui::{NetConn, RemotePaneState};
+    use crate::ssh::sftp::RemoteEntry;
+
+    let dir = std::env::temp_dir().join(format!("ndir_upui_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("up.txt"), b"up").unwrap();
+    std::fs::write(dir.join("same.txt"), b"new").unwrap();
+
+    // 확실히 닫힌 로컬 포트(연결 거부).
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut app = App::new(Config::default(), Some(dir.clone()));
+    app.refresh();
+    let mut def = ServerDef::blank();
+    def.name = "test".to_string();
+    def.host = "127.0.0.1".to_string();
+    def.port = port;
+    def.user = "user".to_string();
+    def.auth = AuthKind::Key;
+    app.net_conn = Some(NetConn {
+        server: def,
+        password: String::new(),
+    });
+    let mut pane = RemotePaneState::new("test", "/home/user", "/dest", &[]);
+    pane.busy = false;
+    pane.entries.push(RemoteEntry {
+        name: "same.txt".to_string(),
+        is_dir: false,
+        is_symlink: false,
+        size: 3,
+        mtime: None,
+    });
+    app.net = Some(pane);
+
+    // 같은 이름이 있는 파일을 고르면 확인창에 목록과 겹침 안내가 나온다.
+    select(&mut app, "same.txt");
+    app.begin_net_copy(false);
+    match &app.modal {
+        Modal::Confirm(st) => {
+            assert!(matches!(st.action, crate::app::ConfirmAction::NetUpload));
+            assert!(st.message.contains("Upload 1 item"), "{}", st.message);
+            assert!(st.message.contains("same.txt"), "{}", st.message);
+            assert!(st.message.contains("/dest"), "{}", st.message);
+            assert!(
+                st.message
+                    .contains("Same name already exists on the server"),
+                "겹침 안내: {}",
+                st.message
+            );
+        }
+        other => panic!("업로드 확인창이어야 한다: {}", modal_name(other)),
+    }
+    assert!(app.task.is_none(), "확인 전에는 시작하지 않는다");
+
+    // Esc → 취소, 아무 작업도 시작하지 않는다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None));
+    assert!(app.task.is_none());
+    assert!(app.pending_net_upload.is_none(), "보관한 요청도 지운다");
+    assert_eq!(app.status, "Upload cancelled");
+
+    // Enter(yes) → 작업이 만들어진다(연결은 실패하지만 확인 절차는 통과).
+    select(&mut app, "up.txt");
+    app.begin_net_copy(false);
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(app.task.is_some(), "Enter(yes) 후 업로드 작업이 시작된다");
+    wait_for(&mut app, |a| a.task.is_none(), "failed upload finish");
+    let _ = std::fs::remove_dir_all(&dir);
 }

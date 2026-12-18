@@ -67,6 +67,8 @@ pub struct RemoteInfo {
 pub struct RemoteSession {
     pub tx: Sender<RemoteCmd>,
     pub rx: Receiver<RemoteEvent>,
+    /// 창이 닫혀 세션이 버려졌는지 — 워커가 남은 대기 명령을 건너뛰고 바로 끝난다.
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RemoteSession {
@@ -74,8 +76,14 @@ impl RemoteSession {
     pub fn spawn(auth: UploadAuth) -> RemoteSession {
         let (ctx, crx) = channel();
         let (etx, erx) = channel();
-        std::thread::spawn(move || worker(auth, crx, etx));
-        RemoteSession { tx: ctx, rx: erx }
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_closed = std::sync::Arc::clone(&closed);
+        std::thread::spawn(move || worker(auth, crx, etx, worker_closed));
+        RemoteSession {
+            tx: ctx,
+            rx: erx,
+            closed,
+        }
     }
 
     pub fn list(&self, id: u64, path: &str) {
@@ -119,12 +127,19 @@ impl RemoteSession {
 
 impl Drop for RemoteSession {
     fn drop(&mut self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.tx.send(RemoteCmd::Close);
     }
 }
 
 /// 워커 스레드 본체 — 연결을 열고 명령을 하나씩 처리한다.
-fn worker(auth: UploadAuth, crx: Receiver<RemoteCmd>, etx: Sender<RemoteEvent>) {
+fn worker(
+    auth: UploadAuth,
+    crx: Receiver<RemoteCmd>,
+    etx: Sender<RemoteEvent>,
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let conn = match Connection::open(&auth.target, &auth.cred, auth.timeout_ms) {
         Ok(c) => c,
         Err(e) => {
@@ -153,6 +168,10 @@ fn worker(auth: UploadAuth, crx: Receiver<RemoteCmd>, etx: Sender<RemoteEvent>) 
     let _ = etx.send(RemoteEvent::Connected(Ok(info)));
 
     while let Ok(cmd) = crx.recv() {
+        // 창이 닫혔으면 남아 있는 명령은 실행하지 않고 연결을 닫는다.
+        if closed.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         match cmd {
             RemoteCmd::Close => break,
             RemoteCmd::List { id, path } => {

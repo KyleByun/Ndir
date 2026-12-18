@@ -378,7 +378,11 @@ impl App {
                 }
                 self.retry_remote_connect();
             }
+            ConfirmAction::NetUpload => {
+                self.start_pending_net_upload();
+            }
             ConfirmAction::Quit => {
+                self.cancel_work_for_quit();
                 self.should_quit = true;
             }
         }
@@ -775,11 +779,9 @@ impl App {
             MenuAction::Help => self.open_help(),
             MenuAction::About => self.open_about(),
             MenuAction::Quit => {
-                self.modal = Modal::Confirm(ConfirmState {
-                    title: "Quit".to_string(),
-                    message: "Quit Ndir?".to_string(),
-                    action: ConfirmAction::Quit,
-                });
+                self.return_modal = None;
+                let work = self.work_in_progress();
+                self.open_quit_confirm(work);
             }
         }
     }

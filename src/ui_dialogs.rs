@@ -2436,6 +2436,8 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Ctrl-C copies the focused pane's selection to the other pane (upload / download)"
             .to_string(),
+        "  Upload/move asks Yes/No first (lists items + target); same-name files ask overwrite"
+            .to_string(),
         "  Alt-P compare (bottom bar: Alt-P Compare): net window open -> pick the other side;".to_string(),
         "  net window closed -> NCD opens: pick a folder (folder: compare it; file: open it)".to_string(),
         "  File pick: one-side tall window (opposite half), name order, first letter jumps, . hidden".to_string(),
@@ -2500,9 +2502,11 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Delete: marked items first (one after another), else the item under the cursor"
             .to_string(),
-        "  While deleting, all keys, mouse clicks and Ctrl-X quit are locked; failures open a"
+        "  While deleting, all keys and mouse clicks are locked; failures open a"
             .to_string(),
         "  Delete failed window (Esc or right-click restores the window underneath)".to_string(),
+        "  Quitting (Ctrl-X) while a task is running shows the task and asks to confirm"
+            .to_string(),
         "  Ctrl-T new file  Ctrl-S sort  Ctrl-A mark all  Ctrl-O menu  Ctrl-Q QCD  Ctrl-X quit"
             .to_string(),
         "  Same 2-4 column layout as the local list (Ctrl-Left/Right)".to_string(),

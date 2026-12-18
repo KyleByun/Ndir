@@ -412,6 +412,8 @@ Register a server once, then copy files or folders to it over SFTP.
   `~/.ssh` (only files whose first line is a private-key header, `BEGIN … PRIVATE KEY` —
   certificates and public keys are skipped), plus `(auto)` (leave it empty and try
   `id_ed25519`, `id_ecdsa`, `id_rsa` in that order) and `(type a path…)` for another path.
+  `.pem` private keys (for example AWS Lightsail `LightsailDefaultKey-*.pem`) work too —
+  type the full path in the Key file field (RSA and ECDSA PEM keys are supported).
   A path already in the config (even outside `~/.ssh`, or written with `~`) stays in the
   list and is selected, so pressing `Enter` again never clears it. A short hint for the
   chosen auth method is shown at the bottom of the dialog. `s` saves — it connects once
@@ -460,8 +462,12 @@ Register a server once, then copy files or folders to it over SFTP.
   copy; with the window open it copies the **focused pane's** selection (marked items, or
   the item under the cursor) to the **other pane's current folder** — local → server uploads
   into the remote folder, and (with the network window focused) remote → local downloads
-  into the local folder. A single selected folder is copied under its own name. Overwrite
-  conflicts ask first: Overwrite / Overwrite all / Skip / Skip all / Cancel. Only the selected
+  into the local folder. A single selected folder is copied under its own name. Before an
+  upload (or move) starts, a Yes/No box lists the items to upload and the target remote
+  folder — nothing is sent until you press `Enter`/`y` (`Esc`/`n` cancels). If a file with the
+  same name already exists on the server the box warns you beforehand, and during the
+  upload each overwrite still asks first: Overwrite / Overwrite all / Skip / Skip all /
+  Cancel. Only the selected
   items are collected (a selected file is copied without scanning the other folders beside
   it), and the remote list reloads when a transfer finishes so new files and sizes appear at
   once. A selected file
@@ -533,8 +539,8 @@ Register a server once, then copy files or folders to it over SFTP.
   agent signs the challenge, no password and no key file are needed; when the agent has
   no accepted key, the Key file is tried if set, otherwise the default `~/.ssh` keys
   (`id_ed25519`, `id_ecdsa`, `id_rsa`). **key** uses a private key
-  file (`~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa` by default). **password** uses the
-  user's password.
+  file (`~/.ssh/id_ed25519` / `id_ecdsa` / `id_rsa` by default; any path such as a `.pem`
+  private key file also works). **password** uses the user's password.
   Host keys are checked against `~/.ssh/known_hosts` and against the fingerprint saved
   with the server; a changed fingerprint refuses to connect. An **unknown** host key stops
   before authentication and opens a dedicated confirmation screen that shows the whole
@@ -1002,7 +1008,9 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   Save password 가 보입니다. Key file 칸에서 `Enter` 를 누르면 `~/.ssh` 에서 찾은 개인키
   (첫 줄이 `BEGIN … PRIVATE KEY` 헤더인 파일만 — 인증서·공개키는 제외) 목록과
   `(auto)`(비워 두면 `id_ed25519` → `id_ecdsa` → `id_rsa` 순서로 시도),
-  `(type a path…)`(다른 경로 직접 입력)이 뜹니다. 설정에 이미 있는 경로(`~` 축약·`~/.ssh`
+  `(type a path…)`(다른 경로 직접 입력)이 뜹니다. `.pem` 개인키(예: AWS Lightsail
+  `LightsailDefaultKey-*.pem`)도 사용할 수 있으니 Key file 칸에 전체 경로를 입력하세요
+  (RSA·ECDSA PEM 키 지원). 설정에 이미 있는 경로(`~` 축약·`~/.ssh`
   밖의 경로 포함)는 목록에 유지하고 선택해 두므로 그냥 `Enter` 를 눌러도 기존 경로가
   지워지지 않습니다. 편집 창 아래에는 고른 인증 방식의 간단한 설명이 나옵니다. `s` 는
   실제로 한 번 접속해 호스트키 지문을 기록하고 **연결이 성공했을 때만** 저장한 뒤
@@ -1046,8 +1054,11 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
 - **복사는 `Ctrl-C`** 로 합니다: 네트워크 창이 없으면 평소대로 로컬 복사이고, 열려 있으면
   **포커스가 있는 쪽**의 선택(표시한 항목, 없으면 커서 항목)을 **반대쪽 창의 현재 폴더**로
   복사합니다 — 로컬 → 원격은 업로드, 원격 창에 포커스가 있을 때의 원격 → 로컬은
-  다운로드입니다. 폴더 하나만 골랐으면 같은 이름의 폴더로 복사됩니다. 덮어쓰기 충돌은
-  먼저 묻습니다: 덮어쓰기 / 모두 덮어쓰기 / 건너뛰기 / 모두 건너뛰기 / 취소. 고른 항목만
+  다운로드입니다. 폴더 하나만 골랐으면 같은 이름의 폴더로 복사됩니다. 업로드·이동은
+  시작 전에 Yes/No 확인창으로 올릴 항목 목록과 대상 원격 폴더를 보여 주며, `Enter`/`y`
+  를 눌러야 시작합니다(`Esc`/`n` 은 취소). 서버에 같은 이름의 파일이 이미 있으면 확인창에
+  미리 알리고, 업로드 중에도 덮어쓸지 먼저 묻습니다: 덮어쓰기 / 모두 덮어쓰기 / 건너뛰기 /
+  모두 건너뛰기 / 취소. 고른 항목만
   수집하므로(고른 파일 하나를 옮길 때 옆의 다른 폴더는 훑지 않는다) 전송이 끝나면 원격
   목록을 자동으로 다시 읽어 새 파일·바뀐 크기가 바로 보입니다. 고른 파일 중
   읽을 수 없게 된 항목은 조용히 빠지지 않고 이름과 이유를 실패로 보고하며, 몇 개든 전부
@@ -1100,7 +1111,7 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   키가 없으면 Key file(지정한 것, 없으면 `~/.ssh` 기본 키 `id_ed25519`·`id_ecdsa`·`id_rsa`
   순)로 시도합니다. Linux/macOS 는 `SSH_AUTH_SOCK`, Windows 는 `\.\pipe\openssh-ssh-agent`
   또는 Pageant 를 씁니다. **key** 는 개인키 파일(기본 `~/.ssh/id_ed25519`·`id_ecdsa`·`id_rsa`
-  순), **password** 는 사용자 비밀번호입니다.
+  순 — `.pem` 개인키 파일 경로도 사용 가능), **password** 는 사용자 비밀번호입니다.
   호스트키는 `~/.ssh/known_hosts` 와 서버에 저장된 지문으로 확인하며, 지문이 바뀌면
   연결을 거부합니다.
   처음 보는 호스트키는 **인증 전에** 멈춥니다 — 전용 확인 화면(서버 필드 대신 지문)에서

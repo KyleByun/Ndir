@@ -83,6 +83,8 @@ pub enum ConfirmAction {
     DeleteServer { name: String },
     /// 처음 보는 호스트키를 사용자가 신뢰했다 — 지문을 저장하고 다시 연결한다.
     TrustHostKey { name: String, fingerprint: String },
+    /// 원격 업로드·이동 확인 — Enter(yes)를 누르면 보관된 요청(`pending_net_upload`)을 시작한다.
+    NetUpload,
     /// 바깥 화면에서 Esc — Enter 를 누르면 프로그램을 끝낸다.
     Quit,
 }
@@ -541,6 +543,8 @@ pub struct App {
     pub pending_edit: Option<crate::remote_flow::PendingEdit>,
     /// 원격 목록 요청 번호 — 네트워크 창과 Shift-F 트리가 함께 쓴다(응답이 섞이지 않게).
     pub remote_req_id: u64,
+    /// 업로드·이동 확인창에서 Enter 를 누르면 시작할 요청.
+    pub pending_net_upload: Option<crate::remote_flow::PendingNetUpload>,
     /// Alt-P 파일 비교로 원격 파일 내용을 읽어 오는 중이면 그 정보.
     pub pending_diff: Option<crate::remote_flow::PendingDiff>,
     /// 편집한 원격 파일의 되올리기 작업이 끝나면 임시 파일을 정리하기 위해 보관한다.
@@ -628,6 +632,7 @@ impl App {
             local_view: None,
             pending_edit: None,
             remote_req_id: 0,
+            pending_net_upload: None,
             pending_diff: None,
             edit_upload: None,
             edit_after: None,
@@ -1365,6 +1370,10 @@ impl App {
     /// 측정 진행/완료를 반영한다. 화면을 다시 그려야 하면 true.
     pub fn poll_measure(&mut self) -> bool {
         use crate::size_index::MeasureMsg;
+        // 종료 확인창이 떠 있으면 결과 창이 그 확인창을 덮지 않게 미룬다.
+        if self.quit_confirm_open() {
+            return false;
+        }
         let Some(job) = self.measure.as_mut() else {
             return false;
         };
@@ -1561,6 +1570,11 @@ impl App {
     }
 
     pub fn poll_task(&mut self) {
+        // 종료 확인창이 떠 있는 동안에는 작업 소식을 처리하지 않는다 —
+        // 충돌·결과 창이 확인창을 덮어쓰지 않게(확인을 취소하면 다음에 처리된다).
+        if self.quit_confirm_open() {
+            return;
+        }
         let Some(task) = self.task.as_mut() else {
             return;
         };
@@ -1637,6 +1651,82 @@ impl App {
             Modal::FindResults(st) => !st.done,
             _ => false,
         }
+    }
+
+    /// 종료가 막혀 있는지 — 진행 중인 작업의 짧은 설명(없으면 None).
+    pub fn work_in_progress(&self) -> Option<String> {
+        if let Some(task) = self.task.as_ref() {
+            let pct = (task.ratio() * 100.0).round() as u32;
+            return Some(if task.total > 0 || task.total_bytes > 0 {
+                format!("{} ({pct}%)", task.title)
+            } else {
+                task.title.clone()
+            });
+        }
+        if self.remote_deleting() {
+            let left = self
+                .net
+                .as_ref()
+                .map(|st| st.delete_queue.len() + usize::from(st.delete_current.is_some()))
+                .unwrap_or(0);
+            return Some(format!("Remote delete ({left} left)"));
+        }
+        if self.compare_job.is_some() {
+            return Some("Compare".to_string());
+        }
+        if self.find_running() {
+            return Some("Find files".to_string());
+        }
+        if self.measure.is_some() {
+            return Some("Folder size measure".to_string());
+        }
+        None
+    }
+
+    /// 종료 확인창이 지금 떠 있는지.
+    pub fn quit_confirm_open(&self) -> bool {
+        matches!(&self.modal, Modal::Confirm(st) if matches!(st.action, ConfirmAction::Quit))
+    }
+
+    /// 종료 확인창을 연다. `work` 가 있으면 진행 중인 작업을 알리고 확인을 받는다.
+    pub fn open_quit_confirm(&mut self, work: Option<String>) {
+        let message = match work {
+            Some(w) => {
+                format!("Task in progress: {w}\n\nQuit anyway? The running task will be stopped.")
+            }
+            None => "Quit Ndir?".to_string(),
+        };
+        self.modal = Modal::Confirm(ConfirmState {
+            title: "Quit".to_string(),
+            message,
+            action: ConfirmAction::Quit,
+        });
+    }
+
+    /// 종료 요청 — 진행 중인 작업이 있으면 확인창을 띄우고, 없으면 바로 종료한다.
+    ///
+    /// 확인창을 띄운 경우 false 를 돌려주며, Enter/y 로 확인하면 종료한다.
+    pub fn request_quit(&mut self) -> bool {
+        if let Some(work) = self.work_in_progress() {
+            // 열려 있던 창은 확인을 취소(Esc)했을 때 그대로 돌아오게 보관한다.
+            if !matches!(self.modal, Modal::None) && !self.quit_confirm_open() {
+                let back = std::mem::replace(&mut self.modal, Modal::None);
+                self.return_modal = Some(Box::new(back));
+            }
+            self.open_quit_confirm(Some(work));
+            return false;
+        }
+        self.should_quit = true;
+        true
+    }
+
+    /// 종료가 확인된 뒤 진행 중인 작업에 취소 신호를 보낸다.
+    pub fn cancel_work_for_quit(&mut self) {
+        if let Some(task) = self.task.as_ref() {
+            task.request_cancel();
+        }
+        self.cancel_compare_job();
+        self.cancel_measure();
     }
 
     /// 지금 화면에서 커서를 보여야 하는지 — 실제로 글자를 받는 곳이 있을 때만.
@@ -3093,6 +3183,63 @@ mod tests {
             Some(&app.cwd),
             "QCD 창을 열 때 디스크에서 다시 읽는다"
         );
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn quit_while_a_task_runs_asks_for_confirmation() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let mut app = demo_app("quittask");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.task = Some(TaskHandle {
+            title: "Upload".to_string(),
+            rx,
+            cancel: Arc::clone(&cancel),
+            done: 0,
+            total: 10,
+            done_bytes: 5,
+            total_bytes: 10,
+            current: String::new(),
+        });
+
+        // Ctrl-X → 바로 종료하지 않고 진행 중인 작업을 알리는 확인창을 띄운다.
+        // (main 의 handle_quit_key 가 Ctrl-X 를 받아 request_quit 을 부른다.)
+        assert!(!app.request_quit());
+        assert!(!app.should_quit, "작업 중에는 확인 없이 종료하지 않는다");
+        match &app.modal {
+            Modal::Confirm(st) => {
+                assert!(st.message.contains("Upload"), "{}", st.message);
+                assert!(st.message.contains("50%"), "{}", st.message);
+                assert!(st.message.contains("Task in progress"), "{}", st.message);
+            }
+            _ => panic!("종료 확인창이어야 한다"),
+        }
+
+        // Esc → 확인창만 닫히고 작업은 계속된다.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(!app.should_quit);
+        assert!(!cancel.load(Ordering::Relaxed), "취소는 아직 하지 않는다");
+
+        // 다시 Ctrl-X → Enter → 작업을 취소하고 종료한다.
+        assert!(!app.request_quit());
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.should_quit, "확인하면 종료한다");
+        assert!(cancel.load(Ordering::Relaxed), "진행 중인 작업을 취소한다");
+        let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    #[test]
+    fn ctrl_x_quits_at_once_when_nothing_is_running() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = demo_app("quickquit");
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.should_quit, "진행 중인 작업이 없으면 바로 종료");
+        assert!(matches!(app.modal, Modal::None));
         let _ = std::fs::remove_dir_all(app.cwd);
     }
 }

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::app::{App, Modal};
+use crate::app::{App, ConfirmAction, ConfirmState, Modal};
 use crate::remote_ui::{
     CompareCtx, ComparePick, CompareState, CompareUpload, NetConn, RemotePaneState, RemotePrompt,
     ServerAuthState, ServerPickState,
@@ -154,6 +154,10 @@ impl App {
 
     /// 원격 세션의 이벤트를 확인한다(있으면 처리하고 true).
     pub fn poll_remote(&mut self) -> bool {
+        // 종료 확인창이 떠 있으면 결과·실패 창이 그 확인창을 덮지 않게 미룬다.
+        if self.quit_confirm_open() {
+            return false;
+        }
         let Some(session) = self.remote.as_ref() else {
             return false;
         };
@@ -809,6 +813,7 @@ impl App {
 
     /// 로컬 선택(또는 표시한 항목들)을 원격 창의 현재 폴더로 올린다.
     ///
+    /// 먼저 무엇을 어디로 올릴지 확인창(Enter=yes / Esc=no)을 띄우고, 확인해야 시작한다.
     /// `move_mode` 면 올리기가 확인된 로컬 원본을 지운다(이동).
     pub fn begin_net_copy(&mut self, move_mode: bool) {
         if self.block_while_deleting() {
@@ -834,7 +839,7 @@ impl App {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             if name.is_empty() {
-                (p, None, remote_cwd)
+                (p, None, remote_cwd.clone())
             } else {
                 let dest = remote_join(&remote_cwd, &name);
                 (p, None, dest)
@@ -844,23 +849,74 @@ impl App {
                 .iter()
                 .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
                 .collect();
-            (self.cwd.clone(), Some(names), remote_cwd)
+            (self.cwd.clone(), Some(names), remote_cwd.clone())
         };
-        self.compare_pick = None;
-        self.cancel_compare_job();
-        self.modal = Modal::None;
-        self.net_refresh = true;
-        self.status = format!(
-            "{} to {}",
-            if move_mode { "Moving" } else { "Uploading" },
-            remote_root
-        );
-        self.task = Some(spawn_upload_selection(
+        // 확인창에 보여 줄 항목 이름(폴더는 `/` 를 붙인다).
+        let labels: Vec<String> = sources
+            .iter()
+            .filter_map(|p| {
+                p.file_name().map(|n| {
+                    let mut s = n.to_string_lossy().to_string();
+                    if p.is_dir() {
+                        s.push('/');
+                    }
+                    s
+                })
+            })
+            .collect();
+        // 대상 원격 폴더에 같은 이름이 이미 있으면 확인창에 미리 알린다(올리는 중에도 묻는다).
+        let existing: Vec<String> = {
+            let selected: Vec<String> = sources
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .collect();
+            self.net
+                .as_ref()
+                .map(|p| {
+                    p.entries
+                        .iter()
+                        .filter(|e| selected.iter().any(|n| n == &e.name))
+                        .map(|e| e.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let message = net_upload_confirm_message(&labels, &remote_root, &existing, move_mode);
+        self.pending_net_upload = Some(PendingNetUpload {
             auth,
             local_root,
             names,
             remote_root,
             move_mode,
+        });
+        self.return_modal = None;
+        self.compare_pick = None;
+        self.cancel_compare_job();
+        self.modal = Modal::Confirm(ConfirmState {
+            title: if move_mode { "Move" } else { "Upload" }.to_string(),
+            message,
+            action: ConfirmAction::NetUpload,
+        });
+    }
+
+    /// 확인창에서 Enter(yes) 를 누르면 보관해 둔 업로드·이동을 실제로 시작한다.
+    pub fn start_pending_net_upload(&mut self) {
+        let Some(req) = self.pending_net_upload.take() else {
+            return;
+        };
+        self.modal = Modal::None;
+        self.net_refresh = true;
+        self.status = format!(
+            "{} to {}",
+            if req.move_mode { "Moving" } else { "Uploading" },
+            req.remote_root
+        );
+        self.task = Some(spawn_upload_selection(
+            req.auth,
+            req.local_root,
+            req.names,
+            req.remote_root,
+            req.move_mode,
         ));
     }
 
@@ -1255,6 +1311,10 @@ impl App {
 
     /// compare 결과를 확인한다(있으면 처리하고 true).
     pub fn poll_compare(&mut self) -> bool {
+        // 종료 확인창이 떠 있으면 결과 창이 그 확인창을 덮지 않게 미룬다.
+        if self.quit_confirm_open() {
+            return false;
+        }
         let Some(job) = self.compare_job.as_ref() else {
             return false;
         };
@@ -1456,17 +1516,61 @@ impl App {
         }
     }
 
-    /// 네트워크 창을 닫는다(세션·비교 작업·연결 정보 정리).
+    /// 네트워크 창을 닫는다(세션·비교 작업·연결 정보 정리). 진행 중인 원격 전송도 취소한다.
     pub fn close_net_window(&mut self) {
         self.net_refresh = false;
         self.local_view = None;
         self.cancel_compare_job();
         self.compare_pick = None;
+        // 창을 닫으면 아직 끝나지 않은 원격 전송(업로드/다운로드)도 멈춘다.
+        if let Some(task) = self.task.as_ref() {
+            if task.title == "Upload" || task.title == "Download" {
+                task.request_cancel();
+            }
+        }
+        self.pending_diff = None;
+        self.pending_edit = None;
+        self.pending_net_upload = None;
         self.remote = None;
         self.net = None;
         self.net_focus = false;
         self.net_conn = None;
     }
+}
+
+/// 업로드·이동 확인창에서 Enter(yes)를 누를 때까지 보관하는 요청.
+pub struct PendingNetUpload {
+    pub auth: UploadAuth,
+    pub local_root: PathBuf,
+    pub names: Option<Vec<String>>,
+    pub remote_root: String,
+    pub move_mode: bool,
+}
+
+/// 업로드 전 확인창 문구 — 올릴 항목 목록, 대상 원격 폴더, 같은 이름이 있으면 알린다.
+pub fn net_upload_confirm_message(
+    items: &[String],
+    remote_root: &str,
+    existing: &[String],
+    move_mode: bool,
+) -> String {
+    let verb = if move_mode { "Move" } else { "Upload" };
+    let mut msg = format!("{verb} {} item(s) to {remote_root}?\n", items.len());
+    const MAX_SHOWN: usize = 10;
+    let shown = items.len().min(MAX_SHOWN);
+    for name in &items[..shown] {
+        msg.push_str(&format!("\n  {name}"));
+    }
+    if items.len() > shown {
+        msg.push_str(&format!("\n  ... and {} more", items.len() - shown));
+    }
+    if !existing.is_empty() {
+        msg.push_str(&format!(
+            "\n\nSame name already exists on the server:\n  {}\nThey will be overwritten only after you confirm.",
+            existing.join(", ")
+        ));
+    }
+    msg
 }
 
 /// Alt-P 파일 비교로 원격 파일 내용을 읽어 오는 중이면 그 정보.

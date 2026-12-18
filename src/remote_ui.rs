@@ -47,10 +47,10 @@ impl ServerField {
 pub fn auth_hint(auth: AuthKind) -> &'static str {
     match auth {
         AuthKind::Agent => {
-            "agent: keys loaded in ssh-agent (ssh-add ~/.ssh/id_ed25519); no password. Key file is a fallback."
+            "agent: keys loaded in ssh-agent (ssh-add ~/.ssh/id_ed25519); no password. Key file is a fallback — incl. .pem keys."
         }
         AuthKind::Key => {
-            "key: private key file — Enter on Key file picks from ~/.ssh; (auto) tries id_ed25519, id_ecdsa, id_rsa."
+            "key: private key file — Enter on Key file picks from ~/.ssh; (auto) tries id_ed25519, id_ecdsa, id_rsa. .pem keys (e.g. Lightsail) work too — type the path."
         }
         AuthKind::Password => {
             "password: user name + password — tick Save password to store it encrypted in the vault."
@@ -159,7 +159,7 @@ impl KeyPicker {
                 _ => "(auto — id_ed25519, id_ecdsa, id_rsa)".to_string(),
             },
             KeyChoice::File(path) => crate::fsutil::short_path(std::path::Path::new(path)),
-            KeyChoice::Manual => "(type a path…)".to_string(),
+            KeyChoice::Manual => "(type a path — ~/.ssh key or .pem file)".to_string(),
         }
     }
 }
@@ -836,6 +836,10 @@ mod tests {
     fn auth_hints_describe_each_method() {
         assert!(auth_hint(AuthKind::Agent).contains("ssh-add"));
         assert!(auth_hint(AuthKind::Key).contains("private key"));
+        assert!(
+            auth_hint(AuthKind::Key).contains(".pem"),
+            "키 파일 안내에 .pem 도 가능하다고 알린다"
+        );
         assert!(auth_hint(AuthKind::Password).contains("Save password"));
     }
 

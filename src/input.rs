@@ -227,7 +227,9 @@ impl App {
         if key.kind == KeyEventKind::Repeat && !accepts_repeat(key.code) {
             return;
         }
-        if self.task.is_some() && !matches!(self.modal, Modal::Conflict(_)) {
+        // 진행 중인 작업이 있어도 종료 확인창은 조작할 수 있어야 한다.
+        let quit_confirm = self.quit_confirm_open();
+        if self.task.is_some() && !matches!(self.modal, Modal::Conflict(_)) && !quit_confirm {
             if key.code == KeyCode::Esc {
                 if let Some(t) = &self.task {
                     t.request_cancel();
@@ -237,8 +239,8 @@ impl App {
             return;
         }
         // 원격 다중 삭제가 끝날 때까지는 모든 입력을 막는다 — 로컬 입력창이 열리거나
-        // 원격 복사·이동이 삭제 큐와 섞이지 않게(양쪽 창 모두).
-        if self.remote_deleting() {
+        // 원격 복사·이동이 삭제 큐와 섞이지 않게(양쪽 창 모두). 종료 확인창만 예외.
+        if self.remote_deleting() && !quit_confirm {
             return;
         }
         // 네트워크 창이 열려 있고 모달이 없으면 창 영역 뷰어가 먼저 키를 받는다
@@ -514,7 +516,7 @@ impl App {
             // Ctrl-O: 메뉴를 연다 (기존 '정렬 안 함'은 F12 메뉴 > View 에서 선택).
             'o' => self.open_menu(),
             'x' => {
-                self.should_quit = true;
+                self.request_quit();
             }
             'w' => {
                 if self.net.is_some() {
@@ -724,6 +726,10 @@ impl App {
                 None
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                if matches!(st.action, crate::app::ConfirmAction::NetUpload) {
+                    self.pending_net_upload = None;
+                    self.status = "Upload cancelled".to_string();
+                }
                 self.restore_return_modal();
                 None
             }
@@ -1766,7 +1772,7 @@ impl App {
                     }
                     'x' => {
                         self.net = Some(st);
-                        self.should_quit = true;
+                        self.request_quit();
                         return;
                     }
                     'q' => {
