@@ -1685,14 +1685,133 @@ fn drive_of(drives: &[String], path: &str) -> String {
 }
 
 /// compare 결과 창 상태.
+#[derive(Clone)]
 pub struct CompareState {
     pub result: CompareResult,
+    /// 보이는 줄 목록에서의 선택 위치.
     pub sel: usize,
     /// 폴더 비교면 c(변경분)/a(전체) 업로드 선택을 기다린다.
     pub choose_scope: bool,
     pub title: String,
     /// c/a 업로드에 쓸 스냅샷 — 그 비교를 시작할 때의 원본·목적지(중간에 바뀌지 않는다).
     pub upload: Option<CompareUpload>,
+    /// 숨김 항목 표시 — 기본은 감춤(false), `.` 로 토글한다.
+    pub hidden: bool,
+    /// 펼쳐 둔 폴더 rel — 기본은 모두 접힘(false).
+    pub expanded: HashSet<String>,
+    /// 왼쪽(로컬) 기준 폴더 — 파일 보기(Enter)에 쓴다. 모르면 None.
+    pub left_root: Option<std::path::PathBuf>,
+    /// 오른쪽이 로컬 폴더일 때 그 경로(로컬끼리 비교) — 원격 비교면 None.
+    pub right_local: Option<std::path::PathBuf>,
+}
+
+impl CompareState {
+    /// 폴더 비교 화면의 기본 상태 — 숨김 감춤, 모든 폴더 접힘, 선택은 처음.
+    pub fn new(result: CompareResult, title: impl Into<String>) -> CompareState {
+        CompareState {
+            result,
+            sel: 0,
+            choose_scope: false,
+            title: title.into(),
+            upload: None,
+            hidden: false,
+            expanded: HashSet::new(),
+            left_root: None,
+            right_local: None,
+        }
+    }
+
+    /// 지금 보이는 줄 목록 — 숨김 설정과 폴더 펼침 상태를 반영한 트리 순서(폴더 먼저·이름 순).
+    pub fn visible_rows(&self) -> Vec<CompareVisibleRow> {
+        use std::collections::HashMap;
+        let hidden = |rel: &str| !self.hidden && rel_is_hidden(rel);
+        let is_dir_row = |i: usize| -> bool {
+            let row = &self.result.rows[i];
+            row.local.as_ref().is_some_and(|e| e.is_dir)
+                || row.remote.as_ref().is_some_and(|e| e.is_dir)
+        };
+        let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, row) in self.result.rows.iter().enumerate() {
+            if hidden(&row.rel) {
+                continue;
+            }
+            let parent = match row.rel.rfind('/') {
+                Some(pos) => &row.rel[..pos],
+                None => "",
+            };
+            children.entry(parent).or_default().push(i);
+        }
+        let base_name =
+            |rel: &str| -> String { rel.rsplit('/').next().unwrap_or(rel).to_lowercase() };
+        for list in children.values_mut() {
+            list.sort_by(|&a, &b| {
+                let (da, db) = (is_dir_row(a), is_dir_row(b));
+                db.cmp(&da).then_with(|| {
+                    let (ra, rb) = (&self.result.rows[a].rel, &self.result.rows[b].rel);
+                    base_name(ra).cmp(&base_name(rb))
+                })
+            });
+        }
+        let mut out: Vec<CompareVisibleRow> = Vec::new();
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        if let Some(top) = children.get("") {
+            for &i in top.iter().rev() {
+                stack.push((i, 0));
+            }
+        }
+        while let Some((i, depth)) = stack.pop() {
+            let rel = self.result.rows[i].rel.as_str();
+            let kids = children.get(rel);
+            let has_children = is_dir_row(i) && kids.is_some_and(|k| !k.is_empty());
+            let expanded = has_children && self.expanded.contains(rel);
+            out.push(CompareVisibleRow {
+                row: i,
+                depth,
+                has_children,
+                expanded,
+            });
+            if expanded {
+                if let Some(k) = kids {
+                    for &c in k.iter().rev() {
+                        stack.push((c, depth + 1));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 선택을 보이는 줄 범위 안으로 맞춘다.
+    pub fn clamp_compare_sel(&mut self) {
+        let n = self.visible_rows().len();
+        self.sel = self.sel.min(n.saturating_sub(1));
+    }
+
+    /// 그 폴더 아래에 같은 것이 아닌 항목이 있는지 — 폴더를 밝게 칠할지 판단한다.
+    pub fn folder_has_changes(&self, rel: &str) -> bool {
+        let prefix = format!("{rel}/");
+        self.result.rows.iter().any(|r| {
+            r.rel.starts_with(&prefix) && r.state != crate::ssh::compare::CompareState::Same
+        })
+    }
+}
+
+/// 폴더 비교 화면에 보이는 한 줄 — 폴더를 접고 펼친 결과.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareVisibleRow {
+    /// `CompareResult.rows` 의 인덱스.
+    pub row: usize,
+    /// 트리 깊이(최상위 = 0).
+    pub depth: usize,
+    /// 자식(폴더 내용)이 있는 폴더인지 — 화살표를 보여 준다.
+    pub has_children: bool,
+    /// 지금 펼쳐져 있는지.
+    pub expanded: bool,
+}
+
+/// 상대 경로의 어느 조각이든 `.` 으로 시작하면 숨김 항목이다.
+pub fn rel_is_hidden(rel: &str) -> bool {
+    rel.split('/').any(|s| s.starts_with('.'))
 }
 
 /// 비교 결과에서 업로드를 시작할 때 쓰는 고정 원본·목적지.

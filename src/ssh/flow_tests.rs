@@ -486,16 +486,14 @@ fn compare_w_opens_the_full_warning_list_without_uploading() {
             message: "Permission denied".to_string(),
         },
     ];
-    app.modal = Modal::Compare(CompareState {
-        result,
-        sel: 0,
-        choose_scope: true,
-        title: "Compare".to_string(),
-        upload: Some(crate::remote_ui::CompareUpload {
-            local_root: dir.clone(),
-            remote_root: "/dest".to_string(),
-        }),
+    let mut st = CompareState::new(result, "Compare");
+    st.choose_scope = true;
+    st.left_root = Some(dir.clone());
+    st.upload = Some(crate::remote_ui::CompareUpload {
+        local_root: dir.clone(),
+        remote_root: "/dest".to_string(),
     });
+    app.modal = Modal::Compare(st);
     // 서버 연결 정보(업로드 시작 경로를 지나려면 서버가 있어야 한다).
     let mut def = servers::ServerDef::blank();
     def.name = "nas".to_string();
@@ -4809,4 +4807,121 @@ fn ctrl_h_opens_find_history_only_on_macos() {
         modal_name(&app.modal)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 폴더 비교: 숨김은 기본 감춤(`.` 로 토글), 폴더는 기본 접힘(▸)이고 Enter 로 펼치며,
+/// 파일에서 Enter 를 누르면 뷰어로 열리고 Esc 로 비교 화면에 돌아온다.
+#[test]
+fn folder_compare_toggles_hidden_folds_folders_and_views_a_file() {
+    let base = std::env::temp_dir().join(format!("ndir_cmptree_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (left, right) = (base.join("left"), base.join("right"));
+    std::fs::create_dir_all(left.join("sub")).unwrap();
+    std::fs::create_dir_all(right.join("sub")).unwrap();
+    std::fs::write(left.join("sub/x.txt"), b"same").unwrap();
+    std::fs::write(right.join("sub/x.txt"), b"same").unwrap();
+    std::fs::write(left.join("changed.txt"), b"LOCAL body\n").unwrap();
+    std::fs::write(right.join("changed.txt"), b"REMOTE\n").unwrap();
+    std::fs::write(left.join(".env"), b"a=1\n").unwrap();
+    std::fs::write(right.join(".env"), b"a=1\n").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(left.clone()));
+    app.refresh();
+    app.local_compare_folders(left.clone(), right.clone());
+
+    let visible = |app: &App| -> Vec<String> {
+        match &app.modal {
+            Modal::Compare(st) => st
+                .visible_rows()
+                .iter()
+                .map(|v| st.result.rows[v.row].rel.clone())
+                .collect(),
+            other => panic!("비교 창이어야 한다: {}", modal_name(other)),
+        }
+    };
+    // 기본: 숨김 감춤, 폴더 접힘 — 최상위 폴더(sub)와 파일(changed.txt)만.
+    assert_eq!(visible(&app), vec!["sub", "changed.txt"]);
+
+    // `.` — 숨김 항목(.env)을 보인다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('.'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(visible(&app), vec!["sub", ".env", "changed.txt"]);
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('.'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(visible(&app), vec!["sub", "changed.txt"], "다시 감춤");
+
+    // 첫 줄(sub)에서 Enter → 폴더 펼침(x.txt 보임), 다시 Enter → 접힘.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(visible(&app), vec!["sub", "sub/x.txt", "changed.txt"]);
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(visible(&app), vec!["sub", "changed.txt"]);
+
+    // Right 로 펴고, 파일(changed.txt)을 골라 Enter → 뷰어(왼쪽 로컬 사본).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(visible(&app), vec!["sub", "sub/x.txt", "changed.txt"]);
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    // Left(펼친 폴더가 아니면 부모로) — changed.txt 는 최상위라 그대로.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::View(v) => {
+            assert_eq!(
+                v.lines[0], "LOCAL body",
+                "왼쪽 로컬 파일 내용: {:?}",
+                v.lines
+            );
+        }
+        other => panic!("뷰어가 열려야 한다: {}", modal_name(other)),
+    }
+    // Esc → 뷰어 닫고 폴더 비교로 돌아온다(펼침 상태 유지).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        matches!(app.modal, Modal::Compare(_)),
+        "폴더 비교로 돌아와야 한다: {}",
+        modal_name(&app.modal)
+    );
+    assert_eq!(visible(&app), vec!["sub", "sub/x.txt", "changed.txt"]);
+    // Esc 한 번 더 → 비교 창 닫힘.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::None));
+    drop(app);
+    let _ = std::fs::remove_dir_all(&base);
 }

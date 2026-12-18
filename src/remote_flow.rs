@@ -292,6 +292,25 @@ impl App {
                 if let Some(st) = self.net.as_mut() {
                     st.busy = st.pending.is_some() || st.refresh_path.is_some();
                 }
+                // 폴더 비교에서 Enter 로 연 원격 파일 — 뷰어로 열고 Esc 면 비교 화면으로.
+                if let Some(back) = self.pending_compare_view.take() {
+                    let name = path
+                        .as_deref()
+                        .map(crate::ssh::remote_name)
+                        .unwrap_or_else(|| "remote file".to_string());
+                    match result {
+                        Ok(bytes) => {
+                            self.view_back_compare = Some(back);
+                            self.modal =
+                                Modal::View(crate::viewer::ViewState::from_bytes(&name, &bytes));
+                        }
+                        Err(e) => {
+                            self.status = e.to_string();
+                            self.modal = Modal::Compare(*back);
+                        }
+                    }
+                    return;
+                }
                 if let Some(pdiff) = self.pending_diff.take() {
                     match result {
                         Ok(remote_bytes) => match std::fs::read(&pdiff.local_path) {
@@ -1292,13 +1311,10 @@ impl App {
             crate::fsutil::short_path(&right)
         );
         self.status.clear();
-        self.modal = Modal::Compare(CompareState {
-            result,
-            sel: 0,
-            choose_scope: false,
-            title,
-            upload: None,
-        });
+        let mut st = CompareState::new(result, title);
+        st.left_root = Some(left);
+        st.right_local = Some(right);
+        self.modal = Modal::Compare(st);
     }
 
     /// 진행 중인 비교를 취소하고 결과를 무효화한다(새 복사·다른 비교를 시작할 때).
@@ -1341,16 +1357,14 @@ impl App {
                     pane.status.clear();
                 }
                 self.status.clear();
-                self.modal = Modal::Compare(CompareState {
-                    result,
-                    sel: 0,
-                    choose_scope: true,
-                    title: ctx.title,
-                    upload: Some(CompareUpload {
-                        local_root: ctx.local_root,
-                        remote_root: ctx.remote_root,
-                    }),
+                let mut st = CompareState::new(result, ctx.title);
+                st.choose_scope = true;
+                st.left_root = Some(ctx.local_root.clone());
+                st.upload = Some(CompareUpload {
+                    local_root: ctx.local_root,
+                    remote_root: ctx.remote_root,
                 });
+                self.modal = Modal::Compare(st);
                 true
             }
             Ok(Err(e)) => {
@@ -1370,6 +1384,67 @@ impl App {
                 self.compare_ctx = None;
                 true
             }
+        }
+    }
+
+    /// 폴더 비교 화면에서 Enter — 선택한 파일을 내장 뷰어로 연다(Esc 로 비교 화면에 돌아옴).
+    ///
+    /// 로컬 사본이 있으면 로컬 파일을, 없으면 원격 사본을 세션으로 읽어서 보여 준다.
+    /// 로컬끼리 비교면 오른쪽 로컬 폴더의 파일도 연다.
+    pub fn compare_open_selected(&mut self) {
+        let st = match &self.modal {
+            Modal::Compare(st) => st.clone(),
+            _ => return,
+        };
+        let visible = st.visible_rows();
+        let Some(v) = visible.get(st.sel) else {
+            return;
+        };
+        let row = &st.result.rows[v.row];
+        let rel = row.rel.clone();
+        if row.local.is_some() {
+            if let Some(root) = st.left_root.clone() {
+                let path = join_rel_path(&root, &rel);
+                self.open_compare_view_file(&path, &st);
+                return;
+            }
+        }
+        if row.remote.is_some() {
+            if let Some(root) = st.right_local.clone() {
+                let path = join_rel_path(&root, &rel);
+                self.open_compare_view_file(&path, &st);
+                return;
+            }
+            if let Some(upload) = st.upload.clone() {
+                if self.remote.is_none() {
+                    self.status = "Not connected".to_string();
+                    return;
+                }
+                let remote_path = remote_join(&upload.remote_root, &rel);
+                if let Some(pane) = self.net.as_mut() {
+                    pane.read_pending = Some(remote_path.clone());
+                    pane.status = format!("Reading {rel}…");
+                }
+                self.pending_compare_view = Some(Box::new(st.clone()));
+                if let Some(session) = self.remote.as_ref() {
+                    session.read_file(&remote_path);
+                }
+            }
+        }
+    }
+
+    /// 비교 화면에서 고른 로컬 파일을 뷰어로 연다(닫으면 비교 화면으로 돌아간다).
+    fn open_compare_view_file(
+        &mut self,
+        path: &std::path::Path,
+        st: &crate::remote_ui::CompareState,
+    ) {
+        match crate::viewer::ViewState::from_file(path) {
+            Ok(v) => {
+                self.view_back_compare = Some(Box::new(st.clone()));
+                self.modal = Modal::View(v);
+            }
+            Err(e) => self.status = format!("{}: {e}", path.display()),
         }
     }
 
@@ -1681,6 +1756,15 @@ fn expand_remote_command(cmd: &str, file: &str, dir: &str) -> String {
         .replace("%f", file)
         .replace("%D", &quoted(dir))
         .replace("%d", dir)
+}
+
+/// 기준 폴더에 상대 경로(\`/\` 구분)를 이어 로컬 경로를 만든다.
+fn join_rel_path(root: &std::path::Path, rel: &str) -> PathBuf {
+    let mut p = root.to_path_buf();
+    for part in rel.split('/').filter(|s| !s.is_empty()) {
+        p.push(part);
+    }
+    p
 }
 
 /// 파일/폴더를 가리키는 한 단어.

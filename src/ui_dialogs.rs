@@ -2536,7 +2536,11 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-Shift-R (or Shift-R): reload the remote folder (same as Alt-R)".to_string(),
         "  File compare opens a side-by-side diff: different lines highlighted, F3 next / F4 prev"
             .to_string(),
-        "  Folder compare (two panes, LOCAL | REMOTE): red = newer/changed side, blue = added, ! = type differs"
+        "  Folder compare (LOCAL | REMOTE): folder tree (Enter/Right expand, Left collapse), . hidden toggle"
+            .to_string(),
+        "  Colours: red folder = unchanged, bright red = changed contents, blue = added, red file = newer"
+            .to_string(),
+        "  Enter on a file opens the viewer, Esc returns to the folder compare (F3/F4 next/prev diff)"
             .to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
@@ -3279,13 +3283,10 @@ mod tests {
             message: "Permission denied (os error 13)".to_string(),
         }];
         let rows = render_modal(80, 20, |app| {
-            app.modal = Modal::Compare(CompareState {
-                result: result.clone(),
-                sel: 0,
-                choose_scope: false,
-                title: "Compare — nothing to upload".to_string(),
-                upload: None,
-            });
+            app.modal = Modal::Compare(CompareState::new(
+                result.clone(),
+                "Compare — nothing to upload",
+            ));
         });
         let text: String = rows.iter().map(|r| r.concat()).collect();
         assert!(text.contains("w: warnings"), "제목에 w 키 안내: {text}");
@@ -4291,11 +4292,48 @@ enum CompareSide {
 
 /// 폴더 비교 한쪽 칸의 색 — 날짜가 더 나중인(변경된) 쪽은 붉게, 한쪽에만 새로 생긴 쪽은 푸르게.
 ///
-/// 같은 항목은 흐린 회색, 종류(파일↔폴더)가 다른 항목은 자홍(표시 `!`), 크기만 다른 항목은
-/// 날짜를 견줘 더 나중인 쪽을 붉게 칠한다(날짜도 같으면 양쪽 모두 붉게).
-fn folder_compare_color(row: &crate::ssh::compare::CompareRow, side: CompareSide) -> Color {
+/// 파일: 같은 항목은 흐린 회색, 종류(파일↔폴더)가 다른 항목은 자홍(`!`), 크기만 다른 항목은
+/// 날짜를 견줘 더 나중인 쪽을 붉게(날짜도 같으면 양쪽 모두 붉게), 한쪽에만 있으면 푸르게.
+/// 폴더: 기본(변경 없음)은 **어두운 빨강**, 그 안에 바뀐 항목이 있으면 **밝은 빨강**,
+/// 한쪽에만 새로 생긴 폴더는 파일과 같이 푸르게.
+fn folder_compare_color(
+    row: &crate::ssh::compare::CompareRow,
+    side: CompareSide,
+    folder_changes: bool,
+) -> Color {
     use crate::ssh::compare::CompareState as CS;
     use crate::ssh::compare::MTIME_TOLERANCE_SECS;
+    let entry = match side {
+        CompareSide::Local => row.local.as_ref(),
+        CompareSide::Remote => row.remote.as_ref(),
+    };
+    let is_dir = entry.is_some_and(|e| e.is_dir);
+    if is_dir {
+        return match row.state {
+            CS::LocalOnly => {
+                if side == CompareSide::Local {
+                    Color::LightBlue
+                } else {
+                    Color::DarkGray
+                }
+            }
+            CS::RemoteOnly => {
+                if side == CompareSide::Remote {
+                    Color::LightBlue
+                } else {
+                    Color::DarkGray
+                }
+            }
+            CS::TypeDiffers => Color::LightMagenta,
+            _ => {
+                if folder_changes {
+                    Color::LightRed
+                } else {
+                    Color::Red
+                }
+            }
+        };
+    }
     let newer = |is_local: bool| {
         if is_local == (side == CompareSide::Local) {
             Color::LightRed
@@ -4422,14 +4460,32 @@ fn compare_side_header(width: usize, label: &str) -> Vec<Span<'static>> {
     spans
 }
 
-/// 폴더 비교 한 줄의 한쪽 칸 — 기호·이름·크기·수정 시각. 칸 폭을 꼭 채운다.
+/// 폴더 비교 한 줄을 그리는 데 필요한 트리 정보 — 들여쓰기 깊이·화살표·폴더 내용 변경 여부.
+#[derive(Clone, Copy)]
+struct CompareTreeInfo {
+    depth: usize,
+    has_children: bool,
+    expanded: bool,
+    folder_changes: bool,
+}
+
+/// 폴더 비교 한 줄의 한쪽 칸 — 기호·(트리 들여쓰기와 화살표)·이름·크기·수정 시각.
+///
+/// `info.depth` 만큼 들여 쓰고, 자식이 있는 폴더면 `▸`(접힘)/`▾`(펼침) 화살표를 붙인다.
 fn compare_side_line(
     app: &App,
     row: &crate::ssh::compare::CompareRow,
     side: CompareSide,
     width: usize,
     selected: bool,
+    info: CompareTreeInfo,
 ) -> Vec<Span<'static>> {
+    let CompareTreeInfo {
+        depth,
+        has_children,
+        expanded,
+        folder_changes,
+    } = info;
     if width == 0 {
         return Vec::new();
     }
@@ -4437,7 +4493,7 @@ fn compare_side_line(
         CompareSide::Local => row.local.as_ref(),
         CompareSide::Remote => row.remote.as_ref(),
     };
-    let color = folder_compare_color(row, side);
+    let color = folder_compare_color(row, side, folder_changes);
     let style = if selected {
         sel_style(app)
     } else {
@@ -4451,7 +4507,15 @@ fn compare_side_line(
     let mut spans: Vec<Span<'static>> = vec![Span::styled(format!(" {mark} "), style)];
     match entry {
         Some(e) => {
-            let name = pad_name(&trunc(&e.rel, cols.name_w), cols.name_w);
+            let mut prefix = "  ".repeat(depth);
+            if has_children {
+                prefix.push_str(if expanded { "▾ " } else { "▸ " });
+            }
+            let prefix_w = prefix.width();
+            let name = e.rel.rsplit('/').next().unwrap_or(&e.rel);
+            let room = cols.name_w.saturating_sub(prefix_w);
+            let name = format!("{prefix}{}", trunc(name, room));
+            let name = pad_name(&name, cols.name_w);
             spans.push(Span::styled(name, style));
             if cols.size_w > 0 {
                 let size = if e.is_dir {
@@ -4486,8 +4550,9 @@ fn compare_side_line(
 
 /// 폴더 비교 화면 — 좌우로 나눠 로컬(왼쪽)·원격(오른쪽) 항목을 같은 줄에 놓고 색으로 구분한다.
 ///
-/// 날짜가 더 나중인(변경된) 쪽은 붉게, 한쪽에만 새로 생긴 항목은 푸르게, 같은 항목은 흐린
-/// 회색으로 칠한다(Beyond Compare 식).
+/// 폴더는 화살표(`▸`/`▾`)로 접고 펼친다(기본은 모두 접힘). 숨김 항목은 기본으로 감추고
+/// `.` 로 토글한다. 날짜가 더 나중인(변경된) 쪽은 붉게, 한쪽에만 새로 생긴 항목은 푸르게,
+/// 폴더는 기본이 어두운 빨강이고 안에 바뀐 것이 있으면 밝은 빨강이다.
 fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui::CompareState) {
     let w = (area.width * 90 / 100).max(50).min(area.width);
     let h = area.height.saturating_sub(2).max(10);
@@ -4532,11 +4597,21 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
         Paragraph::new(Line::from(header)).style(popup_style(app)),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
-    let off = st.sel.saturating_sub(body_h.saturating_sub(1));
+    let visible = st.visible_rows();
+    let total = visible.len();
+    let sel = st.sel.min(total.saturating_sub(1));
+    let off = sel.saturating_sub(body_h.saturating_sub(1));
     let mut lines: Vec<Line> = Vec::new();
-    for (i, row) in st.result.rows.iter().enumerate().skip(off).take(body_h) {
-        let selected = i == st.sel;
-        let mut spans = compare_side_line(app, row, CompareSide::Local, left_w, selected);
+    for (i, vrow) in visible.iter().enumerate().skip(off).take(body_h) {
+        let row = &st.result.rows[vrow.row];
+        let selected = i == sel;
+        let info = CompareTreeInfo {
+            depth: vrow.depth,
+            has_children: vrow.has_children,
+            expanded: vrow.expanded,
+            folder_changes: st.folder_has_changes(&row.rel),
+        };
+        let mut spans = compare_side_line(app, row, CompareSide::Local, left_w, selected, info);
         let sep_style = if selected {
             sel_style(app)
         } else {
@@ -4549,6 +4624,7 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
             CompareSide::Remote,
             right_w,
             selected,
+            info,
         ));
         lines.push(Line::from(spans));
     }
@@ -4572,16 +4648,12 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
         );
     }
     let foot = format!(
-        " {} changed, {} same, {} remote only   row {}/{}   red=newer  blue=added   L local newer  R remote newer  ≠ size  ! type ",
+        " {} changed, {} same, {} remote only   row {}/{}   red=newer  blue=added  dark-red=folder  . hidden  Enter open/view  Esc close ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,
-        if st.result.rows.is_empty() {
-            0
-        } else {
-            st.sel + 1
-        },
-        st.result.rows.len()
+        if total == 0 { 0 } else { sel + 1 },
+        total
     );
     frame.render_widget(
         Paragraph::new(Span::styled(
@@ -5120,25 +5192,20 @@ mod c26_ui_tests {
             local: l.then(|| entry(rel)),
             remote: r.then(|| entry(rel)),
         };
+        // 이름 순으로 늘어놓아 보이는 줄 순서(폴더 먼저·이름 순)와 같게 한다.
         let result = CompareResult {
             rows: vec![
-                row("same1", CS::Same, true, true),
-                row("newer", CS::LocalNewer, true, true),
-                row("same2", CS::Same, true, true),
-                row("added", CS::LocalOnly, true, false),
-                row("same3", CS::Same, true, true),
-                row("remote_only", CS::RemoteOnly, false, true),
-                row("same4", CS::Same, true, true),
+                row("a_same", CS::Same, true, true),
+                row("b_newer", CS::LocalNewer, true, true),
+                row("c_same", CS::Same, true, true),
+                row("d_added", CS::LocalOnly, true, false),
+                row("e_same", CS::Same, true, true),
+                row("f_remote_only", CS::RemoteOnly, false, true),
+                row("g_same", CS::Same, true, true),
             ],
             ..Default::default()
         };
-        app.modal = Modal::Compare(crate::remote_ui::CompareState {
-            result,
-            sel: 0,
-            choose_scope: false,
-            title: "Compare a ↔ b".to_string(),
-            upload: None,
-        });
+        app.modal = Modal::Compare(crate::remote_ui::CompareState::new(result, "Compare a ↔ b"));
         let key =
             |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
         let sel = |app: &App| match &app.modal {
@@ -5229,13 +5296,14 @@ mod c26_ui_tests {
         });
         result.same += 1;
         // 선택은 맨 아래 'same2.txt' 줄에 둔다 — 나머지 줄의 색을 그대로 볼 수 있게.
-        app.modal = Modal::Compare(crate::remote_ui::CompareState {
-            result,
-            sel: 6,
-            choose_scope: false,
-            title: "Compare a ↔ b".to_string(),
-            upload: None,
-        });
+        let mut st = crate::remote_ui::CompareState::new(result, "Compare a ↔ b");
+        // 선택은 'same2.txt' 줄에 둔다 — 나머지 줄의 색을 그대로 볼 수 있게(보이는 순서 기준).
+        let visible = st.visible_rows();
+        st.sel = visible
+            .iter()
+            .position(|v| st.result.rows[v.row].rel == "same2.txt")
+            .expect("same2.txt 보임");
+        app.modal = Modal::Compare(st);
         let rows = draw_to_rows(&mut app, 140, 30);
         let backend = TestBackend::new(140, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -5338,6 +5406,125 @@ mod c26_ui_tests {
             color_of("same.txt", 1),
             C::DarkGray,
             "같은 항목은 회색(양쪽)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 폴더 비교 — 폴더는 기본(변경 없음) 어두운 빨강, 안에 바뀐 항목이 있으면 밝은 빨강,
+    /// 한쪽에만 새로 생긴 폴더는 푸르게. 폴더는 화살표(▸)로 접힌 채 시작한다.
+    #[test]
+    fn folder_compare_colours_folders_dark_red_updated_red_added_blue() {
+        use ratatui::style::Color as C;
+        let dir = std::env::temp_dir().join(format!("ndir_dircol_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let dent = |rel: &str, is_dir: bool, size: u64, mtime: u64| TreeEntry {
+            rel: rel.to_string(),
+            size,
+            mtime: Some(mtime),
+            is_dir,
+        };
+        let result = CompareResult {
+            rows: vec![
+                // 변경 없는 폴더 + 같은 파일.
+                CompareRow {
+                    rel: "plain".to_string(),
+                    state: CS::Same,
+                    local: Some(dent("plain", true, 0, 100)),
+                    remote: Some(dent("plain", true, 0, 100)),
+                },
+                CompareRow {
+                    rel: "plain/same.txt".to_string(),
+                    state: CS::Same,
+                    local: Some(dent("plain/same.txt", false, 4, 100)),
+                    remote: Some(dent("plain/same.txt", false, 4, 100)),
+                },
+                // 안에 바뀐 파일이 있는 폴더.
+                CompareRow {
+                    rel: "updated".to_string(),
+                    state: CS::Same,
+                    local: Some(dent("updated", true, 0, 100)),
+                    remote: Some(dent("updated", true, 0, 100)),
+                },
+                CompareRow {
+                    rel: "updated/b.txt".to_string(),
+                    state: CS::LocalNewer,
+                    local: Some(dent("updated/b.txt", false, 4, 200)),
+                    remote: Some(dent("updated/b.txt", false, 4, 100)),
+                },
+                // 한쪽에만 새로 생긴 폴더 + 그 안 파일.
+                CompareRow {
+                    rel: "added_dir".to_string(),
+                    state: CS::LocalOnly,
+                    local: Some(dent("added_dir", true, 0, 100)),
+                    remote: None,
+                },
+                CompareRow {
+                    rel: "added_dir/c.txt".to_string(),
+                    state: CS::LocalOnly,
+                    local: Some(dent("added_dir/c.txt", false, 4, 100)),
+                    remote: None,
+                },
+                // 선택을 둘 파일(맨 아래) — 폴더 색을 선택 강조 없이 볼 수 있게.
+                CompareRow {
+                    rel: "z.txt".to_string(),
+                    state: CS::Same,
+                    local: Some(dent("z.txt", false, 4, 100)),
+                    remote: Some(dent("z.txt", false, 4, 100)),
+                },
+            ],
+            changed: 2,
+            same: 4,
+            ..Default::default()
+        };
+        let mut st = crate::remote_ui::CompareState::new(result, "Compare dirs");
+        let visible = st.visible_rows();
+        st.sel = visible
+            .iter()
+            .position(|v| st.result.rows[v.row].rel == "z.txt")
+            .expect("z.txt 보임");
+        app.modal = Modal::Compare(st);
+        let rows = draw_to_rows(&mut app, 140, 30);
+        let backend = TestBackend::new(140, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let text = rows.join("\n");
+        let color_of = |needle: &str, nth: usize| -> C {
+            let y = rows
+                .iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} 줄이 없다: {rows:?}"))
+                as u16;
+            let chars: Vec<(u16, char)> = (0..140u16)
+                .filter_map(|x| buf[(x, y)].symbol().chars().next().map(|c| (x, c)))
+                .collect();
+            let hay: String = chars.iter().map(|(_, c)| *c).collect();
+            let byte = hay
+                .match_indices(needle)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("{needle}#{nth} 없음: {hay}"))
+                .0;
+            let cidx = hay[..byte].chars().count();
+            buf[(chars[cidx].0, y)].fg
+        };
+        // 기본은 접힘 — 자식(plain/same.txt 등)은 화면에 없다, 화살표 ▸ 가 붙는다.
+        assert!(
+            !text.contains("same.txt"),
+            "접힌 기본 상태에서 자식이 보이면 안 된다: {text}"
+        );
+        assert!(text.contains("▸ plain"), "폴더 화살표 ▸: {text}");
+        assert_eq!(color_of("plain", 0), C::Red, "변경 없는 폴더는 어두운 빨강");
+        assert_eq!(
+            color_of("updated", 0),
+            C::LightRed,
+            "바뀐 내용이 있는 폴더는 밝은 빨강"
+        );
+        assert_eq!(
+            color_of("added_dir", 0),
+            C::LightBlue,
+            "새로 생긴 폴더는 푸르게"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

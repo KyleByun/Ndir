@@ -902,7 +902,13 @@ impl App {
         let h = self.hits.list_height.max(1) as usize;
         match view_key_action(&mut st, key, h) {
             ViewKeyResult::Stay => Some(Modal::View(st)),
-            ViewKeyResult::Close => None,
+            ViewKeyResult::Close => {
+                // 폴더 비교에서 연 뷰어면 그 비교 화면으로 돌아간다.
+                if let Some(back) = self.view_back_compare.take() {
+                    self.modal = Modal::Compare(*back);
+                }
+                None
+            }
             ViewKeyResult::Notice(msg) => {
                 self.status = msg;
                 Some(Modal::View(st))
@@ -1946,7 +1952,11 @@ impl App {
         mut st: crate::remote_ui::CompareState,
         key: KeyEvent,
     ) -> Option<Modal> {
-        let len = st.result.rows.len();
+        let visible = st.visible_rows();
+        let len = visible.len();
+        let sel = st.sel.min(len.saturating_sub(1));
+        st.sel = sel;
+        let selected_row = visible.get(sel).map(|v| &st.result.rows[v.row]);
         match key.code {
             KeyCode::Esc => {
                 // 비교 창만 닫는다 — 네트워크 창과 로컬 목록은 그대로 남는다.
@@ -1965,14 +1975,60 @@ impl App {
             KeyCode::PageDown => st.sel = (st.sel + 10).min(len.saturating_sub(1)),
             KeyCode::Home => st.sel = 0,
             KeyCode::End => st.sel = len.saturating_sub(1),
+            // `.` — 숨김 항목(이름이 `.` 으로 시작) 보이기/숨기기(기본은 감춤).
+            KeyCode::Char('.') => {
+                st.hidden = !st.hidden;
+                st.clamp_compare_sel();
+            }
+            // Left — 펼친 폴더면 접고, 아니면 부모 폴더로 올라간다.
+            KeyCode::Left => {
+                if let Some(v) = visible.get(sel) {
+                    let rel = st.result.rows[v.row].rel.clone();
+                    if v.expanded {
+                        st.expanded.remove(&rel);
+                    } else if let Some((parent, _)) = rel.rsplit_once('/') {
+                        if let Some(pos) = visible
+                            .iter()
+                            .position(|p| st.result.rows[p.row].rel == parent)
+                        {
+                            st.sel = pos;
+                        }
+                    }
+                }
+            }
+            // Right — 접힌 폴더면 편다.
+            KeyCode::Right => {
+                if let Some(v) = visible.get(sel) {
+                    if v.has_children && !v.expanded {
+                        let rel = st.result.rows[v.row].rel.clone();
+                        st.expanded.insert(rel);
+                    }
+                }
+            }
+            // Enter — 폴더면 펼치기/접기, 파일이면 보기(뷰어에서 Esc 로 비교 화면으로 돌아온다).
+            KeyCode::Enter => {
+                if let Some(v) = visible.get(sel) {
+                    let rel = st.result.rows[v.row].rel.clone();
+                    let is_dir = v.has_children || selected_row_is_dir(selected_row);
+                    if is_dir {
+                        if v.has_children && !st.expanded.remove(&rel) {
+                            st.expanded.insert(rel);
+                        }
+                    } else {
+                        self.modal = Modal::Compare(st);
+                        self.compare_open_selected();
+                        return None;
+                    }
+                }
+            }
             // F3 다음 차이, F4 이전 차이 — 같은 항목은 건너뛴다(파일 차이 화면과 같은 키).
             KeyCode::F(3) => {
-                if let Some(pos) = next_compare_diff(&st.result.rows, st.sel, true) {
+                if let Some(pos) = next_compare_diff(&st.result.rows, &visible, sel, true) {
                     st.sel = pos;
                 }
             }
             KeyCode::F(4) => {
-                if let Some(pos) = next_compare_diff(&st.result.rows, st.sel, false) {
+                if let Some(pos) = next_compare_diff(&st.result.rows, &visible, sel, false) {
                     st.sel = pos;
                 }
             }
@@ -2761,19 +2817,41 @@ fn view_key_action(st: &mut ViewState, key: KeyEvent, h: usize) -> ViewKeyResult
     }
 }
 
-/// 폴더 비교에서 다음(forward)/이전 차이 줄의 위치 — 같은 항목은 건너뛴다(끝에서 돌지 않음).
+/// 보이는 줄 중에서 다음(forward)/이전 차이 줄의 **보이는 줄 위치** — 같은 항목은 건너뛴다
+/// (끝에서 돌지 않음). 폴더 줄은 그 안에 바뀐 항목이 있으면 차이로 본다.
 fn next_compare_diff(
     rows: &[crate::ssh::compare::CompareRow],
+    visible: &[crate::remote_ui::CompareVisibleRow],
     from: usize,
     forward: bool,
 ) -> Option<usize> {
+    let is_diff = |i: usize| -> bool {
+        let row = &rows[visible[i].row];
+        if row.state != crate::ssh::compare::CompareState::Same {
+            return true;
+        }
+        let is_dir = row.local.as_ref().is_some_and(|e| e.is_dir)
+            || row.remote.as_ref().is_some_and(|e| e.is_dir);
+        if !is_dir {
+            return false;
+        }
+        let prefix = format!("{}/", row.rel);
+        rows.iter().any(|r| {
+            r.rel.starts_with(&prefix) && r.state != crate::ssh::compare::CompareState::Same
+        })
+    };
     if forward {
-        (from + 1..rows.len()).find(|&i| rows[i].state != crate::ssh::compare::CompareState::Same)
+        (from + 1..visible.len()).find(|&i| is_diff(i))
     } else {
-        (0..from)
-            .rev()
-            .find(|&i| rows[i].state != crate::ssh::compare::CompareState::Same)
+        (0..from).rev().find(|&i| is_diff(i))
     }
+}
+
+/// 그 줄이 폴더인지(한쪽이라도 폴더면 폴더 줄).
+fn selected_row_is_dir(row: Option<&crate::ssh::compare::CompareRow>) -> bool {
+    row.is_some_and(|r| {
+        r.local.as_ref().is_some_and(|e| e.is_dir) || r.remote.as_ref().is_some_and(|e| e.is_dir)
+    })
 }
 
 /// 이름 입력 프롬프트의 글자만 바꾼다.

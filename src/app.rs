@@ -561,6 +561,10 @@ pub struct App {
     pub pending_net_upload: Option<crate::remote_flow::PendingNetUpload>,
     /// Alt-P 파일 비교로 원격 파일 내용을 읽어 오는 중이면 그 정보.
     pub pending_diff: Option<crate::remote_flow::PendingDiff>,
+    /// 폴더 비교에서 연 뷰어를 닫으면 돌아갈 비교 화면.
+    pub view_back_compare: Option<Box<crate::remote_ui::CompareState>>,
+    /// 폴더 비교에서 원격 파일을 읽어 뷰어로 열려고 기다리는 비교 화면.
+    pub pending_compare_view: Option<Box<crate::remote_ui::CompareState>>,
     /// 편집한 원격 파일의 되올리기 작업이 끝나면 임시 파일을 정리하기 위해 보관한다.
     pub edit_upload: Option<crate::remote_flow::EditAfter>,
     /// 명령 실행이 끝나면 되올리기를 기다리는 편집 정보.
@@ -648,6 +652,8 @@ impl App {
             remote_req_id: 0,
             pending_net_upload: None,
             pending_diff: None,
+            view_back_compare: None,
+            pending_compare_view: None,
             edit_upload: None,
             edit_after: None,
             #[cfg(test)]

@@ -527,7 +527,14 @@ Register a server once, then copy files or folders to it over SFTP.
   the **newer modified date is red** (`L` local newer, `R` remote newer; for a size-only
   difference the later date decides, and if the dates match both sides are red with `≠`),
   an item that exists on **one side only is blue** (`+` local only, `-` remote only), a
-  file-vs-folder mismatch is light magenta with `!`, and identical items stay grey. For a folder compare `c` uploads the changed files and `a`
+  file-vs-folder mismatch is light magenta with `!`, and identical items stay grey. Folders
+  are a tree: each starts **collapsed** with a `▸` arrow — press `Enter` (or `Right`) on a
+  folder to expand it (`▾`), `Enter` again (or `Left`) to collapse it, `Left` on a collapsed
+  row jumps to its parent. Hidden entries (any name starting with `.`) are **hidden by
+  default**; `.` toggles them. Folder rows are red-toned: an unchanged folder is **dark red**,
+  a folder whose contents changed is **bright red**, and a folder that exists on one side
+  only is blue like an added file. Put the cursor on a file and press `Enter` to open it in
+  the built-in viewer; `Esc` returns to the folder compare (folders stay expanded). For a folder compare `c` uploads the changed files and `a`
   uploads every local file to the compared remote folder; `Esc` closes the window (and
   `Esc` while the compare is still running cancels it). Folders that could not be read are
   never dropped silently: the window shows a yellow `… could not be read — press w for
@@ -1118,7 +1125,13 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   색으로 무엇이 바뀌었는지 알려 줍니다: **수정 시각이 더 나중인(변경된) 쪽이 붉은색**
   (`L` 로컬이 새로움, `R` 원격이 새로움; 크기만 다르면 날짜를 견줘 늦은 쪽이 붉고, 날짜도
   같으면 양쪽 다 붉게 `≠`), **한쪽에만 새로 생긴 항목은 푸른색**(`+` 로컬만, `-` 원격만),
-  파일↔폴더가 다른 항목은 자홍(`!`), 같은 항목은 회색입니다. 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
+  파일↔폴더가 다른 항목은 자홍(`!`), 같은 항목은 회색입니다. 폴더는 **트리**입니다 — 처음엔 모두
+  **접힌 채** `▸` 화살표로 시작하고, 폴더에서 `Enter`(또는 `Right`)로 펼치고(`▾`) 다시 `Enter`
+  (또는 `Left`)로 접습니다; 접힌 줄에서 `Left` 는 부모 폴더로 올라갑니다. 숨김 항목(이름이 `.`
+  으로 시작)은 **기본으로 감춤**이고 `.` 로 토글합니다. 폴더 줄은 빨간 계열입니다: 변경 없는
+  폴더는 **어두운 빨강**, 안에 바뀐 항목이 있는 폴더는 **밝은 빨강**, 한쪽에만 새로 생긴 폴더는
+  파일처럼 푸르게 칠합니다. 파일 줄에 커서를 두고 `Enter` 를 누르면 내장 뷰어로 열리고 `Esc`
+  를 누르면 폴더 비교로 돌아옵니다(펼침 상태 유지). 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
   파일을 비교한 원격 폴더로 올리고 `Esc` 로 닫습니다(비교가 도는 중 `Esc` 는 취소).
   읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽지 못함 — w 로 상세` 와 첫
   경로를 보여 주고 **`w`** 를 누르면 모든 경로와 원인을 전체 목록으로 보여 줍니다(그릴

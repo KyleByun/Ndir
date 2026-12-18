@@ -762,3 +762,29 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
 - 테스트: `folder_compare_draws_two_panes_with_red_newer_and_blue_added`(머리줄 LOCAL/REMOTE,
   좌우 이름 같은 줄, 로컬/원격 새로움 각각 붉은 쪽과 회색 쪽, 크기 다름 날짜 판정, 로컬만/원격만
   푸르게, 같은 항목 회색, 기호 L/R/+/−/≠), `folder_compare_f3_f4_jump_between_changed_rows`.
+
+## 43. 폴더 비교 — 트리 접기/펼치기, 숨김 토글, 폴더 색, Enter 로 파일 보기 (2026-12-18)
+
+- **CompareState 확장** (`remote_ui.rs`): `hidden`(기본 false — `.` 로 토글), `expanded: HashSet<String>`
+  (기본 빈 집합 — 모든 폴더 접힘), `left_root: Option<PathBuf>`(파일 보기용 왼쪽 기준),
+  `right_local: Option<PathBuf>`(로컬끼리 비교의 오른쪽 기준). `CompareState::new(result, title)`
+  로 기본값 생성, `visible_rows()` 가 부모-자식(경로의 마지막 `/` 앞)으로 묶어 폴더 먼저·이름
+  소문자 순 트리 순서로 보이는 줄(`CompareVisibleRow{row, depth, has_children, expanded}`)을
+  돌려준다(숨김은 경로의 어느 조각이든 `.` 으로 시작하면 감추고, 접힌 폴더의 자식은 감춘다).
+  `folder_has_changes(rel)` 는 `rel/` 로 시작하는 줄에 Same 이 아닌 것이 있는지 본다.
+- **그리기** (`ui_dialogs.rs::draw_compare`, `compare_side_line`): 보이는 줄 기준으로 그리고 이름
+  앞에 `depth` 만큼 들여쓰기 + `▸`/`▾` 화살표. 색(`folder_compare_color(row, side, folder_changes)`):
+  폴더는 변경 없음 `Color::Red`(어두운 빨강), 내용 변경 있음 `Color::LightRed`(밝은 빨강),
+  한쪽만 `LightBlue`; 파일은 기존 규칙(새로움 붉게, 추가 푸름, 종류 다름 자홍, 같음 회색).
+- **키** (`input.rs::key_compare`): `.` 숨김 토글, `Enter` 폴더 펼침/접힘·파일 보기, `Left` 접기
+  또는 부모로, `Right` 펼치기, `Up/Down/PgUp/PgDn/Home/End` 는 보이는 줄 기준,
+  `F3/F4` 는 보이는 줄에서 다음/이전 차이(폴더는 내용 변경이 있으면 차이로 봄 —
+  `next_compare_diff`).
+- **파일 보기** (`remote_flow.rs::compare_open_selected`): 왼쪽 로컬 사본 → 오른쪽 로컬(로컬끼리
+  비교) → 원격 사본(세션 `read_file`, `pending_compare_view` → `RemoteEvent::Read` 에서 뷰어)
+  순으로 연다. 뷰어를 닫으면 `App.view_back_compare` 로 비교 화면을 되살린다(`key_view` 의
+  Close 에서 복원).
+- 테스트: `ssh::flow_tests::folder_compare_toggles_hidden_folds_folders_and_views_a_file`(기본
+  숨김 감춤·폴더 접힘, `.` 토글, Enter 접기/펼치기, Right 펼침, 파일 Enter → View(로컬 내용),
+  Esc → 비교 복귀(펼침 유지), Esc → 닫기), `folder_compare_colours_folders_dark_red_updated_red_added_blue`(▸
+  화살표·자식 감춤·폴더 색 Red/LightRed/LightBlue).
