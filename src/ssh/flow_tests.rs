@@ -2857,21 +2857,30 @@ fn multi_delete_blocks_mouse_and_the_global_quit_key() {
     });
     assert_eq!(app.sel, before_sel, "휠 스크롤도 막힌다");
 
-    // 전역 종료 키(Ctrl-X) — 삭제 중에는 종료하지 않는다.
+    // 전역 종료 키(Ctrl-X) — 삭제 중에는 바로 종료하지 않고 종료 확인창을 띄운다
+    // (진행 중 작업 이름을 보여 주고 확인을 받는다). 확인창이 떠 있으면 삭제 응답 처리도
+    // 미뤄진다 — 확인창을 닫아야(취소) 삭제가 이어서 끝난다.
     let ctrl_x = crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Char('x'),
         crossterm::event::KeyModifiers::CONTROL,
     );
     assert!(
         !app.handle_quit_key(ctrl_x),
-        "삭제 중에는 Ctrl-X 로 종료하지 않는다"
+        "삭제 중에는 Ctrl-X 로 바로 종료하지 않는다"
     );
+    assert!(
+        app.quit_confirm_open(),
+        "진행 중 작업이 있으면 종료 확인창이 뜬다"
+    );
+    assert!(!app.should_quit, "확인 전에는 종료 표시가 서지 않는다");
+    // 확인창을 Esc 로 취소하면 삭제가 이어서 끝난다.
     press(
         &mut app,
-        crossterm::event::KeyCode::Char('x'),
-        crossterm::event::KeyModifiers::CONTROL,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
     );
-    assert!(!app.should_quit, "삭제 중에는 종료 표시가 서지 않는다");
+    assert!(!app.quit_confirm_open(), "Esc 는 종료 확인창을 닫는다");
+    assert!(!app.should_quit, "취소하면 종료하지 않는다");
 
     // 삭제가 끝나면 마우스·종료 키가 다시 동작한다.
     wait_for(&mut app, net_ready, "delete done");
