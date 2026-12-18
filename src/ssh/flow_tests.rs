@@ -4199,6 +4199,7 @@ fn closing_the_net_window_cancels_the_remote_transfer_and_clears_pending_work() 
         local_name: "a.txt".to_string(),
         local_path: dir.join("a.txt"),
         remote_name: "a.txt".to_string(),
+        remote_path: "/tmp/a.txt".to_string(),
     });
     app.pending_edit = Some(PendingEdit {
         template: "nano %F".to_string(),
@@ -4934,6 +4935,328 @@ fn folder_compare_toggles_hidden_folds_folders_and_views_a_file() {
         crossterm::event::KeyModifiers::NONE,
     );
     assert!(matches!(app.modal, Modal::None));
+    drop(app);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 폴더 비교의 화살표 복사(로컬끼리): → 는 왼쪽에서 오른쪽으로, ← 는 오른쪽에서 왼쪽으로.
+/// 바로 복사하지 않고 Yes/No 확인창을 띄우고, y 면 그때 복사해 비교 결과를 새로 보여 준다.
+#[test]
+fn folder_compare_arrow_copies_a_file_both_directions_after_confirm() {
+    let base = std::env::temp_dir().join(format!("ndir_cmpcopy_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (left, right) = (base.join("left"), base.join("right"));
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    std::fs::write(left.join("a.txt"), b"from left\n").unwrap();
+    std::fs::write(right.join("b.txt"), b"from right\n").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(left.clone()));
+    app.refresh();
+    app.local_compare_folders(left.clone(), right.clone());
+
+    let visible = |app: &App| -> Vec<(String, crate::ssh::compare::CompareState)> {
+        match &app.modal {
+            Modal::Compare(st) => st
+                .visible_rows()
+                .iter()
+                .map(|v| {
+                    let r = &st.result.rows[v.row];
+                    (r.rel.clone(), r.state)
+                })
+                .collect(),
+            other => panic!("비교 창이어야 한다: {}", modal_name(other)),
+        }
+    };
+    let sel_of = |app: &App| -> usize {
+        match &app.modal {
+            Modal::Compare(st) => st.sel,
+            _ => panic!("비교 창"),
+        }
+    };
+    // 첫 줄 a.txt(왼쪽만) — → 를 누르면 확인창이 뜬다(아직 복사 안 됨).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::Confirm(st) => {
+            assert_eq!(st.title, "Copy");
+            assert!(
+                st.message.contains("a.txt"),
+                "무엇을 복사하는지: {}",
+                st.message
+            );
+            assert!(
+                st.message.contains("→"),
+                "오른쪽으로 복사 표시: {}",
+                st.message
+            );
+        }
+        other => panic!("복사 확인창이어야 한다: {}", modal_name(other)),
+    }
+    assert!(!right.join("a.txt").exists(), "확인 전에는 복사하지 않는다");
+    // n — 취소하면 비교 화면 그대로, 파일도 그대로.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('n'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::Compare(_)), "취소하면 비교 창");
+    assert!(!right.join("a.txt").exists(), "취소하면 복사하지 않는다");
+    // 다시 → → y — 오른쪽 폴더에 복사되고, 새 비교 결과에서는 같음이 된다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(
+        std::fs::read(right.join("a.txt")).unwrap(),
+        b"from left\n",
+        "왼쪽 파일이 오른쪽으로 복사됐다"
+    );
+    match &app.modal {
+        Modal::Compare(_) => {}
+        other => panic!("복사 뒤 비교 창이어야 한다: {}", modal_name(other)),
+    }
+    assert!(
+        visible(&app)
+            .iter()
+            .any(|(n, s)| n == "a.txt" && *s == crate::ssh::compare::CompareState::Same),
+        "복사 뒤 a.txt 는 같음: {:?}",
+        visible(&app)
+    );
+    // 두 번째 줄 b.txt(오른쪽만) 로 가서 ← → y — 왼쪽 폴더로 복사된다.
+    while visible(&app)[sel_of(&app)].0 != "b.txt" {
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        );
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Left,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::Confirm(st) => assert!(
+            st.message.contains("←"),
+            "왼쪽으로 복사 표시: {}",
+            st.message
+        ),
+        other => panic!("복사 확인창이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(
+        std::fs::read(left.join("b.txt")).unwrap(),
+        b"from right\n",
+        "오른쪽 파일이 왼쪽으로 복사됐다"
+    );
+    assert!(
+        visible(&app)
+            .iter()
+            .all(|(_, s)| *s == crate::ssh::compare::CompareState::Same),
+        "이제 모두 같음: {:?}",
+        visible(&app)
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 파일 비교에서 줄 복사(→/←)는 그때 저장하지 않고, Esc 로 닫을 때 저장할지 묻는다.
+/// 양쪽 모두 고쳤으면 왼쪽 → 오른쪽 순서로 따로 묻는다.
+#[test]
+fn file_compare_copies_lines_and_asks_to_save_on_esc() {
+    let base = std::env::temp_dir().join(format!("ndir_diffsave_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (left, right) = (base.join("left"), base.join("right"));
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    std::fs::write(left.join("a.txt"), b"one\ntwo\nthree\n").unwrap();
+    std::fs::write(right.join("a.txt"), b"one\nTWO\nthree\n").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(left.clone()));
+    app.refresh();
+    app.local_compare_folders(left.clone(), right.clone());
+    // 파일 줄(a.txt)에서 Enter → 파일 비교(저장 대상이 붙어 있다).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    let pos = |app: &App| -> (usize, bool, bool) {
+        match &app.modal {
+            Modal::FileDiff(st) => (st.sel, st.left_changed(), st.right_changed()),
+            other => panic!("파일 비교 창이어야 한다: {}", modal_name(other)),
+        }
+    };
+    if !matches!(app.modal, Modal::FileDiff(_)) {
+        panic!("파일 비교가 열려야 한다: {}", modal_name(&app.modal));
+    }
+    // 커서를 바뀐 줄(two/TWO)로 옮긴다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(
+        pos(&app),
+        (1, false, false),
+        "바뀐 줄에 커서, 아직 고친 것 없음"
+    );
+    // → — 왼쪽 "two\n" 이 오른쪽 줄로 복사된다(아직 파일에는 쓰지 않는다).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(pos(&app), (1, false, true), "오른쪽만 바뀜");
+    assert_eq!(
+        std::fs::read(right.join("a.txt")).unwrap(),
+        b"one\nTWO\nthree\n",
+        "Esc 전에는 파일에 쓰지 않는다"
+    );
+    // Esc → "Save changes to a.txt?" 확인창(오른쪽만 바뀐 경우 한 번).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::Confirm(st) => {
+            assert_eq!(st.title, "Save");
+            assert!(
+                st.message.contains("a.txt"),
+                "무엇을 저장할지 묻는다: {}",
+                st.message
+            );
+        }
+        other => panic!("저장 확인창이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert_eq!(
+        std::fs::read(right.join("a.txt")).unwrap(),
+        b"one\ntwo\nthree\n",
+        "y 를 누르면 고친 쪽이 저장된다"
+    );
+    assert!(
+        matches!(app.modal, Modal::Compare(_)),
+        "저장 뒤 폴더 비교로 돌아온다: {}",
+        modal_name(&app.modal)
+    );
+    assert_eq!(
+        std::fs::read(left.join("a.txt")).unwrap(),
+        b"one\ntwo\nthree\n",
+        "왼쪽 파일은 그대로"
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 파일 비교에서 양쪽을 모두 고쳤으면 Esc 로 닫을 때 왼쪽 → 오른쪽 순서로 따로 묻는다.
+/// 아니오라고 한 쪽은 저장하지 않는다(저장하지 않은 쪽은 연 뒤 그대로 돌려놓고 닫는다).
+#[test]
+fn file_compare_asks_both_sides_in_order_when_both_changed() {
+    let base = std::env::temp_dir().join(format!("ndir_diffboth_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (left, right) = (base.join("left"), base.join("right"));
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    std::fs::write(left.join("a.txt"), b"l1\nl2\nl3\n").unwrap();
+    std::fs::write(right.join("a.txt"), b"r1\nr2\nr3\n").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(left.clone()));
+    app.refresh();
+    app.local_compare_folders(left.clone(), right.clone());
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        matches!(app.modal, Modal::FileDiff(_)),
+        "파일 비교가 열려야 한다: {}",
+        modal_name(&app.modal)
+    );
+    // 첫 줄에서 → (오른쪽 고침), 다음 줄로 가서 ← (왼쪽 고침).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Down,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Left,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    match &app.modal {
+        Modal::FileDiff(st) => {
+            assert!(st.left_changed() && st.right_changed(), "양쪽 다 고쳤다");
+        }
+        other => panic!("파일 비교 창이어야 한다: {}", modal_name(other)),
+    }
+    // Esc → 첫 번째 확인(왼쪽 저장) → y → 두 번째 확인(오른쪽 저장) → n.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        matches!(&app.modal, Modal::Confirm(st) if st.title == "Save"),
+        "첫 번째 저장 확인창: {}",
+        modal_name(&app.modal)
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        matches!(&app.modal, Modal::Confirm(st) if st.title == "Save"),
+        "두 번째 저장 확인창이 이어서 뜬다: {}",
+        modal_name(&app.modal)
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('n'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        matches!(app.modal, Modal::Compare(_)),
+        "묻기가 끝나면 비교 창으로 돌아간다: {}",
+        modal_name(&app.modal)
+    );
+    // 첫 질문(y)이 왼쪽이었으므로 — 왼쪽은 저장(두 번째 줄이 오른쪽 "r2" 로), 오른쪽은 그대로.
+    assert_eq!(
+        std::fs::read(left.join("a.txt")).unwrap(),
+        b"l1\nr2\nl3\n",
+        "왼쪽이 저장됐다(← 로 복사한 줄)"
+    );
+    assert_eq!(
+        std::fs::read(right.join("a.txt")).unwrap(),
+        b"r1\nr2\nr3\n",
+        "오른쪽은 아니오라 저장하지 않았다"
+    );
     drop(app);
     let _ = std::fs::remove_dir_all(&base);
 }

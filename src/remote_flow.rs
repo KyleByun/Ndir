@@ -298,11 +298,13 @@ impl App {
                     match result {
                         Ok(bytes) => {
                             self.compare_back = Some(pd.back);
-                            self.open_file_diff(
+                            self.open_file_diff_targets(
                                 &pd.left_name,
                                 &pd.right_name,
                                 &pd.left_bytes,
                                 &bytes,
+                                pd.left_target,
+                                pd.right_target,
                             );
                         }
                         Err(e) => {
@@ -315,12 +317,22 @@ impl App {
                 if let Some(pdiff) = self.pending_diff.take() {
                     match result {
                         Ok(remote_bytes) => match std::fs::read(&pdiff.local_path) {
-                            Ok(local_bytes) => self.open_file_diff(
-                                &pdiff.local_name,
-                                &pdiff.remote_name,
-                                &local_bytes,
-                                &remote_bytes,
-                            ),
+                            Ok(local_bytes) => {
+                                let (dir, name) = match pdiff.remote_path.rsplit_once('/') {
+                                    Some((d, n)) => (d.to_string(), n.to_string()),
+                                    None => (pdiff.remote_path.clone(), pdiff.remote_name.clone()),
+                                };
+                                self.open_file_diff_targets(
+                                    &pdiff.local_name,
+                                    &pdiff.remote_name,
+                                    &local_bytes,
+                                    &remote_bytes,
+                                    Some(crate::diff::DiffSideTarget::Local(
+                                        pdiff.local_path.clone(),
+                                    )),
+                                    Some(crate::diff::DiffSideTarget::Remote { dir, name }),
+                                );
+                            }
                             Err(e) => {
                                 self.status = format!("{}: {e}", pdiff.local_path.display());
                             }
@@ -1154,6 +1166,7 @@ impl App {
             local_name,
             local_path,
             remote_name: remote_name.clone(),
+            remote_path: remote_path.clone(),
         });
         if let Some(pane) = self.net.as_mut() {
             pane.read_pending = Some(remote_path.clone());
@@ -1244,8 +1257,17 @@ impl App {
         });
     }
 
-    /// 두 파일 내용으로 차이 화면을 연다(바이너리 파일은 안내만 한다).
-    pub fn open_file_diff(&mut self, left_name: &str, right_name: &str, left: &[u8], right: &[u8]) {
+    /// 두 파일 내용과 **저장 대상**을 함께 줘 차이 화면을 연다(바이너리 파일은 안내만 한다;
+    /// 줄 복사 뒤 Esc 로 저장).
+    pub fn open_file_diff_targets(
+        &mut self,
+        left_name: &str,
+        right_name: &str,
+        left: &[u8],
+        right: &[u8],
+        left_target: Option<crate::diff::DiffSideTarget>,
+        right_target: Option<crate::diff::DiffSideTarget>,
+    ) {
         if left.contains(&0) || right.contains(&0) {
             let msg = if left == right {
                 format!(
@@ -1264,9 +1286,10 @@ impl App {
         }
         // 손실 없는 바이트 비교 — 줄 끝·마지막 개행·잘못된 UTF-8 도 그대로 견준다.
         self.status.clear();
-        self.modal = Modal::FileDiff(crate::diff::DiffState::new(
-            left_name, right_name, left, right,
-        ));
+        let mut st = crate::diff::DiffState::new(left_name, right_name, left, right);
+        st.left_target = left_target;
+        st.right_target = right_target;
+        self.modal = Modal::FileDiff(st);
     }
 
     /// Alt-P (네트워크 창 닫힘) — 로컬 파일 두 개를 차이 화면으로 비교한다.
@@ -1295,7 +1318,14 @@ impl App {
                 return;
             }
         };
-        self.open_file_diff(&left_name, &right_name, &lb, &rb);
+        self.open_file_diff_targets(
+            &left_name,
+            &right_name,
+            &lb,
+            &rb,
+            Some(crate::diff::DiffSideTarget::Local(left.to_path_buf())),
+            Some(crate::diff::DiffSideTarget::Local(right.to_path_buf())),
+        );
     }
 
     /// Alt-P (네트워크 창 닫힘) — 로컬 폴더 두 개를 비교한다(업로드 없음).
@@ -1365,6 +1395,10 @@ impl App {
                     local_root: ctx.local_root,
                     remote_root: ctx.remote_root,
                 });
+                // 원격 복사 뒤 다시 비교한 것이면 그 전 화면 상태(펼침·선택·숨김)를 되살린다.
+                if let Some(ui) = self.compare_ui_restore.take() {
+                    st.apply_ui_state(&ui);
+                }
                 self.modal = Modal::Compare(st);
                 true
             }
@@ -1384,6 +1418,328 @@ impl App {
                 self.compare_job = None;
                 self.compare_ctx = None;
                 true
+            }
+        }
+    }
+
+    /// 폴더 비교 화면에서 커서 줄을 반대쪽으로 복사한다(`→` = 오른쪽, `←` = 왼쪽).
+    ///
+    /// 바로 복사하지 않고 Yes/No 확인창(`Modal::Confirm`)을 먼저 띄운다 — 폴더 비교에서는
+    /// 그때그때 확인해서 저장한다.
+    pub fn compare_copy_selected(
+        &mut self,
+        st: &crate::remote_ui::CompareState,
+        dir: CompareCopyDir,
+    ) -> bool {
+        let visible = st.visible_rows();
+        let Some(v) = visible.get(st.sel) else {
+            return false;
+        };
+        let row = &st.result.rows[v.row];
+        let rel = row.rel.clone();
+        let (has_left, has_right) = (row.local.is_some(), row.remote.is_some());
+        if dir == CompareCopyDir::Right && !has_left {
+            self.status = format!("{rel}: nothing on the left to copy");
+            return false;
+        }
+        if dir == CompareCopyDir::Left && !has_right {
+            self.status = format!("{rel}: nothing on the right to copy");
+            return false;
+        }
+        let is_dir = row.local.as_ref().is_some_and(|e| e.is_dir)
+            || row.remote.as_ref().is_some_and(|e| e.is_dir);
+        let Some(left_root) = st.left_root.clone() else {
+            self.status = "Copy is not available in this compare".to_string();
+            return false;
+        };
+        if st.right_local.is_none() && st.upload.is_none() {
+            self.status = "Copy is not available in this compare".to_string();
+            return false;
+        }
+        // 원격으로 올릴 때는 이 항목(폴더면 그 아래 전체)만 담은 계획을 지금 뽑아 둔다.
+        let (files, dirs) = if dir == CompareCopyDir::Right && st.right_local.is_none() {
+            upload_plan_for_rel(&st.result, &rel)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (dest, kind) = match (dir, &st.right_local) {
+            (CompareCopyDir::Right, Some(right)) => (right.display().to_string(), "folder"),
+            (CompareCopyDir::Left, Some(right)) => (right.display().to_string(), "folder"),
+            (CompareCopyDir::Right, None) => (
+                st.upload
+                    .as_ref()
+                    .map(|u| format!("remote:{}", u.remote_root))
+                    .unwrap_or_default(),
+                "remote folder",
+            ),
+            (CompareCopyDir::Left, None) => (left_root.display().to_string(), "folder"),
+        };
+        let arrow = if dir == CompareCopyDir::Right {
+            "→"
+        } else {
+            "←"
+        };
+        let message = format!(
+            "Copy {arrow} {} to {dest} ({kind})?{}",
+            if is_dir {
+                format!("{rel}/")
+            } else {
+                rel.clone()
+            },
+            if is_dir {
+                "\n\nThe whole folder is copied."
+            } else {
+                ""
+            }
+        );
+        self.compare_copy = Some(CompareCopy {
+            dir,
+            rel,
+            is_dir,
+            left_root,
+            right_local: st.right_local.clone(),
+            upload: st.upload.clone(),
+            files,
+            dirs,
+        });
+        self.return_modal = Some(Box::new(Modal::Compare(st.clone())));
+        self.modal = Modal::Confirm(ConfirmState {
+            title: "Copy".to_string(),
+            message,
+            action: ConfirmAction::CompareCopy,
+        });
+        true
+    }
+
+    /// 폴더 비교 복사 확인(yes) — 실제로 복사한다(로컬끼리는 바로, 원격은 전송 작업으로).
+    pub fn start_compare_copy(&mut self, req: CompareCopy) {
+        // 로컬끼리 비교 — 동기 복사 후 비교를 다시 돌린다(화면 상태는 그대로).
+        if let Some(right) = req.right_local.clone() {
+            let src_root = if req.dir == CompareCopyDir::Right {
+                &req.left_root
+            } else {
+                &right
+            };
+            let dst_root = if req.dir == CompareCopyDir::Right {
+                &right
+            } else {
+                &req.left_root
+            };
+            let src = join_rel_path(src_root, &req.rel);
+            let dst = join_rel_path(dst_root, &req.rel);
+            let res = if req.is_dir {
+                copy_tree_local(&src, &dst)
+            } else {
+                copy_file_local(&src, &dst)
+            };
+            match res {
+                Ok(()) => self.status = format!("Copied {}", req.rel),
+                Err(e) => self.status = format!("Copy failed: {e}"),
+            }
+            let ui = match &self.modal {
+                Modal::Compare(st) => Some(st.ui_state()),
+                _ => None,
+            };
+            self.local_compare_folders(req.left_root.clone(), right);
+            if let (Some(ui), Modal::Compare(st)) = (ui, &mut self.modal) {
+                st.apply_ui_state(&ui);
+            }
+            return;
+        }
+        // 원격 비교 — 올리기(→) 또는 내려받기(←).
+        let Some(upload) = req.upload.clone() else {
+            return;
+        };
+        let Some(auth) = self.remote_auth() else {
+            return;
+        };
+        let ui = match &self.modal {
+            Modal::Compare(st) => st.ui_state(),
+            _ => Default::default(),
+        };
+        self.compare_after_task = Some(CompareAfterTask {
+            local_root: req.left_root.clone(),
+            remote_root: upload.remote_root.clone(),
+            ui,
+        });
+        self.net_refresh = true;
+        match req.dir {
+            CompareCopyDir::Right => {
+                let plan = UploadPlan {
+                    local_root: req.left_root.clone(),
+                    remote_root: upload.remote_root.clone(),
+                    files: req.files,
+                    dirs: req.dirs,
+                    warnings: Vec::new(),
+                    missing: Vec::new(),
+                    move_source: false,
+                    move_top: Vec::new(),
+                    overwrite_existing: true,
+                };
+                self.status = format!("Uploading {} to {}", req.rel, upload.remote_root);
+                self.task = Some(spawn_upload(auth, plan));
+            }
+            CompareCopyDir::Left => {
+                let (parent_rel, name) = match req.rel.rsplit_once('/') {
+                    Some((p, n)) => (p.to_string(), n.to_string()),
+                    None => (String::new(), req.rel.clone()),
+                };
+                let remote_root = if parent_rel.is_empty() {
+                    upload.remote_root.clone()
+                } else {
+                    remote_join(&upload.remote_root, &parent_rel)
+                };
+                let local_root = if parent_rel.is_empty() {
+                    req.left_root.clone()
+                } else {
+                    join_rel_path(&req.left_root, &parent_rel)
+                };
+                self.status = format!("Downloading {} to {}", req.rel, local_root.display());
+                self.task = Some(spawn_download(
+                    auth,
+                    remote_root,
+                    Some(vec![name]),
+                    local_root,
+                    false,
+                ));
+            }
+        }
+    }
+
+    /// 파일 비교에서 Esc 로 닫으며 저장할지 묻기 시작한다(고친 쪽만 순서대로).
+    pub fn begin_diff_save(&mut self, st: crate::diff::DiffState) {
+        let mut todo = Vec::new();
+        if st.left_changed() && st.left_target.is_some() {
+            todo.push(crate::app::DiffSaveSide::Left);
+        }
+        if st.right_changed() && st.right_target.is_some() {
+            todo.push(crate::app::DiffSaveSide::Right);
+        }
+        if todo.is_empty() {
+            self.close_file_diff();
+            return;
+        }
+        self.pending_diff_save = Some(DiffSaveFlow {
+            st: Box::new(st),
+            todo,
+            save_left: false,
+            save_right: false,
+        });
+        self.ask_next_diff_save();
+    }
+
+    /// 아직 묻지 않은 쪽이 있으면 그 쪽을 묻는 확인창을 연다 — 다 물었으면 저장하고 닫는다.
+    fn ask_next_diff_save(&mut self) {
+        let Some(flow) = self.pending_diff_save.as_ref() else {
+            return;
+        };
+        let Some(side) = flow.todo.first().copied() else {
+            let flow = self.pending_diff_save.take();
+            if let Some(flow) = flow {
+                self.finish_diff_save(flow);
+            }
+            return;
+        };
+        let name = match side {
+            crate::app::DiffSaveSide::Left => flow.st.left_title.clone(),
+            crate::app::DiffSaveSide::Right => flow.st.right_title.clone(),
+        };
+        self.modal = Modal::Confirm(ConfirmState {
+            title: "Save".to_string(),
+            message: format!("Save changes to {name}?"),
+            action: ConfirmAction::DiffSave { side },
+        });
+    }
+
+    /// 저장 확인(yes/no) 응답 — 다음 쪽을 묻거나 저장을 마치고 닫는다.
+    pub fn diff_save_answer(&mut self, side: crate::app::DiffSaveSide, yes: bool) {
+        let Some(flow) = self.pending_diff_save.as_mut() else {
+            return;
+        };
+        match side {
+            crate::app::DiffSaveSide::Left => flow.save_left = yes,
+            crate::app::DiffSaveSide::Right => flow.save_right = yes,
+        }
+        if flow.todo.first() == Some(&side) {
+            flow.todo.remove(0);
+        }
+        self.ask_next_diff_save();
+    }
+
+    /// 파일 비교 저장을 마무리한다 — 저장하기로 한 쪽을 쓰고, 확인창 아래 화면으로 돌아간다.
+    fn finish_diff_save(&mut self, flow: DiffSaveFlow) {
+        let st = flow.st;
+        if flow.save_left {
+            if let Some(target) = st.left_target.clone() {
+                self.save_diff_side(&target, &st.left_bytes(), &st.left_title);
+            }
+        }
+        if flow.save_right {
+            if let Some(target) = st.right_target.clone() {
+                self.save_diff_side(&target, &st.right_bytes(), &st.right_title);
+            }
+        }
+        self.close_file_diff();
+    }
+
+    /// 파일 비교를 닫는다 — 폴더 비교에서 열었으면 그 화면으로 돌아간다.
+    fn close_file_diff(&mut self) {
+        if let Some(back) = self.compare_back.take() {
+            self.modal = Modal::Compare(*back);
+        } else {
+            self.modal = Modal::None;
+        }
+    }
+
+    /// 파일 비교의 한쪽 내용을 저장 대상에 쓴다(로컬은 바로, 원격은 임시 파일로 올린다).
+    fn save_diff_side(&mut self, target: &crate::diff::DiffSideTarget, bytes: &[u8], name: &str) {
+        match target {
+            crate::diff::DiffSideTarget::Local(path) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(path, bytes) {
+                    Ok(()) => self.status = format!("Saved {}", path.display()),
+                    Err(e) => self.status = format!("Save failed: {path:?}: {e}"),
+                }
+            }
+            crate::diff::DiffSideTarget::Remote { dir, name: file } => {
+                let Some(auth) = self.remote_auth() else {
+                    return;
+                };
+                let temp_root = std::env::temp_dir().join(format!(
+                    "ndir-diffsave-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let temp_file = temp_root.join(file);
+                let wrote = std::fs::create_dir_all(&temp_root)
+                    .and_then(|_| std::fs::write(&temp_file, bytes));
+                if let Err(e) = wrote {
+                    self.status = format!("Save failed: {name}: {e}");
+                    return;
+                }
+                let plan = UploadPlan {
+                    local_root: temp_root,
+                    remote_root: dir.clone(),
+                    files: vec![crate::ssh::compare::UploadFile {
+                        rel: file.clone(),
+                        size: bytes.len() as u64,
+                        mtime: None,
+                    }],
+                    dirs: Vec::new(),
+                    warnings: Vec::new(),
+                    missing: Vec::new(),
+                    move_source: false,
+                    move_top: Vec::new(),
+                    overwrite_existing: true,
+                };
+                self.net_refresh = true;
+                self.status = format!("Uploading {file} to {dir}");
+                self.task = Some(spawn_upload(auth, plan));
             }
         }
     }
@@ -1409,13 +1765,15 @@ impl App {
 
         // 로컬끼리 비교 — 양쪽 로컬 파일을 읽어 바로 차이 화면으로.
         if let (Some(lroot), Some(rroot)) = (st.left_root.clone(), st.right_local.clone()) {
+            let lpath = join_rel_path(&lroot, &rel);
+            let rpath = join_rel_path(&rroot, &rel);
             let left = if row.local.is_some() {
-                read_compare_file(&join_rel_path(&lroot, &rel))
+                read_compare_file(&lpath)
             } else {
                 Ok(Vec::new())
             };
             let right = if row.remote.is_some() {
-                read_compare_file(&join_rel_path(&rroot, &rel))
+                read_compare_file(&rpath)
             } else {
                 Ok(Vec::new())
             };
@@ -1432,7 +1790,14 @@ impl App {
                         missing.clone()
                     };
                     self.compare_back = Some(Box::new(st));
-                    self.open_file_diff(&lname, &rname, &lb, &rb);
+                    self.open_file_diff_targets(
+                        &lname,
+                        &rname,
+                        &lb,
+                        &rb,
+                        Some(crate::diff::DiffSideTarget::Local(lpath)),
+                        Some(crate::diff::DiffSideTarget::Local(rpath)),
+                    );
                 }
                 (Err(e), _) | (_, Err(e)) => self.status = e,
             }
@@ -1460,8 +1825,16 @@ impl App {
         if row.remote.is_none() {
             // 원격에는 없는 파일 — 로컬 내용만 빈 오른쪽과 견준다.
             if let Some(lb) = local_bytes {
+                let lpath = st.left_root.as_ref().map(|r| join_rel_path(r, &rel));
                 self.compare_back = Some(Box::new(st));
-                self.open_file_diff(&name, &missing, &lb, &[]);
+                self.open_file_diff_targets(
+                    &name,
+                    &missing,
+                    &lb,
+                    &[],
+                    lpath.map(crate::diff::DiffSideTarget::Local),
+                    None,
+                );
             }
             return;
         }
@@ -1478,11 +1851,24 @@ impl App {
             pane.read_pending = Some(remote_path.clone());
             pane.status = format!("Reading {rel}…");
         }
+        let (rdir, rname) = match remote_path.rsplit_once('/') {
+            Some((d, n)) => (d.to_string(), n.to_string()),
+            None => (remote_path.clone(), name.clone()),
+        };
+        let ltarget = st
+            .left_root
+            .as_ref()
+            .map(|r| crate::diff::DiffSideTarget::Local(join_rel_path(r, &rel)));
         self.pending_compare_diff = Some(PendingCompareDiff {
             back: Box::new(st),
             left_name,
             left_bytes,
             right_name: name,
+            left_target: ltarget,
+            right_target: Some(crate::diff::DiffSideTarget::Remote {
+                dir: rdir,
+                name: rname,
+            }),
         });
         if let Some(session) = self.remote.as_ref() {
             session.read_file(&remote_path);
@@ -1726,6 +2112,52 @@ pub struct PendingDiff {
     pub local_name: String,
     pub local_path: PathBuf,
     pub remote_name: String,
+    /// 서버 쪽 전체 경로 — 저장 대상(원격)을 만들 때 쓴다.
+    pub remote_path: String,
+}
+
+/// 폴더 비교 화면에서 항목을 반대쪽으로 복사하는 방향.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareCopyDir {
+    /// 왼쪽(로컬·왼쪽 폴더) → 오른쪽(원격·오른쪽 폴더) — 화면의 `→`.
+    Right,
+    /// 오른쪽 → 왼쪽 — 화면의 `←`.
+    Left,
+}
+
+/// 폴더 비교에서 확인(yes)을 기다리는 항목 복사 요청.
+pub struct CompareCopy {
+    pub dir: CompareCopyDir,
+    /// 비교 기준 상대 경로(파일 또는 폴더).
+    pub rel: String,
+    pub is_dir: bool,
+    /// 왼쪽(로컬) 기준 폴더.
+    pub left_root: PathBuf,
+    /// 오른쪽이 로컬 폴더(로컬끼리 비교)일 때 그 경로.
+    pub right_local: Option<PathBuf>,
+    /// 원격 비교의 업로드 스냅샷(원격 기준 폴더).
+    pub upload: Option<CompareUpload>,
+    /// 폴더를 통째로 복사할 때 올릴 파일·폴더 목록(원격 올리기용, 비교 결과에서 뽑는다).
+    pub files: Vec<crate::ssh::compare::UploadFile>,
+    pub dirs: Vec<String>,
+}
+
+/// 파일 비교에서 Esc 로 닫으며 저장할지 묻는 흐름의 상태.
+pub struct DiffSaveFlow {
+    /// 닫으려는 파일 비교 상태(고친 문서 포함).
+    pub st: Box<crate::diff::DiffState>,
+    /// 아직 묻지 않은 쪽(왼쪽 → 오른쪽 순서).
+    pub todo: Vec<crate::app::DiffSaveSide>,
+    /// 사용자가 저장하기로 한 쪽.
+    pub save_left: bool,
+    pub save_right: bool,
+}
+
+/// 폴더 비교에서 시작한 원격 복사 작업이 끝나면 다시 비교할 폴더와 화면 상태.
+pub struct CompareAfterTask {
+    pub local_root: PathBuf,
+    pub remote_root: String,
+    pub ui: crate::remote_ui::CompareUiState,
 }
 
 /// 폴더 비교에서 Enter 로 연 파일 비교 — 원격 사본을 읽어 오는 동안 보관한다.
@@ -1738,6 +2170,9 @@ pub struct PendingCompareDiff {
     pub left_bytes: Vec<u8>,
     /// 오른쪽(원격) 이름.
     pub right_name: String,
+    /// 양쪽 저장 대상(줄 복사 뒤 Esc 로 저장).
+    pub left_target: Option<crate::diff::DiffSideTarget>,
+    pub right_target: Option<crate::diff::DiffSideTarget>,
 }
 
 /// 비교 화면에서 여는 로컬 파일을 읽는다 — 너무 크면 오류 문구를 돌려준다.
@@ -1822,6 +2257,65 @@ fn expand_remote_command(cmd: &str, file: &str, dir: &str) -> String {
         .replace("%f", file)
         .replace("%D", &quoted(dir))
         .replace("%d", dir)
+}
+
+/// 한 항목(파일 또는 그 아래 전체)을 올릴 파일·폴더 목록으로 뽑는다(폴더 비교의 `→`).
+fn upload_plan_for_rel(
+    result: &crate::ssh::compare::CompareResult,
+    rel: &str,
+) -> (Vec<crate::ssh::compare::UploadFile>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut dirs = crate::ssh::compare::parent_dirs(rel);
+    let prefix = format!("{rel}/");
+    for row in &result.rows {
+        if row.rel != rel && !row.rel.starts_with(&prefix) {
+            continue;
+        }
+        let Some(local) = &row.local else {
+            continue;
+        };
+        if local.is_dir {
+            if !dirs.contains(&row.rel) {
+                dirs.push(row.rel.clone());
+            }
+        } else {
+            files.push(crate::ssh::compare::UploadFile {
+                rel: row.rel.clone(),
+                size: local.size,
+                mtime: local.mtime,
+            });
+        }
+    }
+    (files, dirs)
+}
+
+/// 로컬 파일 하나를 목적지로 복사한다(부모 폴더가 없으면 만든다).
+fn copy_file_local(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("{}: {e}", src.display()))
+}
+
+/// 로컬 폴더 하나를 목적지로 통째로 복사한다(하위 폴더·파일 모두).
+fn copy_tree_local(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("{}: {e}", src.display()))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let md =
+            std::fs::symlink_metadata(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+        if md.is_dir() {
+            copy_tree_local(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", from.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// 기준 폴더에 상대 경로(`/` 구분)를 이어 로컬 경로를 만든다.

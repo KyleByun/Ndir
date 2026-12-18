@@ -1827,6 +1827,25 @@ impl CompareState {
         self.adjust_top();
     }
 
+    /// 화면 상태(숨김·펼침·선택·스크롤) — 다시 비교한 뒤 되살리려고 보관한다.
+    pub fn ui_state(&self) -> CompareUiState {
+        CompareUiState {
+            hidden: self.hidden,
+            expanded: self.expanded.clone(),
+            sel: self.sel,
+            top: self.top,
+        }
+    }
+
+    /// 보관해 둔 화면 상태를 되살린다(새 비교 결과에 같은 펼침·선택을 적용).
+    pub fn apply_ui_state(&mut self, ui: &CompareUiState) {
+        self.hidden = ui.hidden;
+        self.expanded = ui.expanded.clone();
+        self.sel = ui.sel;
+        self.top = ui.top;
+        self.clamp_compare_sel();
+    }
+
     /// 그 폴더 아래에 같은 것이 아닌 항목이 있는지 — 폴더를 밝게 칠할지 판단한다.
     pub fn folder_has_changes(&self, rel: &str) -> bool {
         let prefix = format!("{rel}/");
@@ -1834,6 +1853,15 @@ impl CompareState {
             r.rel.starts_with(&prefix) && r.state != crate::ssh::compare::CompareState::Same
         })
     }
+}
+
+/// 폴더 비교 화면 상태 중 다시 그릴 때도 유지할 부분.
+#[derive(Clone, Debug, Default)]
+pub struct CompareUiState {
+    pub hidden: bool,
+    pub expanded: HashSet<String>,
+    pub sel: usize,
+    pub top: usize,
 }
 
 /// 폴더 비교 화면에 보이는 한 줄 — 폴더를 접고 펼친 결과.

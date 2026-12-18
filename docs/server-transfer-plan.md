@@ -832,3 +832,42 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   스타일로 채워 커서 막대와 색을 맞춘다.
 - 테스트: `file_compare_shows_the_cursor_bar_and_both_lines_at_the_bottom` — 왼쪽 Indexed(25),
   오른쪽 Indexed(91), 하단 `◀`/`▶` 줄의 배경이 각각 같은 색, 커서가 아닌 줄은 아니다.
+
+## 47. 비교 화면 화살표 복사 — 폴더 비교는 파일 단위(즉시 확인 저장), 파일 비교는 줄 복사(닫을 때 저장) (2026-12-18)
+
+- **가운데 화살표 칸**(3칸: `→` `←` `│`)을 폴더 비교·파일 비교 모두에 넣었다. 바뀐 줄에서
+  왼쪽에 항목/줄이 있으면 `→`(오른쪽으로 복사), 오른쪽에 있으면 `←`(왼쪽으로 복사). 같은 줄엔
+  화살표 없음.
+- **폴더 비교** (`key_compare`, `remote_flow::compare_copy_selected`/`start_compare_copy`):
+  파일 줄에서 `Right` = `→`, `Left` = `←`; `Alt+Right`/`Alt+Left` 는 폴더 줄 포함(폴더는 아래
+  전체를 통째로). 누르면 `Modal::Confirm`(`ConfirmAction::CompareCopy`, 제목 "Copy",
+  `Copy → <항목> to <대상>?`)를 띄우고 y/Enter 로 그때 복사한다(예/아니오).
+  - 로컬끼리: `std::fs::copy`·재귀 복사(`copy_file_local`/`copy_tree_local`) 후
+    `local_compare_folders` 로 다시 비교하며 `CompareUiState{hidden, expanded, sel, top}` 를
+    `apply_ui_state` 로 되살린다.
+  - 원격: `→` 는 `upload_plan_for_rel` 로 그 항목(폴더면 전체)만 담은 `UploadPlan
+    {overwrite_existing:true}` → `spawn_upload`; `←` 는 상위 폴더 기준 `spawn_download`.
+    작업이 끝나면(`compare_after_task` → `pending_task` Done) `begin_compare_folders` 로 다시
+    비교하고 `compare_ui_restore` 를 다음 비교 결과에 적용한다.
+  - 화면 제목에 `→/←: copy` 키 안내, 하단 줄에 `→/← copy (file)  Alt+→/← copy (folder)`.
+- **파일 비교** (`DiffState` 확장: `left_lines`/`right_lines` 문서, `orig_left`/`orig_right`,
+  `left_target`/`right_target: Option<DiffSideTarget>`):
+  - `copy_row(to_right, page)`: 커서 줄의 반대쪽 줄을 복사한다(바뀐 줄만). 한쪽에만 있는 줄은
+    반대쪽에 끼워 넣는다(`insert_index`). 복사 뒤 `rebuild_diff` 로 차이를 다시 계산한다.
+    `left_changed`/`right_changed`/`changed` 로 고쳤는지 판단.
+  - `key_filediff`: `Right` = `copy_row(true)`, `Left` = `copy_row(false)`.
+  - `Esc`/`q` — 고친 것이 있으면 `begin_diff_save` → `Modal::Confirm`(`ConfirmAction::DiffSave
+    { side }`, 제목 "Save", `Save changes to <name>?`)로 **왼쪽 → 오른쪽 순서로 따로** 묻는다
+    (`ask_next_diff_save`/`diff_save_answer` — y 는 `confirm_accept`, n 은 `key_confirm` 에서
+    처리). 다 물으면 `finish_diff_save` 가 저장하기로 한 쪽을 쓴다 — 로컬은 `std::fs::write`,
+    원격(`DiffSideTarget::Remote{dir,name}`)은 임시 파일로 써서 `spawn_upload
+    {overwrite_existing:true}`. 닫으면 `compare_back` 으로 폴더 비교 복귀(없으면 Modal::None).
+  - 저장 대상은 폴더 비교 Enter(`compare_open_selected_diff`: 로컬끼리는 양쪽 `Local`, 원격은
+    로컬 `Local` + `Remote`, 한쪽만 있는 파일은 없는 쪽 `None`), Alt-P 파일 비교
+    (`PendingDiff.remote_path` → `Local` + `Remote`), 로컬 파일 비교(`begin_local_file_diff`
+    → 양쪽 `Local`)에서 붙인다. `open_file_diff_targets` 추가.
+  - 하단 요약에 `[modified — Esc asks to save]`, `→ copy right  ← copy left` 안내.
+- 테스트: `diff::tests::copy_row_edits_the_other_side_and_rebuilds_the_diff`,
+  `folder_compare_arrow_copies_a_file_both_directions_after_confirm`,
+  `file_compare_copies_lines_and_asks_to_save_on_esc`,
+  `file_compare_asks_both_sides_in_order_when_both_changed`, 렌더 화살표 검증(폴더 비교·파일 비교).

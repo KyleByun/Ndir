@@ -1661,7 +1661,15 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
     frame.render_widget(
         frame_block(
             app,
-            &popup_title(&title, &[("F3", "next"), ("F4", "prev"), ("Esc", "close")]),
+            &popup_title(
+                &title,
+                &[
+                    ("→/←", "copy line"),
+                    ("F3", "next"),
+                    ("F4", "prev"),
+                    ("Esc", "close"),
+                ],
+            ),
         ),
         rect,
     );
@@ -1692,9 +1700,10 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
     let rdig = rmax.max(1).to_string().len().max(3);
     let lgut = ldig + 1;
     let rgut = rdig + 1;
-    let half = width / 2;
-    let left_w = half.saturating_sub(1);
-    let right_w = width.saturating_sub(half + 1);
+    // 가운데 칸 3칸: `→`(왼쪽→오른쪽 복사) `←`(오른쪽→왼쪽 복사) `│`(구분, 불확정은 `?`).
+    let body_w = width.saturating_sub(3);
+    let left_w = body_w / 2;
+    let right_w = body_w - left_w;
     let (cur_start, cur_end) = if st.diff.hunks.is_empty() {
         (0, 0)
     } else {
@@ -1729,7 +1738,30 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
             selected,
             DIFF_CURSOR_LEFT_BG,
         );
-        // 불확정 행은 가운데 칸에 `?` 를 둬 색이 비슷해도 단정하지 않은 줄임을 알린다.
+        // 가운데 화살표 — 바뀐 줄에서 왼쪽에 줄이 있으면 `→`(오른쪽으로 복사), 오른쪽에
+        // 있으면 `←`(왼쪽으로 복사). 커서 줄이면 그 쪽 막대 색으로 칠한다.
+        let changed_row = row.kind.is_diff();
+        let left_arrow = if changed_row && row.left.is_some() {
+            "→"
+        } else {
+            " "
+        };
+        let right_arrow = if changed_row && row.right.is_some() {
+            "←"
+        } else {
+            " "
+        };
+        let (arrow_l_style, arrow_r_style) = if selected {
+            (left_cursor, right_cursor)
+        } else {
+            (
+                Style::default().fg(Color::Gray),
+                Style::default().fg(Color::Gray),
+            )
+        };
+        spans.push(Span::styled(left_arrow, arrow_l_style));
+        spans.push(Span::styled(right_arrow, arrow_r_style));
+        // 불확정 행은 구분 칸에 `?` 를 둬 색이 비슷해도 단정하지 않은 줄임을 알린다.
         let (sep, sep_style) = if selected {
             ("│", left_cursor)
         } else if row.kind == crate::diff::RowKind::Uncertain {
@@ -1766,11 +1798,16 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
         );
     }
     let diffs = st.diff.diff_count();
+    let dirty = if st.changed() {
+        "  [modified — Esc asks to save]"
+    } else {
+        ""
+    };
     let foot = if diffs == 0 {
-        " identical — no differences   Up/Down PgUp/PgDn  Esc close".to_string()
+        format!(" identical — no differences   Up/Down PgUp/PgDn  →/← copy line  Esc close{dirty}")
     } else {
         format!(
-            " {diffs} difference(s)   hunk {}/{}   row {}/{total}   F3 next  F4 prev  Esc close",
+            " {diffs} difference(s)   hunk {}/{}   row {}/{total}   → copy right  ← copy left  F3 next  F4 prev  Esc close{dirty}",
             st.cur_hunk + 1,
             diffs,
             if total == 0 { 0 } else { sel + 1 },
@@ -2618,11 +2655,15 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Bottom two rows show the cursor line in full (left above, right below) in the same blue/magenta"
             .to_string(),
+        "  File compare →/← (middle arrows): copy the cursor line to the other side; Esc asks to save (both sides in turn)"
+            .to_string(),
         "  Folder compare (LOCAL | REMOTE): folder tree (Enter/Right expand, Left collapse), . hidden toggle"
             .to_string(),
         "  Colours: red folder = unchanged, bright red = changed contents, blue = added, red file = newer"
             .to_string(),
         "  Enter on a file opens the file compare, Esc returns to the folder compare (F3/F4 next/prev diff)"
+            .to_string(),
+        "  Folder compare →/← (middle arrows): copy a file to the right/left after a Yes/No confirm (Alt+→/← folder too)"
             .to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
@@ -4685,6 +4726,9 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
     {
         keys.push(("F3/F4", "next/prev diff"));
     }
+    if st.left_root.is_some() && (st.right_local.is_some() || st.upload.is_some()) {
+        keys.push(("→/←", "copy"));
+    }
     keys.push(("Esc", if st.choose_scope { "back" } else { "close" }));
     frame.render_widget(frame_block(app, &popup_title(&st.title, &keys)), rect);
     let inner = inner_of(rect);
@@ -4696,9 +4740,10 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
     let warn_line = !st.result.warnings.is_empty();
     let rows_sub: u16 = if warn_line { 4 } else { 3 };
     let body_h = inner.height.saturating_sub(rows_sub).max(1) as usize;
-    let half = width / 2;
-    let left_w = half.saturating_sub(1);
-    let right_w = width.saturating_sub(half + 1);
+    // 가운데 칸 3칸: `→`(왼쪽→오른쪽 복사) `←`(오른쪽→왼쪽 복사) `│`(구분).
+    let body_w = width.saturating_sub(3);
+    let left_w = body_w / 2;
+    let right_w = body_w - left_w;
     // 머리줄 — 원격 서버와의 비교면 왼쪽 `LOCAL`·오른쪽 `REMOTE`, 로컬 폴더끼리 비교면
     // 양쪽 폴더의 전체 경로를 보여 준다(어느 폴더끼리 비교 중인지 바로 알게).
     let (left_label, right_label) = match (&st.left_root, &st.right_local) {
@@ -4707,7 +4752,7 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
     };
     let sep_style = Style::default().fg(Color::DarkGray);
     let mut header = compare_side_header(left_w, &left_label);
-    header.push(Span::styled("│", sep_style));
+    header.push(Span::styled(" → ", sep_style));
     header.extend(compare_side_header(right_w, &right_label));
     frame.render_widget(
         Paragraph::new(Line::from(header)).style(popup_style(app)),
@@ -4733,6 +4778,28 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
             folder_changes: st.folder_has_changes(&row.rel),
         };
         let mut spans = compare_side_line(app, row, CompareSide::Local, left_w, selected, info);
+        // 가운데 화살표 — 바뀐 줄에서 왼쪽에 있으면 `→`(오른쪽으로 복사), 오른쪽에 있으면
+        // `←`(왼쪽으로 복사). 커서 줄이면 선택 막대 색으로 칠한다.
+        let changed = row.state != crate::ssh::compare::CompareState::Same;
+        let arrow_style = if selected {
+            sel_style(app)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let right_arrow = if changed && row.local.is_some() {
+            "→"
+        } else {
+            " "
+        };
+        let left_arrow = if changed && row.remote.is_some() {
+            "←"
+        } else {
+            " "
+        };
+        spans.push(Span::styled(
+            format!("{right_arrow}{left_arrow}"),
+            arrow_style,
+        ));
         let sep_style = if selected {
             sel_style(app)
         } else {
@@ -4769,7 +4836,7 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote
         );
     }
     let foot = format!(
-        " {} changed, {} same, {} remote only   row {}/{}   red=newer  blue=added  dark-red=folder  . hidden  Enter compare  Esc close ",
+        " {} changed, {} same, {} remote only   row {}/{}   →/← copy (file)  Alt+→/← copy (folder)  . hidden  Enter compare  Esc close ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,
@@ -5248,14 +5315,9 @@ mod c26_ui_tests {
             hunks: vec![1, 3],
             limited: true,
         };
-        app.modal = Modal::FileDiff(DiffState {
-            left_title: "a".to_string(),
-            right_title: "b".to_string(),
-            diff,
-            top: 0,
-            sel: 0,
-            cur_hunk: 0,
-        });
+        let mut st = DiffState::new("a", "b", b"", b"");
+        st.diff = diff;
+        app.modal = Modal::FileDiff(st);
         let rows = draw_to_rows(&mut app, 80, 24);
         let text = rows.join("\n");
         assert!(
@@ -5447,6 +5509,60 @@ mod c26_ui_tests {
                 .position(|r| r.contains(needle))
                 .unwrap_or_else(|| panic!("{needle} 줄이 없다: {rows:?}"))
         };
+        // 가운데 칸 화살표 — 로컬만 있는 줄은 `→`, 원격만 있는 줄은 `←`, 양쪽이면 둘 다,
+        // 같은 줄에는 없다(→ 오른쪽으로 복사, ← 왼쪽으로 복사).
+        let ay = find_row("added_local.txt");
+        assert_eq!(
+            rows[ay].matches('→').count(),
+            1,
+            "로컬만 있는 줄 →: {}",
+            rows[ay]
+        );
+        assert_eq!(
+            rows[ay].matches('←').count(),
+            0,
+            "로컬만 있는 줄에 ← 없음: {}",
+            rows[ay]
+        );
+        let by = find_row("added_remote.txt");
+        assert_eq!(
+            rows[by].matches('←').count(),
+            1,
+            "원격만 있는 줄 ←: {}",
+            rows[by]
+        );
+        assert_eq!(
+            rows[by].matches('→').count(),
+            0,
+            "원격만 있는 줄에 → 없음: {}",
+            rows[by]
+        );
+        let ly = find_row("local_newer.txt");
+        assert_eq!(
+            rows[ly].matches('→').count(),
+            1,
+            "양쪽인 바뀐 줄 →: {}",
+            rows[ly]
+        );
+        assert_eq!(
+            rows[ly].matches('←').count(),
+            1,
+            "양쪽인 바뀐 줄 ←: {}",
+            rows[ly]
+        );
+        let sy = find_row("same.txt");
+        assert_eq!(
+            rows[sy].matches('→').count(),
+            0,
+            "같은 줄에 → 없음: {}",
+            rows[sy]
+        );
+        assert_eq!(
+            rows[sy].matches('←').count(),
+            0,
+            "같은 줄에 ← 없음: {}",
+            rows[sy]
+        );
         // 그 줄에서 nth 번째 needle 이 있는 칸의 글자색(행은 모두 ASCII — 한 칸에 글자 하나).
         let color_of = |needle: &str, nth: usize| -> C {
             let y = find_row(needle);
@@ -5776,6 +5892,32 @@ mod c26_ui_tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         let rows = draw_to_rows(&mut app, 120, 24);
+        // 바뀐 줄 가운데 칸에 → 와 ← — 줄 복사 방향(→ 오른쪽으로, ← 왼쪽으로).
+        let changed_row = rows.iter().find(|r| r.contains("left-L")).expect("바뀐 줄");
+        assert_eq!(
+            changed_row.matches('→').count(),
+            1,
+            "바뀐 줄 →: {changed_row}"
+        );
+        assert_eq!(
+            changed_row.matches('←').count(),
+            1,
+            "바뀐 줄 ←: {changed_row}"
+        );
+        let same_row = rows
+            .iter()
+            .find(|r| r.contains("one") && !r.contains('◀') && !r.contains('▶'))
+            .expect("같은 줄");
+        assert_eq!(
+            same_row.matches('→').count(),
+            0,
+            "같은 줄엔 → 없음: {same_row}"
+        );
+        assert_eq!(
+            same_row.matches('←').count(),
+            0,
+            "같은 줄엔 ← 없음: {same_row}"
+        );
         let left_bottom = &rows[rows.len() - 4];
         let right_bottom = &rows[rows.len() - 3];
         assert!(

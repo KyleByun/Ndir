@@ -182,7 +182,7 @@ impl CompareResult {
 }
 
 /// `a/b/c.txt` → `["a", "a/b"]`.
-fn parent_dirs(rel: &str) -> Vec<String> {
+pub fn parent_dirs(rel: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let parts: Vec<&str> = rel.split('/').collect();

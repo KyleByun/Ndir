@@ -735,6 +735,11 @@ impl App {
                 None
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                // 파일 비교 저장 확인 — 아니오면 저장하지 않고 다음 쪽을 묻거나 닫는다.
+                if let crate::app::ConfirmAction::DiffSave { side } = st.action {
+                    self.diff_save_answer(side, false);
+                    return None;
+                }
                 if matches!(st.action, crate::app::ConfirmAction::NetUpload) {
                     self.pending_net_upload = None;
                     self.status = "Upload cancelled".to_string();
@@ -1267,12 +1272,32 @@ impl App {
     fn key_filediff(&mut self, mut st: crate::diff::DiffState, key: KeyEvent) -> Option<Modal> {
         let h = self.hits.diff_h.max(1) as usize;
         match key.code {
-            // 폴더 비교에서 연 파일 비교면 Esc 로 그 비교 화면에 돌아간다.
+            // Esc — 고친 내용이 있으면 저장할지 묻는다(양쪽이면 순서대로). 고친 것이 없으면
+            // (폴더 비교에서 열었으면) 그 비교 화면으로 돌아간다.
             KeyCode::Esc | KeyCode::Char('q') => {
+                if st.changed() {
+                    self.begin_diff_save(st);
+                    return None;
+                }
                 if let Some(back) = self.compare_back.take() {
                     self.modal = Modal::Compare(*back);
                 }
                 return None;
+            }
+            // → 커서 줄을 왼쪽에서 오른쪽으로, ← 오른쪽에서 왼쪽으로 복사(문자열 단위).
+            KeyCode::Right => {
+                if st.copy_row(true, h) {
+                    self.status = "Copied line to the right".to_string();
+                } else {
+                    self.status = "No line to copy".to_string();
+                }
+            }
+            KeyCode::Left => {
+                if st.copy_row(false, h) {
+                    self.status = "Copied line to the left".to_string();
+                } else {
+                    self.status = "No line to copy".to_string();
+                }
             }
             KeyCode::F(3) => {
                 if !st.jump_hunk(true, h) {
@@ -1964,6 +1989,20 @@ impl App {
         let sel = st.sel.min(len.saturating_sub(1));
         st.sel = sel;
         let selected_row = visible.get(sel).map(|v| &st.result.rows[v.row]);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // 화살표 복사 — 파일 줄에서 → 는 오른쪽으로, ← 는 왼쪽으로(Alt+→/← 는 폴더 줄 포함).
+        if alt && key.code == KeyCode::Right {
+            if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Right) {
+                return None;
+            }
+            return Some(Modal::Compare(st));
+        }
+        if alt && key.code == KeyCode::Left {
+            if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Left) {
+                return None;
+            }
+            return Some(Modal::Compare(st));
+        }
         match key.code {
             KeyCode::Esc => {
                 // 비교 창만 닫는다 — 네트워크 창과 로컬 목록은 그대로 남는다.
@@ -1990,8 +2029,17 @@ impl App {
                 st.hidden = !st.hidden;
                 st.clamp_compare_sel();
             }
-            // Left — 펼친 폴더면 접고, 아니면 부모 폴더로 올라간다.
+            // Left — 폴더면 펼친 것을 접고 아니면 부모로, 파일이면 왼쪽으로 복사(←).
             KeyCode::Left => {
+                let is_dir = visible
+                    .get(sel)
+                    .is_some_and(|v| v.has_children || selected_row_is_dir(selected_row));
+                if !is_dir {
+                    if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Left) {
+                        return None;
+                    }
+                    return Some(Modal::Compare(st));
+                }
                 if let Some(v) = visible.get(sel) {
                     let rel = st.result.rows[v.row].rel.clone();
                     if v.expanded {
@@ -2006,8 +2054,17 @@ impl App {
                     }
                 }
             }
-            // Right — 접힌 폴더면 편다.
+            // Right — 폴더면 펼치고, 파일이면 오른쪽으로 복사(→).
             KeyCode::Right => {
+                let is_dir = visible
+                    .get(sel)
+                    .is_some_and(|v| v.has_children || selected_row_is_dir(selected_row));
+                if !is_dir {
+                    if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Right) {
+                        return None;
+                    }
+                    return Some(Modal::Compare(st));
+                }
                 if let Some(v) = visible.get(sel) {
                     if v.has_children && !v.expanded {
                         let rel = st.result.rows[v.row].rel.clone();

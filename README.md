@@ -512,8 +512,16 @@ Register a server once, then copy files or folders to it over SFTP.
   leaves the visible page, like the folder compare (the left bar is blue, the right bar
   magenta); the **bottom two rows show the full text of the cursor line** — left above,
   right below, in the same blue/magenta — across the whole window width so a long line
-  that is cut off in the side-by-side panes can still be read; `F3` jumps to
-  the next difference, `F4` to the previous one, `Esc` closes). Lines are compared
+  that is cut off in the side-by-side panes can still be read; the three-cell middle
+  column shows `→` when the row has a left line and `←` when it has a right line —
+  **`Right` (`→`) copies the cursor line to the right, `Left` (`←`) copies it to the
+  left** (a line that exists on one side only is inserted on the other side and the diff
+  is recomputed at once, but nothing is written to disk yet). `Esc` with edits asks
+  `Save changes to <file>?` — yes writes it, no leaves the file untouched; if **both**
+  sides were edited you are asked once for the left and then once for the right (a local
+  file is written in place, a remote one is uploaded). No edits: `Esc` closes at once
+  (and returns to the folder compare if that is where the file was opened). `F3` jumps to
+  the next difference, `F4` to the previous one). Lines are compared
   byte-for-byte including the line ending — a
   missing final newline shows `∎` and a CRLF line shows `␍`, and invalid UTF-8 bytes are
   shown as `\xNN` instead of being lost — so `hello\n` vs `hello`, CRLF vs LF and 0x80 vs
@@ -540,7 +548,13 @@ Register a server once, then copy files or folders to it over SFTP.
   a folder whose contents changed is **bright red**, and a folder that exists on one side
   only is blue like an added file. Put the cursor on a file and press `Enter` to open a
   **file compare** (the side-by-side diff of the two copies); `Esc` returns to the folder
-  compare with the fold state and selection kept. The list moves the cursor inside the
+  compare with the fold state and selection kept. The middle column shows the copy arrows
+  `→` / `←` on rows that differ — on a file row `Right` (`→`) copies that file to the
+  right and `Left` (`←`) copies it to the left (`Alt+Right` / `Alt+Left` does the same for
+  a folder row and its whole tree). Each copy asks `Copy → <item> to <dest>?` first (yes /
+  no) and is applied right away — local folders are copied directly, a remote folder is
+  uploaded or downloaded, and the compare is re-run afterwards with the fold state and
+  selection kept. The list moves the cursor inside the
   visible page without scrolling and only scrolls once the cursor leaves it (down at the
   bottom, up at the top). When both folders are local, the header row shows the two full
   folder paths instead of `LOCAL` / `REMOTE`. For a folder compare `c` uploads the changed files and `a`
@@ -1122,8 +1136,14 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   묶음은 주황 배경, 한쪽에만 있는 줄은 빗금; **커서 막대**가 있어 `Up/Down` 으로 줄을 옮기고
   화면 밖으로 나갈 때만 스크롤됩니다(폴더 비교와 같은 규칙; 왼쪽 막대는 파랑, 오른쪽은 자주);
   **맨 아래 두 줄**에는 커서가 놓인 줄의 왼쪽 문자열(위)과 오른쪽 문자열(아래)을 창 전체 폭으로
-  길게 보여 주며(같은 파랑/자주 색) 좌우 칸에서 잘린 긴 줄도 다 읽을 수 있습니다; `F3` 다음
-  차이, `F4` 이전 차이, `Esc` 닫기). 줄은 줄 끝까지 바이트 그대로 견줍니다 — 마지막
+  길게 보여 주며(같은 파랑/자주 색) 좌우 칸에서 잘린 긴 줄도 다 읽을 수 있습니다. 가운데 세 칸
+  에는 왼쪽에 줄이 있으면 `→`, 오른쪽에 줄이 있으면 `←` 가 보이며, **`Right`(`→`)는 커서 줄을
+  오른쪽으로, `Left`(`←`)는 왼쪽으로 복사**합니다(한쪽에만 있는 줄은 반대쪽에 끼워 넣고 차이를
+  바로 다시 계산하지만 파일에는 아직 쓰지 않습니다). 고친 것이 있는 채로 `Esc` 를 누르면
+  `Save changes to <파일>?` 로 묻습니다 — 예면 저장, 아니오면 그대로 둡니다. **양쪽을 모두
+  고쳤으면 왼쪽 → 오른쪽 순서로 따로 묻습니다**(로컬 파일은 그 자리에 쓰고, 원격 파일은 올립니다).
+  고친 것이 없으면 `Esc` 로 바로 닫히고(폴더 비교에서 열었으면 그 화면으로 돌아옵니다);
+  `F3` 다음 차이, `F4` 이전 차이). 줄은 줄 끝까지 바이트 그대로 견줍니다 — 마지막
   개행이 없으면 `∎`, CRLF 줄은 `␍`, 잘못된 UTF-8 바이트는 `\xNN` 으로 보여 주므로
   `hello\n` 과 `hello`, CRLF 와 LF, 0x80 과 0x81 이 모두 차이로 드러납니다. 표시는 서로
   다른 바이트가 같은 글로 보이지 않게 이스케이프합니다 — 탭은 `\t`(공백 아님), `\` 는 `\\`
@@ -1144,7 +1164,12 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   폴더는 **어두운 빨강**, 안에 바뀐 항목이 있는 폴더는 **밝은 빨강**, 한쪽에만 새로 생긴 폴더는
   파일처럼 푸르게 칠합니다. 파일 줄에 커서를 두고 `Enter` 를 누르면 두 사본을 **파일 비교**(좌우
   차이 화면)로 열고, `Esc` 를 누르면 접기·펼침과 선택을 그대로 둔 채 폴더 비교로 돌아옵니다.
-  목록은 커서가 보이는 화면 안에서는 스크롤하지 않고 커서만 움직이며, 화면 밖으로 나갈 때만
+  가운데 칸에는 바뀐 줄에 복사 화살표 `→` / `←` 가 보이며, 파일 줄에서 `Right`(`→`)는 그 파일을
+  오른쪽으로, `Left`(`←`)는 왼쪽으로 복사합니다(`Alt+Right`/`Alt+Left` 는 폴더 줄과 그 아래 전체도
+  복사). 복사는 먼저 `Copy → <항목> to <대상>?` 확인(예/아니오)을 묻고 그때 바로 합니다 — 로컬
+  폴더끼리는 바로 복사하고, 원격은 올리기/내려받기로 전송한 뒤 접기·선택을 유지한 채 비교를
+  다시 돌립니다.
+  목록은 커서가 보이는 화면 안에서는 커서만 움직이고(스크롤하지 않음) 화면 밖으로 나갈 때만
   따라 내려가거나(맨 아래) 올라갑니다(맨 위). 두 폴더가 모두 로컬이면 머리줄에 `LOCAL`/`REMOTE`
   대신 두 폴더의 전체 경로를 보여 줍니다. 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
   파일을 비교한 원격 폴더로 올리고 `Esc` 로 닫습니다(비교가 도는 중 `Esc` 는 취소).

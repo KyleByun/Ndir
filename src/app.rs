@@ -87,8 +87,19 @@ pub enum ConfirmAction {
     NetUpload,
     /// 원격 창에서 고른 항목(서버 경로)을 지운다 — Enter(yes) 로 확인한다.
     RemoteDelete { paths: Vec<String> },
+    /// 폴더 비교에서 한 항목(파일/폴더)을 반대쪽으로 복사한다 — Enter(yes) 로 확인한다.
+    CompareCopy,
+    /// 파일 비교에서 고친 쪽을 저장할지 묻는다 — Enter(yes)/n(no).
+    DiffSave { side: DiffSaveSide },
     /// 바깥 화면에서 Esc — Enter 를 누르면 프로그램을 끝낸다.
     Quit,
+}
+
+/// 파일 비교에서 저장할지 물을 때 어느 쪽인지.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffSaveSide {
+    Left,
+    Right,
 }
 
 pub struct ConfirmState {
@@ -565,6 +576,14 @@ pub struct App {
     pub compare_back: Option<Box<crate::remote_ui::CompareState>>,
     /// 폴더 비교에서 Enter 로 연 원격 파일의 차이를 읽어 오는 동안 보관하는 정보.
     pub pending_compare_diff: Option<crate::remote_flow::PendingCompareDiff>,
+    /// 폴더 비교 화면에서 확인을 기다리는 항목 복사 요청(→/←).
+    pub compare_copy: Option<crate::remote_flow::CompareCopy>,
+    /// 파일 비교에서 Esc 로 닫으며 저장할지 순서대로 묻는 중이면 그 상태.
+    pub pending_diff_save: Option<crate::remote_flow::DiffSaveFlow>,
+    /// 폴더 비교에서 시작한 원격 복사 작업이 끝나면 다시 비교할 폴더와 되살릴 화면.
+    pub compare_after_task: Option<crate::remote_flow::CompareAfterTask>,
+    /// 폴더 비교를 다시 열 때 되살릴 화면 상태(숨김·펼침·선택·스크롤).
+    pub compare_ui_restore: Option<crate::remote_ui::CompareUiState>,
     /// 편집한 원격 파일의 되올리기 작업이 끝나면 임시 파일을 정리하기 위해 보관한다.
     pub edit_upload: Option<crate::remote_flow::EditAfter>,
     /// 명령 실행이 끝나면 되올리기를 기다리는 편집 정보.
@@ -654,6 +673,10 @@ impl App {
             pending_diff: None,
             compare_back: None,
             pending_compare_diff: None,
+            compare_copy: None,
+            pending_diff_save: None,
+            compare_after_task: None,
+            compare_ui_restore: None,
             edit_upload: None,
             edit_after: None,
             #[cfg(test)]
@@ -1641,6 +1664,16 @@ impl App {
                     }
                     self.modal = Modal::None;
                     self.refresh();
+                    // 폴더 비교에서 시작한 항목 복사가 끝났으면 비교를 다시 돌려 결과를 새로
+                    // 보여 준다(펼침·선택 같은 화면 상태는 되살린다).
+                    if let Some(after) = self.compare_after_task.take() {
+                        self.compare_ui_restore = Some(after.ui);
+                        self.net_refresh = false;
+                        if self.net.is_some() {
+                            self.begin_compare_folders(after.local_root, after.remote_root);
+                        }
+                        return;
+                    }
                     // 원격 창으로 주고받은 작업이 끝나면 원격 목록을 다시 읽는다 — 올린 새
                     // 파일·바뀐 크기가 바로 보이게(실패·취소로 일부만 바뀐 경우도 포함).
                     if self.net_refresh {

@@ -181,6 +181,20 @@ fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// 바이트를 줄 단위로 나눠 소유하는 목록으로 만든다(줄 끝 포함 — `split_lines` 와 같은 규칙).
+fn split_lines_owned(bytes: &[u8]) -> Vec<Vec<u8>> {
+    split_lines(bytes).into_iter().map(|l| l.to_vec()).collect()
+}
+
+/// 줄 목록을 다시 한 덩어리 바이트로 잇는다.
+fn join_lines(lines: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in lines {
+        out.extend_from_slice(line);
+    }
+    out
+}
+
 /// 한 줄을 화면에 보일 글로 바꾼다 — 잃는 바이트 없이, **서로 다른 입력은 서로 다른 글로**.
 ///
 /// - `\` → `\\`, 탭 → `\t`, 그 밖의 제어 문자 → `\xNN` (탭과 공백 네 칸이, 실제 `\x80`
@@ -412,6 +426,15 @@ fn hash_line(line: &[u8]) -> u64 {
     h
 }
 
+/// 파일 비교에서 한쪽(왼쪽·오른쪽) 내용을 되돌려 저장할 대상.
+///
+/// 로컬 파일이면 그 자리에 쓰고, 원격(SFTP) 파일이면 임시 파일로 받아 올린다.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffSideTarget {
+    Local(std::path::PathBuf),
+    Remote { dir: String, name: String },
+}
+
 /// 비교 화면(모달) 상태 — 좌우 분할 diff.
 #[derive(Clone, Debug)]
 pub struct DiffState {
@@ -426,6 +449,15 @@ pub struct DiffState {
     pub sel: usize,
     /// 지금 보고 있는 차이 묶음 번호(F3/F4 로 옮긴다).
     pub cur_hunk: usize,
+    /// 지금 문서 — 줄마다 바이트(줄 끝 포함). 줄 복사(→/←)로 고친 내용이 여기 쌓인다.
+    left_lines: Vec<Vec<u8>>,
+    right_lines: Vec<Vec<u8>>,
+    /// 처음 연 내용 — 바뀌었는지 판단한다.
+    orig_left: Vec<u8>,
+    orig_right: Vec<u8>,
+    /// 저장 대상(폴더 비교·Alt-P 에서 연 파일만 있다). 없으면 고쳐도 저장할 수 없다.
+    pub left_target: Option<DiffSideTarget>,
+    pub right_target: Option<DiffSideTarget>,
 }
 
 impl DiffState {
@@ -438,7 +470,113 @@ impl DiffState {
             top: 0,
             sel: 0,
             cur_hunk: 0,
+            left_lines: split_lines_owned(left),
+            right_lines: split_lines_owned(right),
+            orig_left: left.to_vec(),
+            orig_right: right.to_vec(),
+            left_target: None,
+            right_target: None,
         }
+    }
+
+    /// 왼쪽 문서의 현재 내용(줄 복사로 고친 것 포함).
+    pub fn left_bytes(&self) -> Vec<u8> {
+        join_lines(&self.left_lines)
+    }
+
+    /// 오른쪽 문서의 현재 내용.
+    pub fn right_bytes(&self) -> Vec<u8> {
+        join_lines(&self.right_lines)
+    }
+
+    /// 왼쪽 문서가 처음 연 내용과 다른가.
+    pub fn left_changed(&self) -> bool {
+        self.left_bytes() != self.orig_left
+    }
+
+    /// 오른쪽 문서가 처음 연 내용과 다른가.
+    pub fn right_changed(&self) -> bool {
+        self.right_bytes() != self.orig_right
+    }
+
+    /// 고친 내용이 있는가(어느 쪽이든).
+    pub fn changed(&self) -> bool {
+        self.left_changed() || self.right_changed()
+    }
+
+    /// 커서가 놓인 줄의 문자열을 반대쪽으로 복사한다(→: 왼쪽 → 오른쪽, ←: 오른쪽 → 왼쪽).
+    ///
+    /// 한쪽에만 있는 줄(왼쪽만/오른쪽만)이면 반대쪽에 그 줄을 끼워 넣는다. 줄 끝까지
+    /// 바이트 그대로 옮긴 뒤 차이를 다시 계산한다. 복사할 줄이 없으면 false.
+    pub fn copy_row(&mut self, to_right: bool, page: usize) -> bool {
+        let Some(row) = self.diff.rows.get(self.sel).cloned() else {
+            return false;
+        };
+        if row.kind == RowKind::Same {
+            return false;
+        }
+        if to_right {
+            let Some((li, _)) = row.left else {
+                return false;
+            };
+            let line = self.left_lines[li].clone();
+            match row.right {
+                Some((ri, _)) => self.right_lines[ri] = line,
+                None => {
+                    let at = self.insert_index(self.sel, true);
+                    self.right_lines.insert(at, line);
+                }
+            }
+        } else {
+            let Some((ri, _)) = row.right else {
+                return false;
+            };
+            let line = self.right_lines[ri].clone();
+            match row.left {
+                Some((li, _)) => self.left_lines[li] = line,
+                None => {
+                    let at = self.insert_index(self.sel, false);
+                    self.left_lines.insert(at, line);
+                }
+            }
+        }
+        self.rebuild_diff(page);
+        true
+    }
+
+    /// 한쪽에만 있는 줄을 반대쪽에 끼워 넣을 위치 — 그 줄 다음에 오는 반대쪽 줄 번호 앞.
+    fn insert_index(&self, sel: usize, to_right: bool) -> usize {
+        let index_of = |row: &DiffRow| -> Option<usize> {
+            if to_right {
+                row.right.as_ref().map(|(i, _)| *i)
+            } else {
+                row.left.as_ref().map(|(i, _)| *i)
+            }
+        };
+        let len = if to_right {
+            self.right_lines.len()
+        } else {
+            self.left_lines.len()
+        };
+        for row in self.diff.rows.iter().skip(sel + 1) {
+            if let Some(i) = index_of(row) {
+                return i;
+            }
+        }
+        for row in self.diff.rows.iter().take(sel).rev() {
+            if let Some(i) = index_of(row) {
+                return i + 1;
+            }
+        }
+        len
+    }
+
+    /// 고친 문서로 차이를 다시 계산하고 커서·스크롤을 범위 안으로 맞춘다.
+    fn rebuild_diff(&mut self, page: usize) {
+        self.diff = FileDiff::build_bytes(&self.left_bytes(), &self.right_bytes());
+        self.cur_hunk = 0;
+        self.sel = self.sel.min(self.diff.rows.len().saturating_sub(1));
+        self.adjust_top_for(page);
     }
 
     /// 커서가 보이는 화면 안에 있도록 `top` 만 맞춘다(화면 안이면 그대로 — 커서만 움직인다).
@@ -569,6 +707,55 @@ mod tests {
         assert_eq!(st.cur_hunk, 1, "처음에서 끝으로 돈다");
         let mut same = DiffState::new("l", "r", b"x\n", b"x\n");
         assert!(!same.jump_hunk(true, 5), "차이가 없으면 이동하지 않는다");
+    }
+
+    /// 줄 복사 — 바뀐 줄은 반대쪽 글자를 바꾸고, 한쪽에만 있는 줄은 반대쪽에 끼워 넣는다.
+    #[test]
+    fn copy_row_edits_the_other_side_and_rebuilds_the_diff() {
+        let mut st = DiffState::new("l", "r", b"a\nb\nc\n", b"a\nB\nc\n");
+        assert!(!st.changed());
+        st.sel = 1;
+        assert!(st.copy_row(true, 10), "→ 왼쪽 줄을 오른쪽으로");
+        assert!(st.right_changed() && !st.left_changed());
+        assert_eq!(st.right_bytes(), b"a\nb\nc\n");
+        assert_eq!(st.diff.diff_count(), 0, "복사 뒤에는 같아진다");
+        assert!(!st.copy_row(true, 10), "같아진 줄은 복사할 것이 없다");
+        // ← 반대 방향 — 오른쪽 줄을 왼쪽으로.
+        let mut back = DiffState::new("l", "r", b"a\nb\nc\n", b"a\nB\nc\n");
+        back.sel = 1;
+        assert!(back.copy_row(false, 10), "← 오른쪽 줄을 왼쪽으로");
+        assert!(back.left_changed() && !back.right_changed());
+        assert_eq!(back.left_bytes(), b"a\nB\nc\n");
+        assert_eq!(back.diff.diff_count(), 0);
+
+        // 한쪽에만 있는 줄 — 오른쪽에 없던 줄이면 오른쪽에 끼워 넣는다.
+        let mut st = DiffState::new("l", "r", b"a\nonly\nc\n", b"a\nc\n");
+        let left_only = st
+            .diff
+            .rows
+            .iter()
+            .position(|r| r.kind == RowKind::LeftOnly)
+            .unwrap();
+        st.sel = left_only;
+        assert!(st.copy_row(true, 10));
+        assert_eq!(st.right_bytes(), b"a\nonly\nc\n");
+        assert_eq!(st.diff.diff_count(), 0, "끼워 넣은 줄과 왼쪽이 같아진다");
+
+        // 오른쪽만 있는 줄 — 왼쪽에 끼워 넣는다.
+        let mut fresh = DiffState::new("l", "r", b"a\nc\n", b"a\nonly\nc\n");
+        let right_only = fresh
+            .diff
+            .rows
+            .iter()
+            .position(|r| r.kind == RowKind::RightOnly)
+            .unwrap();
+        fresh.sel = right_only;
+        assert!(fresh.copy_row(false, 10));
+        assert_eq!(fresh.left_bytes(), b"a\nonly\nc\n");
+        // 복사할 줄이 없는 행(빈 줄)에서는 false.
+        let mut empty = DiffState::new("l", "r", b"a\n", b"a\n");
+        empty.sel = 0;
+        assert!(!empty.copy_row(true, 10), "같은 줄은 바뀌지 않는다");
     }
 
     /// 마지막 개행 유무가 다르면 다른 파일이다 — 예전에는 lines() 가 지워 같다고 했다.

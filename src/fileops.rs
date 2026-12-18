@@ -385,6 +385,16 @@ impl App {
                 self.modal = Modal::None;
                 self.remote_delete_confirmed(paths);
             }
+            ConfirmAction::CompareCopy => {
+                // 확인했으면 비교 화면으로 돌아가 복사를 시작한다(화면은 그대로 두고 결과만 새로).
+                self.restore_return_modal();
+                if let Some(req) = self.compare_copy.take() {
+                    self.start_compare_copy(req);
+                }
+            }
+            ConfirmAction::DiffSave { side } => {
+                self.diff_save_answer(side, true);
+            }
             ConfirmAction::Quit => {
                 self.cancel_work_for_quit();
                 self.should_quit = true;
