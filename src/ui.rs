@@ -1184,6 +1184,13 @@ mod tests {
             .map(|x| buf[(x, 11)].symbol().to_string())
             .collect();
         assert!(text.contains("QCD"), "QCD 힌트는 있다: {text:?}");
+        // 맥은 F11/F12 가 볼륨 키라 하단에도 Ctrl 조합을 안내한다(README 참고).
+        #[cfg(target_os = "macos")]
+        assert!(
+            text.contains("C-Q"),
+            "맥 하단에는 C-Q 를 표시한다: {text:?}"
+        );
+        #[cfg(not(target_os = "macos"))]
         assert!(
             !text.contains("C-Q"),
             "하단에 C-Q 는 표시하지 않는다: {text:?}"
