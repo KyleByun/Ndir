@@ -531,15 +531,24 @@ impl App {
             't' => self.begin_new_file(),
             // QCD 는 F11 외에 Ctrl-Q 로도 연다(모든 플랫폼 — 맥은 F11 이 볼륨 키).
             'q' => self.open_qcd(),
+            // Alt-N 의 대체 키: Option 을 Alt 로 보내지 않는 맥 터미널에서도 네트워크 창을 연다.
+            'l' => self.open_net_window(),
+            // Alt-P 의 대체 키: 비교(네트워크 창이 열려 있으면 짝 고르기).
+            'p' => self.start_compare(),
+            // 맥에서는 Option 이 Alt 로 오지 않는 터미널이 있어 찾기 기록을 Ctrl-H 로도 연다.
+            #[cfg(target_os = "macos")]
+            'h' => self.open_find_history(),
             _ => {}
         }
     }
 
-    /// Ctrl+Shift+글자 동작. 지금은 R(새로 읽기)과 F(찾기 기록)만 쓴다.
+    /// Ctrl+Shift+글자 동작. R(새로 읽기), F(찾기 기록) 와 Alt 대체 키 L(네트워크 창)·P(비교).
     fn ctrl_shift_char(&mut self, c: char) {
         match c.to_ascii_uppercase() {
             'R' => self.reload_view(),
             'F' => self.open_find_history(),
+            'L' => self.open_net_window(),
+            'P' => self.start_compare(),
             _ => {}
         }
     }
@@ -1732,6 +1741,29 @@ impl App {
         // 조합키 — 복사/이동(Ctrl-C/M/W), 전체 표시(Ctrl-A), 열(Ctrl-Left/Right),
         // 보기(Ctrl-V), 종료(Ctrl-X), QCD(Ctrl-Q), 메뉴(Ctrl-O), 불가능한 것 안내.
         if ctrl {
+            // Alt 대체 키(Option 을 Alt 로 못 켜는 맥 터미널에서도 동작):
+            //   Ctrl-P = Alt-P(비교 짝 고르기), Ctrl-L = Alt-N(로컬 목록으로),
+            //   Ctrl-Shift-R = Alt-R(원격 폴더 다시 읽기).
+            if let KeyCode::Char(c) = key.code {
+                let up = c.to_ascii_uppercase();
+                let shifted = shift || c.is_ascii_uppercase();
+                if up == 'P' {
+                    self.net = Some(st);
+                    self.start_compare_pick();
+                    return;
+                }
+                if up == 'L' {
+                    self.net = Some(st);
+                    self.net_focus = false;
+                    return;
+                }
+                if up == 'R' && shifted {
+                    let cur = st.path.clone();
+                    self.net = Some(st);
+                    self.remote_list(&cur);
+                    return;
+                }
+            }
             match key.code {
                 KeyCode::Left => {
                     self.net = Some(st);

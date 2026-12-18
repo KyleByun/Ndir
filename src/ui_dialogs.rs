@@ -2419,7 +2419,7 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-S            Cycle sort: Name > Ext > Size > Date".to_string(),
         "  Shift-N/E/S/T     Sort by name/ext/size/date (no sorting: F12 > View)".to_string(),
         "  Shift--           Ascending/descending".to_string(),
-        "  Alt-R             Refresh this folder (also Ctrl-Shift-R)".to_string(),
+        "  Alt-R / Ctrl-Shift-R  Refresh this folder".to_string(),
         "  . / Shift-Z       Show hidden files (hidden by default)".to_string(),
         "  Shift-A           Hidden + attributes".to_string(),
         "  Shift-G           Executables only".to_string(),
@@ -2432,19 +2432,29 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-Z  Compress marked (or current) into a .zip (name is editable)".to_string(),
         "  Ctrl-E  Extract the selected .zip (pick the target folder)".to_string(),
         "  Ctrl-F  Find files below this folder (name and text)".to_string(),
+        #[cfg(target_os = "macos")]
+        "  Ctrl-L (same as Alt-N)  Network window (SFTP): server -> right/bottom pane; Tab switches focus"
+            .to_string(),
+        #[cfg(not(target_os = "macos"))]
         "  Alt-N  Network window (SFTP): server -> right/bottom pane; Tab switches focus"
             .to_string(),
         "  Ctrl-C copies the focused pane's selection to the other pane (upload / download)"
             .to_string(),
         "  Upload/move asks Yes/No first (lists items + target); same-name files ask overwrite"
             .to_string(),
+        #[cfg(target_os = "macos")]
+        "  Ctrl-P compare (bottom bar: C-P Compare), same as Alt-P: net window open -> pick the other side;".to_string(),
+        #[cfg(not(target_os = "macos"))]
         "  Alt-P compare (bottom bar: Alt-P Compare): net window open -> pick the other side;".to_string(),
         "  net window closed -> NCD opens: pick a folder (folder: compare it; file: open it)".to_string(),
         "  File pick: one-side tall window (opposite half), name order, first letter jumps, . hidden".to_string(),
         "  File compare: side-by-side diff (line endings/bytes exact; tab=\\t, backslash=\\\\), F3/F4".to_string(),
         "  Limited compare: grey ? rows are uncertain, yellow \"comparison limited\" line above the footer".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
-        "  Alt-F  Find history: last 10 finds - Enter runs one again".to_string(),
+        #[cfg(target_os = "macos")]
+        "  Ctrl-H (or Alt-F / Ctrl-Shift-F)  Find history: last 10 finds - Enter runs one again".to_string(),
+        #[cfg(not(target_os = "macos"))]
+        "  Alt-F (or Ctrl-Shift-F)  Find history: last 10 finds - Enter runs one again".to_string(),
         "  Ctrl-N new folder   Ctrl-T new file   Ctrl-V view   Ctrl-X quit".to_string(),
         "  /  Run command  ?  Filter (live)".to_string(),
         "  Ctrl-Backspace  Previous dir".to_string(),
@@ -2486,7 +2496,11 @@ fn help_lines() -> Vec<String> {
         "  Opened by Shift-F or Tab it picks a folder: Enter moves there, Esc cancels".to_string(),
         String::new(),
         "[Server (SFTP)]".to_string(),
-        "  F12 > Tools > Network servers: register servers (Settings > Network tab)".to_string(),
+        "  F12 > Tools > Network servers (or Ctrl-L) opens the network window".to_string(),
+        "  Register servers: F12 > Tools > Settings > Network tab".to_string(),
+        #[cfg(target_os = "macos")]
+        "  Ctrl-L (same as Alt-N): network window (right/bottom pane) - server -> login (password auth)".to_string(),
+        #[cfg(not(target_os = "macos"))]
         "  Alt-N: network window (right/bottom pane) - server -> login (password auth)".to_string(),
         "  A server that is this machine (localhost/own name/own address) is refused: same place"
             .to_string(),
@@ -2515,7 +2529,11 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-M / Ctrl-W: move between the panes (delete the source only after it succeeds)"
             .to_string(),
         "  Compress (Ctrl-Z) / Extract (Ctrl-E) / Find (Ctrl-F): local list only".to_string(),
+        #[cfg(target_os = "macos")]
+        "  Ctrl-P (same as Alt-P): pick the counterpart on the other side, then compare (files or folders)".to_string(),
+        #[cfg(not(target_os = "macos"))]
         "  Alt-P: pick the counterpart on the other side, then compare (files or folders)".to_string(),
+        "  Ctrl-Shift-R (or Shift-R): reload the remote folder (same as Alt-R)".to_string(),
         "  File compare opens a side-by-side diff: different lines highlighted, F3 next / F4 prev"
             .to_string(),
         "  Folder compare colours: yellow size differs, green local newer, cyan remote newer"
@@ -2541,7 +2559,10 @@ fn help_lines() -> Vec<String> {
         String::new(),
         "[Find files]".to_string(),
         "  Ctrl-F opens the find box: name pattern + optional text search".to_string(),
-        "  Alt-F lists the last 10 finds (time, hits, condition); Enter reruns one".to_string(),
+        #[cfg(target_os = "macos")]
+        "  Ctrl-H (or Alt-F / Ctrl-Shift-F) lists the last 10 finds (File > Find history); Enter reruns one".to_string(),
+        #[cfg(not(target_os = "macos"))]
+        "  Alt-F (or Ctrl-Shift-F) lists the last 10 finds (File > Find history); Enter reruns one".to_string(),
         "  Tab/Up/Down switch fields, Space toggles the box, Enter starts".to_string(),
         "  Enter in the results goes to the file's folder and selects it".to_string(),
         String::new(),
@@ -4136,11 +4157,16 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
                     format!(" {}", st.status)
                 }
             } else if st.status.is_empty() {
+                #[cfg(target_os = "macos")]
+                let compare = "Ctrl-P: compare";
+                #[cfg(not(target_os = "macos"))]
+                let compare = "Alt-P: compare";
                 if focused {
-                    " Tab: local  Ctrl-C: copy  Ctrl-M: move  Alt-P: compare  Esc: close"
-                        .to_string()
+                    format!(
+                        " Tab: local  Ctrl-C: copy  Ctrl-M: move  {compare}  Esc: close"
+                    )
                 } else {
-                    " Tab: network  Ctrl-C: copy  Ctrl-M: move  Alt-P: compare".to_string()
+                    format!(" Tab: network  Ctrl-C: copy  Ctrl-M: move  {compare}")
                 }
             } else {
                 format!(" {}", st.status)
@@ -4606,10 +4632,14 @@ mod c26_ui_tests {
         st
     }
 
-    /// 하단 바에 `Alt-P Compare` 가 항상 보인다 — 네트워크 창이 닫혀 있을 때도(로컬 비교),
-    /// 열려 있을 때도(창 사이 비교) 같은 자리에 있다.
+    /// 하단 바에 `Alt-P Compare`(맥은 `C-P Compare`) 가 항상 보인다 — 네트워크 창이 닫혀
+    /// 있을 때도(로컬 비교), 열려 있을 때도(창 사이 비교) 같은 자리에 있다.
     #[test]
     fn action_bar_always_shows_alt_p_compare() {
+        #[cfg(target_os = "macos")]
+        let hint = "C-P Compare";
+        #[cfg(not(target_os = "macos"))]
+        let hint = "Alt-P Compare";
         let dir = std::env::temp_dir().join(format!("ndir_bar_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4618,23 +4648,17 @@ mod c26_ui_tests {
         // 네트워크 창이 없어도 하단 바에 보인다.
         let rows = draw_to_rows(&mut app, 190, 30);
         let bottom = rows.last().cloned().unwrap_or_default();
-        assert!(
-            bottom.contains("Alt-P Compare"),
-            "하단 바(창 닫힘): {bottom}"
-        );
+        assert!(bottom.contains(hint), "하단 바(창 닫힘): {bottom}");
         // 창이 열려 있어도 같은 자리에 보인다.
         app.net = Some(net_pane());
         app.net_focus = true;
         let rows = draw_to_rows(&mut app, 190, 30);
         let bottom = rows.last().cloned().unwrap_or_default();
-        assert!(
-            bottom.contains("Alt-P Compare"),
-            "하단 바(창 열림): {bottom}"
-        );
+        assert!(bottom.contains(hint), "하단 바(창 열림): {bottom}");
         // 80열처럼 좁은 화면에서도 보인다.
         let rows = draw_to_rows(&mut app, 80, 24);
         let bottom = rows.last().cloned().unwrap_or_default();
-        assert!(bottom.contains("Alt-P Compare"), "80열 하단 바: {bottom}");
+        assert!(bottom.contains(hint), "80열 하단 바: {bottom}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

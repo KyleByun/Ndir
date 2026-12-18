@@ -31,7 +31,9 @@ impl SettingsTab {
         }
     }
 
-    /// 탭 번호(대소문자/이름으로 찾을 때).
+    /// 탭 번호(대소문자/이름으로 찾을 때). 지금은 테스트에서만 쓴다 — 메뉴의
+    /// Network servers 는 설정 탭이 아니라 네트워크 창을 연다.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn index(self) -> usize {
         SettingsTab::ALL
             .iter()

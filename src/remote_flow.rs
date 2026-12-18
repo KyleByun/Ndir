@@ -594,11 +594,18 @@ impl App {
         }
     }
 
-    /// 서버 창의 Shift+글자 — 지금은 Shift-D(드라이브 목록)와 Shift-F(폴더 트리 고르기)만.
+    /// 서버 창의 Shift+글자 — Shift-D(드라이브 목록), Shift-F(폴더 트리 고르기),
+    /// Shift-R(다시 읽기, 로컬 목록의 Shift-R 과 같은 규칙 — Alt-R 의 대체 키).
     pub fn remote_shift_char(&mut self, c: char) {
         match c.to_ascii_lowercase() {
             'd' => self.open_remote_drives(),
             'f' => self.open_remote_tree_pick(),
+            'r' => {
+                let Some(cur) = self.net.as_ref().map(|st| st.path.clone()) else {
+                    return;
+                };
+                self.remote_list(&cur);
+            }
             _ => {}
         }
     }

@@ -777,9 +777,9 @@ impl App {
             MenuAction::Refresh => self.refresh(),
             MenuAction::Command => self.open_input(InputKind::Command, "Command", ""),
             MenuAction::Settings => self.open_settings(),
-            MenuAction::NetworkServers => {
-                self.open_settings_tab(crate::settings::SettingsTab::Network)
-            }
+            // Alt-N(맥은 Ctrl-L)과 같은 동작 — 서버 목록이 아니라 네트워크 창을 연다.
+            // 서버 등록은 F12 > Tools > Settings > Network 탭에서 한다.
+            MenuAction::NetworkServers => self.open_net_window(),
             MenuAction::Help => self.open_help(),
             MenuAction::About => self.open_about(),
             MenuAction::Quit => {

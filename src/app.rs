@@ -187,6 +187,18 @@ pub enum MenuAction {
 
 const QCD_LABEL: &str = "QCD (F11 / Ctrl-Q)";
 
+/// Tools > Network servers — Alt-N(맥은 Option 이 Alt 로 안 오는 터미널이 있어 Ctrl-L).
+#[cfg(target_os = "macos")]
+const NETWORK_LABEL: &str = "Network servers (Ctrl-L)";
+#[cfg(not(target_os = "macos"))]
+const NETWORK_LABEL: &str = "Network servers (Alt-N)";
+
+/// File > Find history — Alt-F(맥은 Option 이 Alt 로 안 오는 터미널이 있어 Ctrl-H).
+#[cfg(target_os = "macos")]
+const FIND_HISTORY_LABEL: &str = "Find history (Ctrl-H)";
+#[cfg(not(target_os = "macos"))]
+const FIND_HISTORY_LABEL: &str = "Find history (Alt-F)";
+
 pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
     (
         "File",
@@ -201,7 +213,7 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
             (MenuAction::Mkdir, "New directory (Ctrl-N)"),
             (MenuAction::NewFile, "New file (Ctrl-T)"),
             (MenuAction::Find, "Find files (Ctrl-F)"),
-            (MenuAction::FindHistory, "Find history (Alt-F)"),
+            (MenuAction::FindHistory, FIND_HISTORY_LABEL),
             (MenuAction::Filter, "Filter (?)"),
             (MenuAction::Command, "Run command (/)"),
         ],
@@ -239,7 +251,7 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
     (
         "Tools",
         &[
-            (MenuAction::NetworkServers, "Network servers"),
+            (MenuAction::NetworkServers, NETWORK_LABEL),
             (MenuAction::Settings, "Settings (Shift-F1)"),
             (MenuAction::Help, "Help (F1)"),
             (MenuAction::About, "About"),
@@ -999,7 +1011,9 @@ impl App {
         self.refresh();
     }
 
-    /// 설정 창을 열고 지정한 탭의 내용에 포커스를 준다(Menu > Tools > Network servers).
+    /// 설정 창을 열고 지정한 탭의 내용에 포커스를 준다(서버 등록은 Settings > Network 탭).
+    /// 지금은 테스트에서만 쓴다 — 메뉴의 Network servers 는 네트워크 창을 연다.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_settings_tab(&mut self, tab: crate::settings::SettingsTab) {
         self.open_settings();
         if let Modal::Settings(st) = &mut self.modal {

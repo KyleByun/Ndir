@@ -518,9 +518,9 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 fn print_help() {
     #[cfg(target_os = "macos")]
-    const NAV_KEYS: &str = "  F10 NCD   C-Q QCD   C-O menu   Shift-D drives\n  Shift-F1 settings / command\n  Ctrl-X quit  ? filter";
+    const NAV_KEYS: &str = "  F10 NCD   C-Q QCD   C-O menu   Shift-D drives\n  Ctrl-L network servers (Alt-N)   Ctrl-P compare (Alt-P)\n  Ctrl-H find history (Alt-F)\n  Shift-F1 settings / command\n  Ctrl-X quit  ? filter";
     #[cfg(not(target_os = "macos"))]
-    const NAV_KEYS: &str = "  F10 NCD   F11 QCD   F12 menu   Shift-D drives\n  Ctrl-O menu         Shift-F1 settings / command\n  Ctrl-X quit         ? filter";
+    const NAV_KEYS: &str = "  F10 NCD   F11 QCD   F12 menu   Shift-D drives\n  Alt-N network servers   Alt-P compare\n  Alt-F find history\n  Ctrl-O menu         Shift-F1 settings / command\n  Ctrl-X quit         ? filter";
     let msg = format!(
         "ndir {} - Mdir-style terminal file manager
 
@@ -538,7 +538,6 @@ Main keys:
   F2 view (fixed)   Ctrl-V view   Ctrl-F find files below (Esc menu)
   Shift-N/E/S/T sort   Shift-Z/A/G/L shows   Shift-- reverse   Alt-R refresh
   Ctrl-A select all  Ctrl-Z compress to zip  Ctrl-E extract archive
-  Alt-F recent finds (last 10)   Ctrl-F find files
   Ctrl-C copy       Ctrl-M move (Ctrl-W fallback)
   Ctrl-R rename     Ctrl-D delete   Exit menu quits
 {NAV_KEYS}",

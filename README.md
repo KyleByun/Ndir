@@ -249,8 +249,8 @@ ndir --help          # short key reference
 | `Ctrl+V` | view |
 | `F2` | view (fixed — cannot be reassigned) |
 | `Ctrl+F` | find files below this folder |
-| `Alt+N` | copy to a server (SFTP): pick server and folder, compare, upload |
-| `Alt+F` | find history — last 10 finds, `Enter` runs one again |
+| `Alt+N` (macOS: `Ctrl+L`) | copy to a server (SFTP): pick server and folder, compare, upload |
+| `Alt+F` (macOS: `Ctrl+H`) | find history — last 10 finds, `Enter` runs one again |
 | `Ctrl+Backspace` | previous directory |
 | `Ctrl+X` | quit |
 
@@ -376,7 +376,9 @@ folder picker appears, `Enter` extracts, `Esc` returns to the file list.
   the number of hits and the condition (pattern and/or text). `Enter` runs the chosen
   one again; older entries beyond ten are dropped automatically. The list is stored in
   the config file, so it survives a restart. `Alt+F` reaches the app in every terminal;
-  `Ctrl+Shift+F` is accepted too when the terminal reports the Shift bit.
+  `Ctrl+Shift+F` is accepted too when the terminal reports the Shift bit (on macOS, where
+  `Option` may not arrive as `Alt`, `Ctrl+H` is the one shown in `File > Find history`).
+  The same dialog opens from **`F12` > File > Find history**.
 
 ### Viewer
 
@@ -403,7 +405,9 @@ well.
 
 Register a server once, then copy files or folders to it over SFTP.
 
-- `F12` > **Tools** > **Network servers** opens **Settings > Network**. The pane starts
+- `F12` > **Tools** > **Network servers** (or `Alt-N`, macOS `Ctrl-L`) opens the **network
+  window** — the same as the key. To register servers, open **Settings > Network**
+  (`Shift-F1` → Network, or `F12` > Tools > Settings). The pane starts
   with a `[ + Add server ]` button and below it the registered servers. `Enter` (or a
   click) opens the server dialog. The fields follow the auth choice: Name, Host, Port,
   User, Auth (`agent` / `key` / `password`), Remote dir always; `agent` and `key` also
@@ -421,7 +425,7 @@ Register a server once, then copy files or folders to it over SFTP.
   returns to the Settings > Network server list (Esc does the same); `t` tests without
   saving. In the pane: `n` add, `e` edit, `d` delete, `t` test, `i` imports the Host
   aliases of `~/.ssh/config`.
-- **`Alt-N`** opens a **network window** docked beside the local list: on the **right** when
+- **`Alt-N`** (macOS: **`Ctrl-L`**) opens a **network window** docked beside the local list: on the **right** when
   the screen is wide enough (120+ columns), otherwise at the **bottom**. First pick the
   server and type user/password when the server uses password auth (skipped while the
   password is in the vault); after connecting the window appears and the local file list
@@ -481,7 +485,8 @@ Register a server once, then copy files or folders to it over SFTP.
   be created or a cancelled move keeps its source). A source that is the same real file as
   the destination (same machine or a mount alias) is never removed, and the summary reports
   `source(s) kept`.
-- **`Alt-P`** (`Alt-P Compare` in the bottom bar, always shown) compares. With the network
+- **`Alt-P`** (macOS: **`Ctrl-P`**, shown as `C-P Compare` in the bottom bar, always shown)
+  compares. With the network
   window open it compares the selected file or folder with one you pick on the **other
   side**: press `Alt-P` in the focused pane, the focus moves to the other pane (its title
   turns into `Pick counterpart`), select a file for a file (or a folder for a folder) and
@@ -581,6 +586,15 @@ Windows and macOS use the platform config directory.
   keyboard protocol; `Ctrl+W` always works for move.
 - On macOS, `F11`/`F12` are system volume keys, so `Ctrl+Q` opens QCD and `Ctrl+O` opens
   the menu. The top and bottom bars show `C-Q` / `C-O` for that reason.
+- On macOS, `Alt` means the `Option` key. If the keyboard layout is not a U.S. one (Korean,
+  for example), Ghostty's `macos-option-as-alt` defaults to `false`, so `Option+N` types a
+  special character and `Alt-N` (network servers), `Alt-P`, `Alt-R`, `Alt-F` never arrive.
+  Set `macos-option-as-alt = true` in Ghostty's config and reload it. Without that,
+  `Esc` → `Tools` → `Network servers` opens the server list from the menu.
+- In macOS Terminal.app, `Option` is not sent as `Alt` unless per-profile
+  **Use Option as Meta Key** is enabled (Settings → Profiles → Keyboard). With it off,
+  `Option+N` produces a special character and `Alt-N`/`Alt-P`/`Alt-R`/`Alt-F` never arrive.
+  Enable it and restart Terminal.
 - Some terminals (Ghostty, for instance) never deliver a bare `Shift`/`Ctrl` press. The
   bar then stays on the plain set; it does **not** guess from key combinations
   (that guess was removed because it changed the bar on ordinary Ctrl shortcuts).
@@ -890,8 +904,8 @@ ndir --help          # 간단한 키 안내
 | `Ctrl+V` | 보기 |
 | `F2` | 보기 (고정 — 다른 키로 바꿀 수 없음) |
 | `Ctrl+F` | 이 폴더 아래에서 파일 찾기 |
-| `Alt+N` | 서버(SFTP)로 복사: 서버·폴더 선택 → 비교 → 업로드 |
-| `Alt+F` | 찾기 기록 — 최근 10건, `Enter` 로 다시 실행 |
+| `Alt+N` (macOS: `Ctrl+L`) | 서버(SFTP)로 복사: 서버·폴더 선택 → 비교 → 업로드 |
+| `Alt+F` (macOS: `Ctrl+H`) | 찾기 기록 — 최근 10건, `Enter` 로 다시 실행 |
 | `Ctrl+Backspace` | 이전 디렉토리 |
 | `Ctrl+X` | 종료 |
 
@@ -974,7 +988,9 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   조건(무늬와/또는 문자열)과 함께 뜨고, 고른 항목에서 `Enter` 를 누르면 그 찾기를 다시
   실행합니다. 10건을 넘은 기록은 자동으로 지워지며, 기록은 설정 파일에 저장되어
   다시 실행해도 남습니다. `Alt+F` 는 어느 터미널에서나 전달되고, Shift 비트를 알려 주는
-  터미널에서는 `Ctrl+Shift+F` 도 함께 동작합니다.
+  터미널에서는 `Ctrl+Shift+F` 도 함께 동작합니다(macOS 에서는 `Option` 이 `Alt` 로 오지
+  않는 터미널이 있어 `File > Find history` 에 `Ctrl+H` 로 표시됩니다).
+  **`F12` > File > Find history** 메뉴로도 열립니다.
 
 ### 뷰어
 
@@ -1001,7 +1017,9 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
 
 서버를 한 번 등록해 두고 파일·폴더를 SFTP 로 복사합니다.
 
-- `F12` > **Tools** > **Network servers** 가 **Settings > Network** 탭을 엽니다. 맨 위에
+- `F12` > **Tools** > **Network servers** (또는 `Alt-N`, macOS `Ctrl-L`) 가 **네트워크 창**을
+  엽니다 — 키와 같은 동작입니다. 서버 등록은 **Settings > Network** (`Shift-F1` → Network,
+  또는 `F12` > Tools > Settings)에서 합니다. 맨 위에
   `[ + Add server ]` 버튼이 있고 그 아래에 등록된 서버 목록이 있습니다. 항목을 `Enter`
   (또는 클릭)하면 서버 편집 창이 열립니다. 필드는 인증 방식에 따라 달라집니다 — Name,
   Host, Port, User, Auth(`agent` / `key` / `password`), Remote dir 는 항상, `agent`·`key`
@@ -1018,7 +1036,7 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   **Settings > Network 서버 목록으로 돌아오며**(Esc 도 같은 화면으로), `t` 는 저장 없이
   테스트만 합니다. 목록에서 `n` 추가, `e` 편집, `d` 삭제, `t` 테스트, `i` 는
   `~/.ssh/config` 의 Host 별칭을 가져옵니다.
-- 파일 목록에서 **`Alt-N`** 을 누르면 **네트워크 창**이 열립니다 — 화면이 넓으면(120칸
+- 파일 목록에서 **`Alt-N`** (macOS 는 **`Ctrl-L`**) 을 누르면 **네트워크 창**이 열립니다 — 화면이 넓으면(120칸
   이상) **오른쪽**, 좁으면 **하단**에 붙는 패널이라 로컬 목록을 그대로 보면서 쓸 수
   있습니다. 먼저 서버를 고르고(비밀번호 인증이면 id/pwd 입력 — 볼트에 비밀번호가 있으면
   생략) 연결되면 창이 뜹니다. **이 컴퓨터 자신**(`localhost`, 루프백 주소, 이 컴퓨터의
@@ -1065,7 +1083,7 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   목록을 자동으로 다시 읽어 새 파일·바뀐 크기가 바로 보입니다. 고른 파일 중
   읽을 수 없게 된 항목은 조용히 빠지지 않고 이름과 이유를 실패로 보고하며, 몇 개든 전부
   스크롤 가능한 창에 보여 줍니다.
-- **`Alt-P`** 는 비교입니다(하단 바에 `Alt-P Compare` 가 항상 보입니다). 네트워크 창이 열려
+- **`Alt-P`** (macOS 는 **`Ctrl-P`**, 하단 바에 `C-P Compare`) 는 비교입니다(하단 바에 `Alt-P Compare` 가 항상 보입니다). 네트워크 창이 열려
   있으면 선택한 파일·폴더를 **반대쪽에서 고른** 항목과 비교합니다: 포커스가 있는 창에서
   `Alt-P` 를 누르면 포커스가 반대쪽 창으로 가고(제목이 `Pick counterpart` 로 바뀜) 파일이면
   파일, 폴더면 폴더를 골라 `Enter` 를 누릅니다 — 종류가 다르면 안내를 띄우고 다시 고르게
@@ -1151,6 +1169,15 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   않습니다. 이때는 `Ctrl+W` 로 이동하십시오.
 - macOS 에서는 `F11`/`F12` 가 시스템 볼륨 키라서 `Ctrl+Q` 가 QCD, `Ctrl+O` 가 메뉴를
   엽니다. 상·하단 바에 `C-Q` / `C-O` 로 표시됩니다.
+- macOS 에서 `Alt` 는 `Option` 키입니다. 키보드 배열이 미국식이 아니면(한글 등) Ghostty 의
+  `macos-option-as-alt` 기본값이 `false` 라서 `Option+N` 이 특수 문자로 입력되고
+  `Alt-N`(네트워크 서버), `Alt-P`, `Alt-R`, `Alt-F` 가 터미널에서 오지 않습니다.
+  Ghostty 설정에 `macos-option-as-alt = true` 를 넣고 다시 읽어 주십시오. 이 설정 없이도
+  `Esc` → `Tools` → `Network servers` 로 메뉴에서 서버 목록을 열 수 있습니다.
+- macOS 기본 Terminal.app 에서도 프로필마다 **Use Option as Meta Key**(설정 → 프로필 →
+  키보드)가 꺼져 있으면 `Option` 이 `Alt` 로 오지 않아 `Option+N` 이 특수 문자로 입력되고
+  `Alt-N`/`Alt-P`/`Alt-R`/`Alt-F` 가 동작하지 않습니다. 이 항목을 켜고 Terminal 을 다시
+  실행하면 됩니다.
 - Ghostty 처럼 modifier 단독 입력을 전달하지 않는 터미널에서는 상단 바가 바뀌지 않습니다.
   조합키로 추측해 바꾸던 동작은 오히려 혼동을 주어 없앴습니다.
 - 키티 키보드 프로토콜의 "모든 키 보고"(플래그 8) 모드에서는 Shift+8 이 `8`+Shift 처럼

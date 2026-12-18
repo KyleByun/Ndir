@@ -4513,3 +4513,297 @@ fn remote_delete_confirmation_uses_the_shared_confirm_popup() {
     assert!(!app.net.as_ref().unwrap().deleting);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 맥 기본 터미널처럼 Option 을 Alt 로 보내지 못하는 환경을 위한 대체 키:
+/// Ctrl-L = Alt-N(서버 선택 창), Ctrl-P = Alt-P(비교 고르기), Ctrl-Shift-P/L 도 같다.
+#[test]
+fn ctrl_l_and_ctrl_p_replace_alt_n_and_alt_p_on_the_local_list() {
+    let dir = std::env::temp_dir().join(format!("ndir_ctrll_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    select(&mut app, "a.txt");
+
+    // Ctrl-L → 서버 선택 창(= Alt-N)
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('l'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(
+        matches!(app.modal, Modal::ServerPick(_)),
+        "Ctrl-L 이 Alt-N 처럼 서버 선택 창을 연다: {}",
+        modal_name(&app.modal)
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+
+    // Ctrl-P → 비교할 상대를 고르는 폴더 선택(= Alt-P, 네트워크 창이 닫혀 있을 때)
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(
+        matches!(app.modal, Modal::ChooseDir(_)),
+        "Ctrl-P 가 Alt-P 처럼 비교 상대 고르기를 연다: {}",
+        modal_name(&app.modal)
+    );
+
+    // Ctrl-Shift-P(대문자 P + Ctrl) 도 같다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('P'),
+        crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SHIFT,
+    );
+    assert!(
+        matches!(app.modal, Modal::ChooseDir(_)),
+        "Ctrl-Shift-P 도 비교 상대 고르기를 연다: {}",
+        modal_name(&app.modal)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 원격 창의 대체 키: Ctrl-P = Alt-P(짝 고르기), Ctrl-L = Alt-N(로컬 목록으로),
+/// Ctrl-Shift-R / Shift-R = Alt-R(원격 폴더 다시 읽기).
+#[test]
+fn remote_pane_ctrl_keys_replace_the_alt_combinations() {
+    let dir = std::env::temp_dir().join(format!("ndir_netctrl_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    let mut app = App::new(Config::default(), Some(dir.clone()));
+    app.refresh();
+    let mut st = crate::remote_ui::RemotePaneState::new(
+        "nas",
+        "/home/kyle",
+        "/home/kyle",
+        &["/".to_string()],
+    );
+    st.pending = Some((0, "/home/kyle".to_string()));
+    st.apply_list(
+        0,
+        "/home/kyle",
+        Ok(vec![crate::ssh::sftp::RemoteEntry {
+            name: "report.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 10,
+            mtime: None,
+        }]),
+    );
+    st.status.clear();
+    app.net = Some(st);
+    app.net_focus = true;
+
+    // Ctrl-Shift-R — 원격 폴더를 다시 읽는다(요청 번호가 붙는다 = 목록 요청을 보냈다).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('R'),
+        crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SHIFT,
+    );
+    assert!(
+        app.net.as_ref().unwrap().busy && app.net.as_ref().unwrap().pending.is_some(),
+        "Ctrl-Shift-R 이 원격 목록을 다시 요청한다"
+    );
+    // 다음 검사를 위해 응답을 반영해 busy 를 푼다(같은 항목이 남는다).
+    let row = || {
+        vec![crate::ssh::sftp::RemoteEntry {
+            name: "report.txt".into(),
+            is_dir: false,
+            is_symlink: false,
+            size: 10,
+            mtime: None,
+        }]
+    };
+    let (id, path) = app.net.as_ref().unwrap().pending.clone().unwrap();
+    app.net
+        .as_mut()
+        .unwrap()
+        .apply_list(id, &path, Ok(row()));
+    app.net.as_mut().unwrap().status.clear();
+
+    // Shift-R — 같은 일을 한다(로컬 Shift-R 과 같은 규칙).
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('R'),
+        crossterm::event::KeyModifiers::SHIFT,
+    );
+    assert!(
+        app.net.as_ref().unwrap().busy,
+        "Shift-R 도 원격 목록을 다시 요청한다"
+    );
+    let (id, path) = app.net.as_ref().unwrap().pending.clone().unwrap();
+    app.net
+        .as_mut()
+        .unwrap()
+        .apply_list(id, &path, Ok(row()));
+    app.net.as_mut().unwrap().status.clear();
+
+    // Ctrl-P — Alt-P 와 같이 반대쪽(로컬)에서 비교 짝을 고르게 한다.
+    // 먼저 `..` 행 다음의 report.txt 로 커서를 옮긴다(맨 앞은 부모 행).
+    app.net.as_mut().unwrap().sel = 1;
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('p'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(
+        app.compare_pick.is_some() && !app.net_focus,
+        "Ctrl-P 가 비교 짝 고르기를 시작한다(pick={:?}, net_focus={})",
+        app.compare_pick.is_some(),
+        app.net_focus
+    );
+    app.cancel_compare_pick(true);
+
+    // Ctrl-L — Alt-N 처럼 로컬 목록으로 포커스를 옮긴다.
+    app.net_focus = true;
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('l'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    assert!(!app.net_focus, "Ctrl-L 이 로컬 목록으로 포커스를 옮긴다");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F12 > Tools > Network servers — 설정 탭이 아니라 네트워크 창(서버 선택)을 연다.
+/// 메뉴 표시는 플랫폼 키(Alt-N / 맥 Ctrl-L)를 따른다.
+#[test]
+fn network_servers_menu_opens_the_network_window_not_settings() {
+    let dir = std::env::temp_dir().join(format!("ndir_netmenu_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    servers::save(&[]).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    let label = crate::app::MENU
+        .iter()
+        .flat_map(|(_, items)| items.iter())
+        .find(|(a, _)| matches!(a, crate::app::MenuAction::NetworkServers))
+        .map(|(_, l)| *l)
+        .expect("Tools > Network servers 항목");
+    #[cfg(target_os = "macos")]
+    assert_eq!(label, "Network servers (Ctrl-L)", "맥 메뉴 표시");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(label, "Network servers (Alt-N)", "리눅스/윈도우 메뉴 표시");
+    app.open_menu();
+    app.execute_menu_action(crate::app::MenuAction::NetworkServers);
+    assert!(
+        matches!(app.modal, Modal::ServerPick(_)),
+        "Network servers 는 설정이 아니라 서버 선택(네트워크 창)을 연다: {}",
+        modal_name(&app.modal)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// F12 > File > Find history — 최근 찾기 기록 창을 연다. 메뉴 표시는 플랫폼 키
+/// (Alt-F / 맥 Ctrl-H)를 따르고, Tools 메뉴에는 중복으로 두지 않는다.
+#[test]
+fn find_history_is_in_the_file_menu_with_the_platform_hotkey() {
+    let dir = std::env::temp_dir().join(format!("ndir_findmenu_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::new(Config::default(), Some(dir.clone()));
+    // 기록이 하나 있어야 열린다(없으면 상태줄 안내만 띄운다).
+    app.cfg.push_find(crate::config::FindHistoryEntry {
+        pattern: "*.log".to_string(),
+        text: String::new(),
+        root: dir.clone(),
+        at: 1_700_000_000,
+        hits: 2,
+    });
+    app.refresh();
+
+    let file = crate::app::MENU
+        .iter()
+        .find(|(name, _)| *name == "File")
+        .expect("File 메뉴");
+    let (_, label) = file
+        .1
+        .iter()
+        .find(|(a, _)| matches!(a, crate::app::MenuAction::FindHistory))
+        .expect("File > Find history 항목");
+    #[cfg(target_os = "macos")]
+    assert_eq!(*label, "Find history (Ctrl-H)", "맥 메뉴 표시");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(*label, "Find history (Alt-F)", "리눅스/윈도우 메뉴 표시");
+
+    let tools = crate::app::MENU
+        .iter()
+        .find(|(name, _)| *name == "Tools")
+        .expect("Tools 메뉴");
+    assert!(
+        !tools
+            .1
+            .iter()
+            .any(|(a, _)| matches!(a, crate::app::MenuAction::FindHistory)),
+        "Tools 메뉴에는 Find history 가 없다(File 로 되돌렸다)"
+    );
+
+    app.open_menu();
+    app.execute_menu_action(crate::app::MenuAction::FindHistory);
+    assert!(
+        matches!(app.modal, Modal::FindHistory(_)),
+        "Find history 메뉴가 기록 창을 연다: {}",
+        modal_name(&app.modal)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 맥에서만 Ctrl-H 가 찾기 기록 창을 연다(Linux/Windows 는 이전처럼 Alt-F).
+#[test]
+fn ctrl_h_opens_find_history_only_on_macos() {
+    let dir = std::env::temp_dir().join(format!("ndir_ctrlh_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::new(Config::default(), Some(dir.clone()));
+    app.cfg.push_find(crate::config::FindHistoryEntry {
+        pattern: "*.log".to_string(),
+        text: String::new(),
+        root: dir.clone(),
+        at: 1_700_000_000,
+        hits: 2,
+    });
+    app.refresh();
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('h'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        matches!(app.modal, Modal::FindHistory(_)),
+        "맥 Ctrl-H 가 찾기 기록 창을 연다: {}",
+        modal_name(&app.modal)
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        matches!(app.modal, Modal::None),
+        "Linux/Windows 에서 Ctrl-H 는 아무 일도 하지 않는다: {}",
+        modal_name(&app.modal)
+    );
+    // Alt-F 는 모든 플랫폼에서 그대로 동작한다.
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('f'),
+        crossterm::event::KeyModifiers::ALT,
+    );
+    assert!(
+        matches!(app.modal, Modal::FindHistory(_)),
+        "Alt-F 는 그대로 찾기 기록 창을 연다: {}",
+        modal_name(&app.modal)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

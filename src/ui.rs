@@ -363,7 +363,12 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         BarMod::Shift => " [SHIFT]".to_string(),
         BarMod::Ctrl => " [CTRL]".to_string(),
         BarMod::Alt => {
-            " [ALT] Alt-F find history   Alt-R refresh   Ctrl-F1..F9 hotkeys".to_string()
+            // 맥은 Option 이 Alt 로 안 오는 터미널이 있어 찾기 기록을 Ctrl-H 로도 연다.
+            #[cfg(target_os = "macos")]
+            let text = " [ALT] Ctrl-H find history   Alt-R refresh   Ctrl-F1..F9 hotkeys";
+            #[cfg(not(target_os = "macos"))]
+            let text = " [ALT] Alt-F find history   Alt-R refresh   Ctrl-F1..F9 hotkeys";
+            text.to_string()
         }
     };
     if !tag.is_empty() {
@@ -787,10 +792,14 @@ fn draw_action_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     } else {
         "Hidden"
     };
-    // 하단 바 오른쪽 안내 — `Alt-P Compare` 는 네트워크 창이 열려 있든 닫혀 있든 항상 보인다
-    // (열려 있으면 두 창을 오가며, 닫혀 있으면 NCD 로 폴더를 골라 비교한다).
+    // 하단 바 오른쪽 안내 — `Alt-P Compare`(맥은 Ctrl-P) 는 네트워크 창이 열려 있든 닫혀 있든
+    // 항상 보인다(열려 있으면 두 창을 오가며, 닫혀 있으면 NCD 로 폴더를 골라 비교한다).
+    #[cfg(target_os = "macos")]
+    let compare_key = "C-P";
+    #[cfg(not(target_os = "macos"))]
+    let compare_key = "Alt-P";
     let hints: Vec<(ActionHit, &str, &str)> = vec![
-        (ActionHit::Compare, "Alt-P", "Compare"),
+        (ActionHit::Compare, compare_key, "Compare"),
         (ActionHit::Hidden, ".", hidden_label),
         (ActionHit::Mcd, "F10", "NCD"),
         (ActionHit::Qcd, qcd.0, qcd.1),
@@ -936,15 +945,20 @@ mod tests {
             .collect()
     }
 
-    /// 좁은 화면(70열 미만)에서도 `Alt-P Compare` 가 하단 바에 보이고 클릭할 수 있다.
+    /// 좁은 화면(70열 미만)에서도 `Alt-P Compare`(맥은 `C-P Compare`) 가 하단 바에 보이고 클릭할 수 있다.
     #[test]
     fn alt_p_compare_hint_survives_narrow_terminals() {
+        // 맥은 F11/F12 처럼 Option 도 Alt 로 오지 않는 터미널이 있어 Ctrl-P 를 안내한다.
+        #[cfg(target_os = "macos")]
+        let hint = "C-P Compare";
+        #[cfg(not(target_os = "macos"))]
+        let hint = "Alt-P Compare";
         for width in [69u16, 60, 50, 40, 30, 20, 16] {
             let row = action_bar(width, 12, false);
             let text: String = row.iter().map(|(s, _)| s.as_str()).collect();
             assert!(
-                text.contains("Alt-P Compare"),
-                "{width}열에서도 Alt-P Compare 가 보인다: {text:?}"
+                text.contains(hint),
+                "{width}열에서도 {hint} 가 보인다: {text:?}"
             );
         }
         // 클릭 영역도 남아 있다.
