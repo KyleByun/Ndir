@@ -1703,6 +1703,10 @@ pub struct CompareState {
     pub left_root: Option<std::path::PathBuf>,
     /// 오른쪽이 로컬 폴더일 때 그 경로(로컬끼리 비교) — 원격 비교면 None.
     pub right_local: Option<std::path::PathBuf>,
+    /// 목록의 첫 보이는 줄 위치(스크롤 오프셋). 커서가 화면 밖으로 나갈 때만 움직인다.
+    pub top: usize,
+    /// 목록에 보이는 줄 수(그릴 때 채운다 — PageUp/PageDown·스크롤 판정에 쓴다).
+    pub page: usize,
 }
 
 impl CompareState {
@@ -1718,7 +1722,42 @@ impl CompareState {
             expanded: HashSet::new(),
             left_root: None,
             right_local: None,
+            top: 0,
+            page: 10,
         }
+    }
+
+    /// 커서를 보이는 줄 위치로 옮긴다 — 화면 안이면 스크롤하지 않고 커서만 움직인다
+    /// (화면 밖으로 나갈 때만 `top` 을 밀어 올린다).
+    pub fn set_sel(&mut self, sel: usize) {
+        let n = self.visible_rows().len();
+        self.sel = sel.min(n.saturating_sub(1));
+        self.adjust_top();
+    }
+
+    /// 커서가 지금 보이는 범위 안에 있도록 `top` 만 맞춘다(범위 안이면 그대로).
+    pub fn adjust_top(&mut self) {
+        let page = self.page.max(1);
+        let total = self.visible_rows().len();
+        let max_top = total.saturating_sub(page);
+        self.top = self.top.min(max_top);
+        if self.sel < self.top {
+            self.top = self.sel;
+        } else if self.sel >= self.top + page {
+            self.top = self.sel + 1 - page;
+        }
+    }
+
+    /// 위/아래 이동(보이는 줄 기준, 끝에서 멈춤).
+    pub fn move_sel(&mut self, delta: i32) {
+        let n = self.visible_rows().len();
+        if n == 0 {
+            self.sel = 0;
+            self.top = 0;
+            return;
+        }
+        let next = (self.sel as i32 + delta).clamp(0, n as i32 - 1) as usize;
+        self.set_sel(next);
     }
 
     /// 지금 보이는 줄 목록 — 숨김 설정과 폴더 펼침 상태를 반영한 트리 순서(폴더 먼저·이름 순).
@@ -1781,10 +1820,11 @@ impl CompareState {
         out
     }
 
-    /// 선택을 보이는 줄 범위 안으로 맞춘다.
+    /// 선택을 보이는 줄 범위 안으로 맞추고 스크롤도 맞춘다.
     pub fn clamp_compare_sel(&mut self) {
         let n = self.visible_rows().len();
         self.sel = self.sel.min(n.saturating_sub(1));
+        self.adjust_top();
     }
 
     /// 그 폴더 아래에 같은 것이 아닌 항목이 있는지 — 폴더를 밝게 칠할지 판단한다.

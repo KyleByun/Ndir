@@ -292,21 +292,22 @@ impl App {
                 if let Some(st) = self.net.as_mut() {
                     st.busy = st.pending.is_some() || st.refresh_path.is_some();
                 }
-                // 폴더 비교에서 Enter 로 연 원격 파일 — 뷰어로 열고 Esc 면 비교 화면으로.
-                if let Some(back) = self.pending_compare_view.take() {
-                    let name = path
-                        .as_deref()
-                        .map(crate::ssh::remote_name)
-                        .unwrap_or_else(|| "remote file".to_string());
+                // 폴더 비교에서 Enter 로 연 파일 — 원격 사본을 읽었으면 파일 비교로,
+                // 로컬 사본과 견준다. Esc 를 누르면 비교 화면으로 돌아간다.
+                if let Some(pd) = self.pending_compare_diff.take() {
                     match result {
                         Ok(bytes) => {
-                            self.view_back_compare = Some(back);
-                            self.modal =
-                                Modal::View(crate::viewer::ViewState::from_bytes(&name, &bytes));
+                            self.compare_back = Some(pd.back);
+                            self.open_file_diff(
+                                &pd.left_name,
+                                &pd.right_name,
+                                &pd.left_bytes,
+                                &bytes,
+                            );
                         }
                         Err(e) => {
                             self.status = e.to_string();
-                            self.modal = Modal::Compare(*back);
+                            self.modal = Modal::Compare(*pd.back);
                         }
                     }
                     return;
@@ -1387,11 +1388,12 @@ impl App {
         }
     }
 
-    /// 폴더 비교 화면에서 Enter — 선택한 파일을 내장 뷰어로 연다(Esc 로 비교 화면에 돌아옴).
+    /// 폴더 비교 화면에서 파일에 Enter — 그 두 사본을 **파일 비교(차이 화면)** 로 연다.
     ///
-    /// 로컬 사본이 있으면 로컬 파일을, 없으면 원격 사본을 세션으로 읽어서 보여 준다.
-    /// 로컬끼리 비교면 오른쪽 로컬 폴더의 파일도 연다.
-    pub fn compare_open_selected(&mut self) {
+    /// Esc 로 닫으면 이 비교 화면에 그대로 돌아온다(접기·펼침·선택 유지). 로컬끼리
+    /// 비교면 양쪽 로컬 파일을 바로 읽고, 원격이 있으면 원격 사본을 세션으로 읽어 온 뒤
+    /// 견준다. 한쪽에만 있는 파일은 없는 쪽을 빈 내용으로 놓고 차이를 보여 준다.
+    pub fn compare_open_selected_diff(&mut self) {
         let st = match &self.modal {
             Modal::Compare(st) => st.clone(),
             _ => return,
@@ -1402,49 +1404,88 @@ impl App {
         };
         let row = &st.result.rows[v.row];
         let rel = row.rel.clone();
-        if row.local.is_some() {
-            if let Some(root) = st.left_root.clone() {
-                let path = join_rel_path(&root, &rel);
-                self.open_compare_view_file(&path, &st);
-                return;
-            }
-        }
-        if row.remote.is_some() {
-            if let Some(root) = st.right_local.clone() {
-                let path = join_rel_path(&root, &rel);
-                self.open_compare_view_file(&path, &st);
-                return;
-            }
-            if let Some(upload) = st.upload.clone() {
-                if self.remote.is_none() {
-                    self.status = "Not connected".to_string();
-                    return;
-                }
-                let remote_path = remote_join(&upload.remote_root, &rel);
-                if let Some(pane) = self.net.as_mut() {
-                    pane.read_pending = Some(remote_path.clone());
-                    pane.status = format!("Reading {rel}…");
-                }
-                self.pending_compare_view = Some(Box::new(st.clone()));
-                if let Some(session) = self.remote.as_ref() {
-                    session.read_file(&remote_path);
-                }
-            }
-        }
-    }
+        let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+        let missing = "(missing)".to_string();
 
-    /// 비교 화면에서 고른 로컬 파일을 뷰어로 연다(닫으면 비교 화면으로 돌아간다).
-    fn open_compare_view_file(
-        &mut self,
-        path: &std::path::Path,
-        st: &crate::remote_ui::CompareState,
-    ) {
-        match crate::viewer::ViewState::from_file(path) {
-            Ok(v) => {
-                self.view_back_compare = Some(Box::new(st.clone()));
-                self.modal = Modal::View(v);
+        // 로컬끼리 비교 — 양쪽 로컬 파일을 읽어 바로 차이 화면으로.
+        if let (Some(lroot), Some(rroot)) = (st.left_root.clone(), st.right_local.clone()) {
+            let left = if row.local.is_some() {
+                read_compare_file(&join_rel_path(&lroot, &rel))
+            } else {
+                Ok(Vec::new())
+            };
+            let right = if row.remote.is_some() {
+                read_compare_file(&join_rel_path(&rroot, &rel))
+            } else {
+                Ok(Vec::new())
+            };
+            match (left, right) {
+                (Ok(lb), Ok(rb)) => {
+                    let lname = if row.local.is_some() {
+                        name.clone()
+                    } else {
+                        missing.clone()
+                    };
+                    let rname = if row.remote.is_some() {
+                        name.clone()
+                    } else {
+                        missing.clone()
+                    };
+                    self.compare_back = Some(Box::new(st));
+                    self.open_file_diff(&lname, &rname, &lb, &rb);
+                }
+                (Err(e), _) | (_, Err(e)) => self.status = e,
             }
-            Err(e) => self.status = format!("{}: {e}", path.display()),
+            return;
+        }
+
+        // 원격 비교 — 로컬 사본이 있으면 먼저 읽어 두고, 원격 사본을 세션으로 요청한다.
+        let Some(upload) = st.upload.clone() else {
+            return;
+        };
+        let local_bytes = if row.local.is_some() {
+            match st.left_root.as_ref().map(|r| join_rel_path(r, &rel)) {
+                Some(path) => match read_compare_file(&path) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        self.status = e;
+                        return;
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        if row.remote.is_none() {
+            // 원격에는 없는 파일 — 로컬 내용만 빈 오른쪽과 견준다.
+            if let Some(lb) = local_bytes {
+                self.compare_back = Some(Box::new(st));
+                self.open_file_diff(&name, &missing, &lb, &[]);
+            }
+            return;
+        }
+        if self.remote.is_none() {
+            self.status = "Not connected".to_string();
+            return;
+        }
+        let remote_path = remote_join(&upload.remote_root, &rel);
+        let (left_name, left_bytes) = match local_bytes {
+            Some(b) => (name.clone(), b),
+            None => (missing, Vec::new()),
+        };
+        if let Some(pane) = self.net.as_mut() {
+            pane.read_pending = Some(remote_path.clone());
+            pane.status = format!("Reading {rel}…");
+        }
+        self.pending_compare_diff = Some(PendingCompareDiff {
+            back: Box::new(st),
+            left_name,
+            left_bytes,
+            right_name: name,
+        });
+        if let Some(session) = self.remote.as_ref() {
+            session.read_file(&remote_path);
         }
     }
 
@@ -1687,6 +1728,31 @@ pub struct PendingDiff {
     pub remote_name: String,
 }
 
+/// 폴더 비교에서 Enter 로 연 파일 비교 — 원격 사본을 읽어 오는 동안 보관한다.
+pub struct PendingCompareDiff {
+    /// 차이를 닫으면 돌아갈 비교 화면.
+    pub back: Box<crate::remote_ui::CompareState>,
+    /// 왼쪽(로컬) 이름 — 로컬 사본이 없으면 `(missing)`.
+    pub left_name: String,
+    /// 왼쪽(로컬) 내용 — 로컬 사본이 없으면 빈 내용.
+    pub left_bytes: Vec<u8>,
+    /// 오른쪽(원격) 이름.
+    pub right_name: String,
+}
+
+/// 비교 화면에서 여는 로컬 파일을 읽는다 — 너무 크면 오류 문구를 돌려준다.
+fn read_compare_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let md = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if md.len() > crate::viewer::VIEW_LIMIT {
+        return Err(format!(
+            "{}: file too large ({} bytes)",
+            path.display(),
+            md.len()
+        ));
+    }
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// 서버 창 hotkey 로 원격 파일을 편집할 때의 진행 상태 — 받아 온 뒤 임시 파일로 실행한다.
 #[derive(Clone, Debug)]
 pub struct PendingEdit {
@@ -1758,7 +1824,7 @@ fn expand_remote_command(cmd: &str, file: &str, dir: &str) -> String {
         .replace("%d", dir)
 }
 
-/// 기준 폴더에 상대 경로(\`/\` 구분)를 이어 로컬 경로를 만든다.
+/// 기준 폴더에 상대 경로(`/` 구분)를 이어 로컬 경로를 만든다.
 fn join_rel_path(root: &std::path::Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
     for part in rel.split('/').filter(|s| !s.is_empty()) {

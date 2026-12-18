@@ -4870,7 +4870,7 @@ fn folder_compare_toggles_hidden_folds_folders_and_views_a_file() {
     );
     assert_eq!(visible(&app), vec!["sub", "changed.txt"]);
 
-    // Right 로 펴고, 파일(changed.txt)을 골라 Enter → 뷰어(왼쪽 로컬 사본).
+    // Right 로 펴고, 파일(changed.txt)을 골라 Enter → **파일 비교**(차이 화면).
     press(
         &mut app,
         crossterm::event::KeyCode::Right,
@@ -4887,23 +4887,35 @@ fn folder_compare_toggles_hidden_folds_folders_and_views_a_file() {
         crossterm::event::KeyCode::Down,
         crossterm::event::KeyModifiers::NONE,
     );
-    // Left(펼친 폴더가 아니면 부모로) — changed.txt 는 최상위라 그대로.
     press(
         &mut app,
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::NONE,
     );
     match &app.modal {
-        Modal::View(v) => {
+        Modal::FileDiff(d) => {
+            assert_eq!(d.left_title, "changed.txt", "왼쪽 이름");
+            assert_eq!(d.right_title, "changed.txt", "오른쪽 이름");
+            let changed = d
+                .diff
+                .rows
+                .iter()
+                .find(|r| r.kind == crate::diff::RowKind::Changed)
+                .expect("바뀐 줄");
             assert_eq!(
-                v.lines[0], "LOCAL body",
-                "왼쪽 로컬 파일 내용: {:?}",
-                v.lines
+                changed.left.as_ref().map(|(_, t)| t.as_str()),
+                Some("LOCAL body"),
+                "왼쪽 로컬 파일 내용"
+            );
+            assert_eq!(
+                changed.right.as_ref().map(|(_, t)| t.as_str()),
+                Some("REMOTE"),
+                "오른쪽 로컬 파일 내용"
             );
         }
-        other => panic!("뷰어가 열려야 한다: {}", modal_name(other)),
+        other => panic!("파일 비교가 열려야 한다: {}", modal_name(other)),
     }
-    // Esc → 뷰어 닫고 폴더 비교로 돌아온다(펼침 상태 유지).
+    // Esc → 파일 비교를 닫고 폴더 비교로 돌아온다(펼침 상태 유지).
     press(
         &mut app,
         crossterm::event::KeyCode::Esc,

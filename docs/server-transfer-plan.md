@@ -788,3 +788,23 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   숨김 감춤·폴더 접힘, `.` 토글, Enter 접기/펼치기, Right 펼침, 파일 Enter → View(로컬 내용),
   Esc → 비교 복귀(펼침 유지), Esc → 닫기), `folder_compare_colours_folders_dark_red_updated_red_added_blue`(▸
   화살표·자식 감춤·폴더 색 Red/LightRed/LightBlue).
+
+## 44. 폴더 비교 — Enter 는 파일 비교, 화면 밖으로 나갈 때만 스크롤, 로컬끼리 비교 머리줄 경로 (2026-12-18)
+
+- **Enter = 파일 비교**: `compare_open_selected` → `compare_open_selected_diff` (`remote_flow.rs`).
+  로컬끼리 비교는 양쪽 로컬 파일을 읽어 `open_file_diff`, 원격 비교는 로컬 사본을 먼저 읽고
+  `PendingCompareDiff{back, left_name, left_bytes, right_name}` 을 두고 `session.read_file` →
+  `RemoteEvent::Read` 에서 `open_file_diff`. 한쪽에만 있는 파일은 없는 쪽을 `(missing)`·빈 내용으로
+  견준다. 닫으면 `App.compare_back` 을 `key_filediff`(Esc/q) → `Modal::Compare` 로 복원하고
+  `restore_return_modal` 도 복원한다(파일 비교가 이진 파일 메시지를 띄운 경우까지).
+  `view_back_compare`/`pending_compare_view` 는 제거하고 `compare_back`/`pending_compare_diff` 로 통합.
+- **스크롤**: `CompareState.top`·`page` 추가. 그릴 때 `page = body_h`, `top` 은 `adjust_offset`
+  으로 커서가 보이게만 조정. 키는 `move_sel`/`set_sel`(PageUp/Down 은 `page` 만큼)로 움직이며
+  화면 안 이동은 `top` 을 그대로 둔다 — 맨 아래에서 내려가면 스크롤, 위로는 맨 위 줄까지
+  커서 이동, 그 위로 가면 위로 스크롤.
+- **머리줄**: `left_root`·`right_local` 이 둘 다 있으면(로컬끼리 비교) `LOCAL`/`REMOTE` 대신 두
+  폴더의 전체 경로(`display()`). `fit_path_tail` 로 칸 폭에 맞춰 끝(폴더 이름)을 남기고 앞을 `…`.
+- 테스트: `local_folder_compare_header_shows_full_paths`,
+  `folder_compare_scrolls_only_when_the_cursor_leaves_the_view`,
+  `folder_compare_toggles_hidden_folds_folders_and_views_a_file`(Enter → `Modal::FileDiff` 의 양쪽 내용,
+  Esc → 비교 복귀).

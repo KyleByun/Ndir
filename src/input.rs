@@ -903,8 +903,8 @@ impl App {
         match view_key_action(&mut st, key, h) {
             ViewKeyResult::Stay => Some(Modal::View(st)),
             ViewKeyResult::Close => {
-                // 폴더 비교에서 연 뷰어면 그 비교 화면으로 돌아간다.
-                if let Some(back) = self.view_back_compare.take() {
+                // 폴더 비교에서 연 화면이면 그 비교 화면으로 돌아간다.
+                if let Some(back) = self.compare_back.take() {
                     self.modal = Modal::Compare(*back);
                 }
                 None
@@ -1267,7 +1267,13 @@ impl App {
     fn key_filediff(&mut self, mut st: crate::diff::DiffState, key: KeyEvent) -> Option<Modal> {
         let h = self.hits.diff_h.max(1) as usize;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => return None,
+            // 폴더 비교에서 연 파일 비교면 Esc 로 그 비교 화면에 돌아간다.
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if let Some(back) = self.compare_back.take() {
+                    self.modal = Modal::Compare(*back);
+                }
+                return None;
+            }
             KeyCode::F(3) => {
                 if !st.jump_hunk(true, h) {
                     self.status = "No differences".to_string();
@@ -1965,16 +1971,19 @@ impl App {
                 }
                 return None;
             }
-            KeyCode::Up => st.sel = st.sel.saturating_sub(1),
-            KeyCode::Down => {
-                if st.sel + 1 < len {
-                    st.sel += 1;
-                }
+            // 커서 이동은 화면 안이면 스크롤하지 않는다 — 끝에 닿으면 그때부터 화면이 따라간다.
+            KeyCode::Up => st.move_sel(-1),
+            KeyCode::Down => st.move_sel(1),
+            KeyCode::PageUp => {
+                let page = st.page.max(1);
+                st.set_sel(st.sel.saturating_sub(page));
             }
-            KeyCode::PageUp => st.sel = st.sel.saturating_sub(10),
-            KeyCode::PageDown => st.sel = (st.sel + 10).min(len.saturating_sub(1)),
-            KeyCode::Home => st.sel = 0,
-            KeyCode::End => st.sel = len.saturating_sub(1),
+            KeyCode::PageDown => {
+                let page = st.page.max(1);
+                st.set_sel((st.sel + page).min(len.saturating_sub(1)));
+            }
+            KeyCode::Home => st.set_sel(0),
+            KeyCode::End => st.set_sel(len.saturating_sub(1)),
             // `.` — 숨김 항목(이름이 `.` 으로 시작) 보이기/숨기기(기본은 감춤).
             KeyCode::Char('.') => {
                 st.hidden = !st.hidden;
@@ -2005,7 +2014,7 @@ impl App {
                     }
                 }
             }
-            // Enter — 폴더면 펼치기/접기, 파일이면 보기(뷰어에서 Esc 로 비교 화면으로 돌아온다).
+            // Enter — 폴더면 펼치기/접기, 파일이면 파일 비교(차이 화면; Esc 로 이 화면에 돌아온다).
             KeyCode::Enter => {
                 if let Some(v) = visible.get(sel) {
                     let rel = st.result.rows[v.row].rel.clone();
@@ -2014,9 +2023,10 @@ impl App {
                         if v.has_children && !st.expanded.remove(&rel) {
                             st.expanded.insert(rel);
                         }
+                        st.adjust_top();
                     } else {
                         self.modal = Modal::Compare(st);
-                        self.compare_open_selected();
+                        self.compare_open_selected_diff();
                         return None;
                     }
                 }

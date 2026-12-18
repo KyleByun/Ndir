@@ -533,8 +533,12 @@ Register a server once, then copy files or folders to it over SFTP.
   row jumps to its parent. Hidden entries (any name starting with `.`) are **hidden by
   default**; `.` toggles them. Folder rows are red-toned: an unchanged folder is **dark red**,
   a folder whose contents changed is **bright red**, and a folder that exists on one side
-  only is blue like an added file. Put the cursor on a file and press `Enter` to open it in
-  the built-in viewer; `Esc` returns to the folder compare (folders stay expanded). For a folder compare `c` uploads the changed files and `a`
+  only is blue like an added file. Put the cursor on a file and press `Enter` to open a
+  **file compare** (the side-by-side diff of the two copies); `Esc` returns to the folder
+  compare with the fold state and selection kept. The list moves the cursor inside the
+  visible page without scrolling and only scrolls once the cursor leaves it (down at the
+  bottom, up at the top). When both folders are local, the header row shows the two full
+  folder paths instead of `LOCAL` / `REMOTE`. For a folder compare `c` uploads the changed files and `a`
   uploads every local file to the compared remote folder; `Esc` closes the window (and
   `Esc` while the compare is still running cancels it). Folders that could not be read are
   never dropped silently: the window shows a yellow `… could not be read — press w for
@@ -1130,8 +1134,11 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   (또는 `Left`)로 접습니다; 접힌 줄에서 `Left` 는 부모 폴더로 올라갑니다. 숨김 항목(이름이 `.`
   으로 시작)은 **기본으로 감춤**이고 `.` 로 토글합니다. 폴더 줄은 빨간 계열입니다: 변경 없는
   폴더는 **어두운 빨강**, 안에 바뀐 항목이 있는 폴더는 **밝은 빨강**, 한쪽에만 새로 생긴 폴더는
-  파일처럼 푸르게 칠합니다. 파일 줄에 커서를 두고 `Enter` 를 누르면 내장 뷰어로 열리고 `Esc`
-  를 누르면 폴더 비교로 돌아옵니다(펼침 상태 유지). 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
+  파일처럼 푸르게 칠합니다. 파일 줄에 커서를 두고 `Enter` 를 누르면 두 사본을 **파일 비교**(좌우
+  차이 화면)로 열고, `Esc` 를 누르면 접기·펼침과 선택을 그대로 둔 채 폴더 비교로 돌아옵니다.
+  목록은 커서가 보이는 화면 안에서는 스크롤하지 않고 커서만 움직이며, 화면 밖으로 나갈 때만
+  따라 내려가거나(맨 아래) 올라갑니다(맨 위). 두 폴더가 모두 로컬이면 머리줄에 `LOCAL`/`REMOTE`
+  대신 두 폴더의 전체 경로를 보여 줍니다. 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
   파일을 비교한 원격 폴더로 올리고 `Esc` 로 닫습니다(비교가 도는 중 `Esc` 는 취소).
   읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽지 못함 — w 로 상세` 와 첫
   경로를 보여 주고 **`w`** 를 누르면 모든 경로와 원인을 전체 목록으로 보여 줍니다(그릴

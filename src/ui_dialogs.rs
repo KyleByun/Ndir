@@ -265,8 +265,8 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_server_auth(app, frame, area, &st);
             app.modal = Modal::ServerAuth(st);
         }
-        Modal::Compare(st) => {
-            draw_compare(app, frame, area, &st);
+        Modal::Compare(mut st) => {
+            draw_compare(app, frame, area, &mut st);
             app.modal = Modal::Compare(st);
         }
         Modal::Mcd(mut st) => {
@@ -2540,7 +2540,7 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Colours: red folder = unchanged, bright red = changed contents, blue = added, red file = newer"
             .to_string(),
-        "  Enter on a file opens the viewer, Esc returns to the folder compare (F3/F4 next/prev diff)"
+        "  Enter on a file opens the file compare, Esc returns to the folder compare (F3/F4 next/prev diff)"
             .to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
@@ -4439,15 +4439,44 @@ fn compare_cols(width: usize) -> CompareCols {
     }
 }
 
+/// 경로를 칸 폭에 맞춘다 — 넘치면 **끝(폴더 이름)을 남기고** 앞을 `…` 로 줄인다.
+fn fit_path_tail(path: &str, w: usize) -> String {
+    if path.width() <= w {
+        return path.to_string();
+    }
+    if w == 0 {
+        return String::new();
+    }
+    if w == 1 {
+        return "…".to_string();
+    }
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 1usize;
+    for ch in path.chars().rev() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > w {
+            break;
+        }
+        tail.push(ch);
+        used += cw;
+    }
+    let mut out = String::from("…");
+    out.extend(tail.into_iter().rev());
+    out
+}
+
 /// 폴더 비교 목록의 머리줄 — 한쪽 칸의 이름(`label`)·크기·시각 열 이름.
+///
+/// `label` 이 폴더 경로면 끝(폴더 이름)을 남기고 앞을 줄여 칸 폭에 맞춘다.
 fn compare_side_header(width: usize, label: &str) -> Vec<Span<'static>> {
     let style = Style::default()
         .fg(Color::Gray)
         .add_modifier(Modifier::BOLD);
     let cols = compare_cols(width);
     let name_area = CMP_MARK_W + cols.name_w;
+    let fitted = fit_path_tail(label, name_area.saturating_sub(2));
     let mut spans = vec![Span::styled(
-        pad_name(&trunc(&format!("  {label}"), name_area), name_area),
+        pad_name(&format!("  {fitted}"), name_area),
         style,
     )];
     if cols.size_w > 0 {
@@ -4553,7 +4582,7 @@ fn compare_side_line(
 /// 폴더는 화살표(`▸`/`▾`)로 접고 펼친다(기본은 모두 접힘). 숨김 항목은 기본으로 감추고
 /// `.` 로 토글한다. 날짜가 더 나중인(변경된) 쪽은 붉게, 한쪽에만 새로 생긴 항목은 푸르게,
 /// 폴더는 기본이 어두운 빨강이고 안에 바뀐 것이 있으면 밝은 빨강이다.
-fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui::CompareState) {
+fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::remote_ui::CompareState) {
     let w = (area.width * 90 / 100).max(50).min(area.width);
     let h = area.height.saturating_sub(2).max(10);
     let rect = popup_rect(area, w, h);
@@ -4588,19 +4617,29 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
     let half = width / 2;
     let left_w = half.saturating_sub(1);
     let right_w = width.saturating_sub(half + 1);
-    // 머리줄 — 왼쪽 `LOCAL`, 오른쪽 `REMOTE` 와 각 칸의 크기·시각 열 이름.
+    // 머리줄 — 원격 서버와의 비교면 왼쪽 `LOCAL`·오른쪽 `REMOTE`, 로컬 폴더끼리 비교면
+    // 양쪽 폴더의 전체 경로를 보여 준다(어느 폴더끼리 비교 중인지 바로 알게).
+    let (left_label, right_label) = match (&st.left_root, &st.right_local) {
+        (Some(l), Some(r)) => (l.display().to_string(), r.display().to_string()),
+        _ => ("LOCAL".to_string(), "REMOTE".to_string()),
+    };
     let sep_style = Style::default().fg(Color::DarkGray);
-    let mut header = compare_side_header(left_w, "LOCAL");
+    let mut header = compare_side_header(left_w, &left_label);
     header.push(Span::styled("│", sep_style));
-    header.extend(compare_side_header(right_w, "REMOTE"));
+    header.extend(compare_side_header(right_w, &right_label));
     frame.render_widget(
         Paragraph::new(Line::from(header)).style(popup_style(app)),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
+    st.page = body_h;
     let visible = st.visible_rows();
     let total = visible.len();
     let sel = st.sel.min(total.saturating_sub(1));
-    let off = sel.saturating_sub(body_h.saturating_sub(1));
+    st.sel = sel;
+    // 스크롤은 커서가 화면 밖으로 나갈 때만 움직인다(안쪽 이동은 커서만 — `top` 유지).
+    let mut off = st.top.min(total.saturating_sub(body_h));
+    adjust_offset(sel, &mut off, body_h);
+    st.top = off;
     let mut lines: Vec<Line> = Vec::new();
     for (i, vrow) in visible.iter().enumerate().skip(off).take(body_h) {
         let row = &st.result.rows[vrow.row];
@@ -4648,7 +4687,7 @@ fn draw_compare(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui:
         );
     }
     let foot = format!(
-        " {} changed, {} same, {} remote only   row {}/{}   red=newer  blue=added  dark-red=folder  . hidden  Enter open/view  Esc close ",
+        " {} changed, {} same, {} remote only   row {}/{}   red=newer  blue=added  dark-red=folder  . hidden  Enter compare  Esc close ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,
@@ -5526,6 +5565,98 @@ mod c26_ui_tests {
             C::LightBlue,
             "새로 생긴 폴더는 푸르게"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 로컬 폴더끼리 비교하면 머리줄에 `LOCAL`/`REMOTE` 대신 두 폴더의 전체 경로를 보여 준다.
+    #[test]
+    fn local_folder_compare_header_shows_full_paths() {
+        let base = std::env::temp_dir().join(format!("ndir_cmphead_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (left, right) = (base.join("left"), base.join("right"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a.txt"), b"x").unwrap();
+        std::fs::write(right.join("b.txt"), b"y").unwrap();
+        let mut app = App::new(Config::default(), Some(left.clone()));
+        app.refresh();
+        app.local_compare_folders(left.clone(), right.clone());
+        let rows = draw_to_rows(&mut app, 160, 30);
+        let header = rows
+            .iter()
+            .find(|r| r.contains("SIZE") && r.contains("MODIFIED"))
+            .unwrap_or_else(|| panic!("머리줄이 없다: {rows:?}"));
+        assert!(
+            header.contains("/left") || header.contains("\\left"),
+            "왼쪽 폴더 경로: {header}"
+        );
+        assert!(
+            header.contains("/right") || header.contains("\\right"),
+            "오른쪽 폴더 경로: {header}"
+        );
+        assert!(
+            !header.contains("LOCAL") && !header.contains("REMOTE"),
+            "로컬끼리 비교는 LOCAL/REMOTE 대신 경로: {header}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 폴더 비교 목록 스크롤 — 커서가 화면 안에 있으면 화면(top)은 그대로이고, 커서가
+    /// 화면 밖으로 나가야 화면이 따라 내려가며, 다시 올릴 때도 화면 맨 위에 닿아야 스크롤된다.
+    #[test]
+    fn folder_compare_scrolls_only_when_the_cursor_leaves_the_view() {
+        let dir = std::env::temp_dir().join(format!("ndir_cmpscroll_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let entry = |rel: &str| TreeEntry {
+            rel: rel.to_string(),
+            size: 1,
+            mtime: Some(100),
+            is_dir: false,
+        };
+        let mut result = CompareResult::default();
+        for i in 0..12 {
+            let name = format!("f{i:02}.txt");
+            result.rows.push(CompareRow {
+                rel: name.clone(),
+                state: CS::Same,
+                local: Some(entry(&name)),
+                remote: Some(entry(&name)),
+            });
+        }
+        let mut st = crate::remote_ui::CompareState::new(result, "Compare a ↔ b");
+        st.page = 4;
+        app.modal = Modal::Compare(st);
+        let key =
+            |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+        let pos = |app: &App| -> (usize, usize) {
+            match &app.modal {
+                Modal::Compare(st) => (st.sel, st.top),
+                _ => panic!("비교 창"),
+            }
+        };
+        // 화면 안 이동(0→3)은 커서만 움직이고 top 은 0 그대로.
+        for _ in 0..3 {
+            app.handle_key(key(crossterm::event::KeyCode::Down));
+        }
+        assert_eq!(pos(&app), (3, 0), "화면 안 이동은 스크롤하지 않는다");
+        // 한 칸 더 내려가면 화면이 한 줄 내려간다.
+        app.handle_key(key(crossterm::event::KeyCode::Down));
+        assert_eq!(pos(&app), (4, 1), "끝을 넘으면 스크롤");
+        for _ in 0..6 {
+            app.handle_key(key(crossterm::event::KeyCode::Down));
+        }
+        assert_eq!(pos(&app), (10, 7), "끝까지 내려가면 마지막 줄이 보이게");
+        // 위로 — 화면은 그대로 두고 커서만 올라간다.
+        app.handle_key(key(crossterm::event::KeyCode::Up));
+        assert_eq!(pos(&app), (9, 7), "위로는 커서만");
+        app.handle_key(key(crossterm::event::KeyCode::Up));
+        app.handle_key(key(crossterm::event::KeyCode::Up));
+        assert_eq!(pos(&app), (7, 7), "화면 맨 위 줄까지는 커서 이동");
+        // 맨 위 줄을 넘어가면 그때부터 화면이 따라 올라간다.
+        app.handle_key(key(crossterm::event::KeyCode::Up));
+        assert_eq!(pos(&app), (6, 6), "맨 위를 넘으면 위로 스크롤");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
