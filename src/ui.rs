@@ -172,19 +172,33 @@ pub fn entry_line(app: &App, e: &Entry, width: usize, selected: bool) -> Line<'s
         // 아주 좁은 칸(크기 칸도 못 넣는 폭)에서도 선택 행은 마퀴로 흐른다.
         spans.push(Span::styled(name_cell(app, &name, rest, selected), fg));
     }
+    // 짝 고르기(Pick counterpart) 중이면 이 목록이 선택 목적지 — 원본(빨강)과 구분되게 노란 커서.
+    let pick_cursor = selected
+        && app
+            .compare_pick
+            .as_ref()
+            .is_some_and(|p| p.picker_is_local());
     let style = if selected {
-        Style::default().bg(color(app.cfg.theme.sel_bg))
+        let bg = if pick_cursor {
+            // 고정 노란색 — 테마 색과 무관하게 원본(빨간 선택)과 구분된다.
+            crate::ui_dialogs::PICK_CURSOR_BG
+        } else {
+            color(app.cfg.theme.sel_bg)
+        };
+        Style::default().bg(bg)
     } else {
         Style::default()
     };
     if selected {
+        let span_style = if pick_cursor {
+            crate::ui_dialogs::pick_cursor_style()
+        } else {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        };
         for s in spans.iter_mut() {
-            *s = Span::styled(
-                s.content.to_string(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            );
+            *s = Span::styled(s.content.to_string(), span_style);
         }
     }
     Line::from(spans).style(style)
@@ -1313,5 +1327,46 @@ mod tests {
         // 경계: 폭 119 는 하단, 120 은 오른쪽.
         assert_eq!(split_net_pane(Rect::new(0, 0, 119, 40)).1.width, 119);
         assert_eq!(split_net_pane(Rect::new(0, 0, 120, 40)).1.height, 40);
+    }
+
+    /// 짝 고르기 중 로컬 목록이 선택 목적지일 때는 커서가 노란 배경, 평소 선택은 빨간 배경.
+    #[test]
+    fn local_pick_counterpart_cursor_is_yellow_instead_of_red() {
+        let dir = std::env::temp_dir().join(format!("ndir_lpickcursor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        let idx = app
+            .view
+            .iter()
+            .position(|i| app.all[*i].name == "a.txt")
+            .unwrap();
+        app.sel = idx;
+        let e = app.all[app.view[idx]].clone();
+        let line = entry_line(&app, &e, 60, true);
+        assert_eq!(line.style.bg, Some(Color::Red), "평소 선택은 빨간 배경");
+        // 원격 원본 → 로컬에서 고르기(picker_is_local).
+        app.compare_pick = Some(crate::remote_ui::ComparePick {
+            want_dir: false,
+            source_name: "a.txt".to_string(),
+            source_path: "/remote/a.txt".to_string(),
+            from_local: false,
+        });
+        let line = entry_line(&app, &e, 60, true);
+        assert_eq!(
+            line.style.bg,
+            Some(Color::LightYellow),
+            "선택 목적지 커서는 노란 배경"
+        );
+        // 테마의 hotkey 색을 바꿔도 짝 고르기 커서는 고정 노란색 그대로다.
+        app.cfg.theme.fkey_key = crate::config::ColorName::Red;
+        let line = entry_line(&app, &e, 60, true);
+        assert_eq!(
+            line.style.bg,
+            Some(Color::LightYellow),
+            "테마와 무관하게 고정 노란색"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

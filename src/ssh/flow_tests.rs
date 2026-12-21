@@ -954,6 +954,7 @@ fn esc_cancels_a_running_compare() {
     app.compare_job = Some(CompareJob {
         rx,
         cancel: cancel.clone(),
+        progress: Default::default(),
     });
     app.handle_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Esc,
@@ -1527,6 +1528,7 @@ fn starting_a_copy_cancels_the_running_compare() {
     app.compare_job = Some(CompareJob {
         rx,
         cancel: cancel.clone(),
+        progress: Default::default(),
     });
     app.compare_ctx = Some(crate::remote_ui::CompareCtx {
         local_root: dir.join("A"),
@@ -1690,6 +1692,7 @@ fn new_file_compare_cancels_a_running_folder_compare() {
     app.compare_job = Some(CompareJob {
         rx,
         cancel: cancel.clone(),
+        progress: Default::default(),
     });
     app.compare_ctx = Some(CompareCtx {
         local_root: dir.clone(),
@@ -1788,6 +1791,7 @@ fn ctrl_p_pick_cancels_the_running_compare_immediately() {
     app.compare_job = Some(CompareJob {
         rx,
         cancel: cancel.clone(),
+        progress: Default::default(),
     });
     app.compare_ctx = Some(CompareCtx {
         local_root: dir.clone(),
@@ -5419,4 +5423,176 @@ fn right_click_on_save_confirm_answers_no_and_keeps_the_edited_diff_flow() {
     );
     drop(app);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 폴더 비교가 도는 동안 상태줄에 확인한 파일 수/전체 파일 수가 보이고 진행에 따라 갱신된다.
+#[test]
+fn compare_status_shows_file_progress() {
+    use crate::ssh::compare::CompareProgress;
+    use crate::ssh::transfer::CompareJob;
+    let dir = std::env::temp_dir().join(format!("ndir_cmpstat_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(CompareProgress {
+        phase: "Scanning remote",
+        done: 12,
+        total: 40,
+        started: None,
+    }));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.compare_job = Some(CompareJob {
+        rx,
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        progress: progress.clone(),
+    });
+    app.compare_ctx = Some(crate::remote_ui::CompareCtx {
+        local_root: dir.clone(),
+        remote_root: "/data".to_string(),
+        title: "Compare".to_string(),
+    });
+    assert!(!app.poll_compare());
+    assert!(
+        app.status.contains("12/40 files"),
+        "상태줄에 진행(확인/전체): {}",
+        app.status
+    );
+    if let Some(job) = app.compare_job.as_ref() {
+        job.progress.lock().unwrap().done = 33;
+    }
+    assert!(!app.poll_compare());
+    assert!(
+        app.status.contains("33/40 files"),
+        "진행이 늘면 상태줄도 갱신: {}",
+        app.status
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 비교가 도는 중 Esc — 어느 창에 포커스가 있든(로컬/원격) 비교만 취소하고
+/// 네트워크 창과 상태는 유지하며 입력 잠금을 푼다. 실제 시작 경로(begin_compare_folders)로 확인.
+#[test]
+fn esc_cancels_running_compare_from_either_pane() {
+    use crate::remote_ui::{NetConn, RemotePaneState};
+    for net_focus in [false, true] {
+        let dir =
+            std::env::temp_dir().join(format!("ndir_cmpesc2_{}_{}", std::process::id(), net_focus));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 아무도 듣지 않는 로컬 포트 — 연결은 곧 실패하지만 비교 작업은 시작 상태로 남는다.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut app = App::new(Config::load(), Some(dir.clone()));
+        app.refresh();
+        let mut def = ServerDef::blank();
+        def.name = "nas".to_string();
+        def.host = "127.0.0.1".to_string();
+        def.port = port;
+        def.user = "u".to_string();
+        app.net_conn = Some(NetConn {
+            server: def,
+            password: String::new(),
+        });
+        let mut pane = RemotePaneState::new("nas", "/home/u", "/home/u", &["/".to_string()]);
+        pane.busy = false;
+        app.net = Some(pane);
+        app.net_focus = net_focus;
+
+        app.begin_compare_folders(dir.clone(), "/home/u".to_string());
+        assert!(
+            app.compare_job.is_some(),
+            "실제 비교 시작 경로(net_focus={net_focus})"
+        );
+        assert!(
+            app.net.as_ref().unwrap().busy,
+            "비교 시작 시 원격 창이 입력을 잠근다"
+        );
+        let cancel = app.compare_job.as_ref().unwrap().cancel.clone();
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert!(
+            cancel.load(std::sync::atomic::Ordering::Relaxed),
+            "Esc 로 비교 작업 취소(net_focus={net_focus})"
+        );
+        assert!(app.compare_job.is_none());
+        let st = app
+            .net
+            .as_ref()
+            .unwrap_or_else(|| panic!("네트워크 창이 유지돼야 한다(net_focus={net_focus})"));
+        assert!(!st.busy, "취소 뒤 입력 잠금 해제");
+        assert!(
+            st.status.contains("cancelled"),
+            "원격 창 상태: {}",
+            st.status
+        );
+        assert!(
+            app.status.contains("cancelled"),
+            "메인 상태: {}",
+            app.status
+        );
+        assert!(
+            matches!(app.modal, Modal::None),
+            "메뉴 등 다른 창이 열리지 않는다"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 비교 중 목록 응답이 원격 창 잠금을 풀어도 다시 잠기고, 그 상태에서 Esc 로 비교만 취소된다.
+#[test]
+fn remote_list_refresh_during_compare_keeps_the_lock_and_esc_cancels_compare() {
+    use crate::remote_ui::{NetConn, RemotePaneState};
+    let dir = std::env::temp_dir().join(format!("ndir_cmplock_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut app = App::new(Config::load(), Some(dir.clone()));
+    app.refresh();
+    let mut def = ServerDef::blank();
+    def.name = "nas".to_string();
+    def.host = "127.0.0.1".to_string();
+    def.port = port;
+    def.user = "u".to_string();
+    app.net_conn = Some(NetConn {
+        server: def,
+        password: String::new(),
+    });
+    let mut pane = RemotePaneState::new("nas", "/home/u", "/home/u", &["/".to_string()]);
+    pane.busy = false;
+    app.net = Some(pane);
+    app.net_focus = true;
+
+    app.begin_compare_folders(dir.clone(), "/home/u".to_string());
+    // Alt-R 새로 고침이 목록 응답을 받아 apply_list 가 busy 를 계산한 상황을 흉내 낸다.
+    if let Some(st) = app.net.as_mut() {
+        st.pending = Some((7, "/home/u".to_string()));
+        assert!(st.apply_list(7, "/home/u", Ok(vec![])));
+        assert!(!st.busy, "apply_list 만으로는 비교 잠금을 모른다");
+    }
+    app.hold_compare_lock();
+    let st = app.net.as_ref().unwrap();
+    assert!(st.busy, "비교가 도는 동안 다시 잠근다");
+    let cancel = app.compare_job.as_ref().unwrap().cancel.clone();
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(
+        cancel.load(std::sync::atomic::Ordering::Relaxed),
+        "Esc 는 창을 닫지 않고 비교를 취소한다"
+    );
+    assert!(app.compare_job.is_none());
+    assert!(app.net.is_some(), "네트워크 창 유지");
+    assert!(!app.net.as_ref().unwrap().busy);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -16,6 +16,41 @@ use super::SshError;
 /// 두 시각이 이 이상 차이 나야 "더 새롭다" 로 본다(1~2초 오차 허용).
 pub const MTIME_TOLERANCE_SECS: u64 = 2;
 
+/// 폴더 비교(로컬 ↔ 원격)의 진행 상황 — 원격이 느릴 때 진행 바(몇 개 중 몇 개)를 보여 준다.
+#[derive(Clone, Debug, Default)]
+pub struct CompareProgress {
+    /// 지금 단계: "Scanning local", "Connecting", "Scanning remote", "Comparing".
+    pub phase: &'static str,
+    /// 지금까지 확인한 원격 파일 수.
+    pub done: u64,
+    /// 전체 파일 수 추정(로컬 파일 수 기준). 0 이면 아직 모름 — 진행 바가 흐른다.
+    pub total: u64,
+    /// 진행 바가 흐르는(전체를 모를 때) 애니메이션 기준 시각.
+    pub started: Option<std::time::Instant>,
+}
+
+impl CompareProgress {
+    /// 진행률(0.0~1.0). 전체를 모르거나 추정치(로컬 파일 수)를 넘어선 뒤에는 None —
+    /// 원격 전체를 확정할 수 없으니 100% 로 단정하지 않고 불확정 표시(흐르는 막대)를 쓴다.
+    pub fn ratio(&self) -> Option<f64> {
+        if self.total == 0 || self.done >= self.total {
+            return None;
+        }
+        Some((self.done as f64 / self.total as f64).clamp(0.0, 1.0))
+    }
+
+    /// 화면에 보여 줄 파일 수 문구. `total` 은 로컬 파일 수 기준 추정치임을 명시한다.
+    pub fn count_label(&self) -> String {
+        if self.phase == "Comparing" || self.total == 0 {
+            format!("{} files", self.done)
+        } else if self.done < self.total {
+            format!("{}/{} files (est.)", self.done, self.total)
+        } else {
+            format!("{}+ files (est. {})", self.done, self.total)
+        }
+    }
+}
+
 /// 비교 결과 상태.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompareState {
@@ -382,6 +417,16 @@ pub async fn walk_remote(
     root: &str,
     cancel: &AtomicBool,
 ) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>), SshError> {
+    walk_remote_with_progress(sftp, root, cancel, &mut |_: u64| {}).await
+}
+
+/// `walk_remote` 와 같되, 폴더를 하나 읽을 때마다 지금까지 찾은 파일 수를 `on_files` 로 알린다.
+pub async fn walk_remote_with_progress(
+    sftp: &SftpSession,
+    root: &str,
+    cancel: &AtomicBool,
+    on_files: &mut dyn FnMut(u64),
+) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>), SshError> {
     let mut out = Vec::new();
     let mut warnings: Vec<WalkWarning> = Vec::new();
     // 기준 폴더가 아직 없으면 빈 트리로 본다(처음 올리는 경우).
@@ -393,9 +438,26 @@ pub async fn walk_remote(
     let entries = sftp::list_dir(sftp, root, true).await?;
     let mut stack: Vec<String> = Vec::new();
     collect_remote(entries, "", &mut out, &mut stack);
-    walk_remote_dirs(sftp, root, &mut stack, cancel, &mut out, &mut warnings).await;
+    let mut files = file_count(&out);
+    on_files(files);
+    walk_remote_dirs(
+        sftp,
+        root,
+        &mut stack,
+        cancel,
+        &mut out,
+        &mut warnings,
+        &mut files,
+        on_files,
+    )
+    .await;
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok((out, warnings))
+}
+
+/// 항목 목록에서 파일(폴더가 아닌 것) 수.
+fn file_count(entries: &[TreeEntry]) -> u64 {
+    entries.iter().filter(|e| !e.is_dir).count() as u64
 }
 
 /// 원격에서 **고른 최상위 이름들만** 수집한다(선택 항목만 내려받을 때의 계획용).
@@ -439,7 +501,18 @@ pub async fn walk_remote_names(
             Err(e) => missing.push(format!("{name}: {e}")),
         }
     }
-    walk_remote_dirs(sftp, root, &mut stack, cancel, &mut out, &mut warnings).await;
+    let mut files = file_count(&out);
+    walk_remote_dirs(
+        sftp,
+        root,
+        &mut stack,
+        cancel,
+        &mut out,
+        &mut warnings,
+        &mut files,
+        &mut |_: u64| {},
+    )
+    .await;
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok((out, warnings, missing))
 }
@@ -480,6 +553,7 @@ fn collect_remote(
 }
 
 /// 스택에 담긴 상대 경로 폴더들을 하나씩 읽어 항목과 경고를 모은다(원격).
+#[allow(clippy::too_many_arguments)]
 async fn walk_remote_dirs(
     sftp: &SftpSession,
     root: &str,
@@ -487,6 +561,8 @@ async fn walk_remote_dirs(
     cancel: &AtomicBool,
     out: &mut Vec<TreeEntry>,
     warnings: &mut Vec<WalkWarning>,
+    files: &mut u64,
+    on_files: &mut dyn FnMut(u64),
 ) {
     while let Some(rel) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -504,7 +580,10 @@ async fn walk_remote_dirs(
                 continue;
             }
         };
+        let before = out.len();
         collect_remote(entries, &rel, out, stack);
+        *files += file_count(&out[before..]);
+        on_files(*files);
     }
 }
 
@@ -993,5 +1072,41 @@ mod scope_tests {
         assert!(!entries.iter().any(|e| e.rel.starts_with("other")));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compare_progress_ratio_is_none_until_total_is_known() {
+        let mut p = CompareProgress::default();
+        assert_eq!(p.ratio(), None, "전체를 모르면 진행률 없음(흐르는 막대)");
+        assert_eq!(p.count_label(), "0 files");
+        p.phase = "Scanning remote";
+        p.total = 350;
+        assert_eq!(p.ratio(), Some(0.0));
+        p.done = 35;
+        assert_eq!(p.ratio(), Some(0.1));
+        assert_eq!(p.count_label(), "35/350 files (est.)");
+        // 원격이 로컬(추정치)보다 많아지면 100% 로 단정하지 않고 불확정 막대 + `N+ files`.
+        p.done = 350;
+        assert_eq!(p.ratio(), None, "추정치에 도달하면 불확정");
+        assert_eq!(p.count_label(), "350+ files (est. 350)");
+        p.done = 700;
+        assert_eq!(p.ratio(), None, "추정치를 넘어도 불확정");
+        assert_eq!(p.count_label(), "700+ files (est. 350)");
+        // 분류 단계 — 실제로 찾은 원격 파일 수만 보여 주고 전체 추정은 쓰지 않는다.
+        p.phase = "Comparing";
+        p.total = 0;
+        assert_eq!(p.ratio(), None);
+        assert_eq!(p.count_label(), "700 files");
+        // 빈 로컬(추정 0) — 원격 파일 수만 보여 준다.
+        let mut empty = CompareProgress {
+            phase: "Scanning remote",
+            done: 5,
+            total: 0,
+            ..Default::default()
+        };
+        assert_eq!(empty.ratio(), None);
+        assert_eq!(empty.count_label(), "5 files");
+        empty.done = 0;
+        assert_eq!(empty.count_label(), "0 files");
     }
 }

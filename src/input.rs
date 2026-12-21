@@ -402,9 +402,16 @@ impl App {
                     self.toggle_dir();
                 }
             }
-            // 바깥 화면의 Esc: 걸러 보기 중이면 먼저 풀고, 아니면 메뉴를 연다(종료는 Exit 메뉴).
+            // 바깥 화면의 Esc: 비교가 도는 중이면 먼저 비교를 취소하고(창은 유지),
+            // 걸러 보기 중이면 풀고, 아니면 메뉴를 연다(종료는 Exit 메뉴).
             KeyCode::Esc => {
-                if self.filter.is_some() {
+                if self.compare_job.is_some() {
+                    self.cancel_compare_job();
+                    self.status = "Compare cancelled".to_string();
+                    if let Some(p) = self.net.as_mut() {
+                        p.status = "Compare cancelled".to_string();
+                    }
+                } else if self.filter.is_some() {
                     self.filter = None;
                     self.status = "Filter cleared".to_string();
                     self.rebuild_view();
@@ -1862,6 +1869,7 @@ impl App {
             if key.code == KeyCode::Esc && self.compare_job.is_some() {
                 self.net = Some(st);
                 self.cancel_compare_job();
+                self.status = "Compare cancelled".to_string();
                 if let Some(p) = self.net.as_mut() {
                     p.status = "Compare cancelled".to_string();
                 }
@@ -2970,8 +2978,9 @@ fn view_key_action(st: &mut ViewState, key: KeyEvent, h: usize) -> ViewKeyResult
     }
 }
 
-/// 보이는 줄 중에서 다음(forward)/이전 차이 줄의 **보이는 줄 위치** — 같은 항목은 건너뛴다
-/// (끝에서 돌지 않음). 폴더 줄은 그 안에 바뀐 항목이 있으면 차이로 본다.
+/// 보이는 줄 중에서 다음(forward)/이전 **실제로 다른** 줄의 **보이는 줄 위치** — 같은 줄과
+/// 시각만 다른 Newer 줄은 건너뛴다(끝에서 돌지 않음). 화면의 `≠` 표시와 같은 기준
+/// (`CompareState::is_different`)을 쓰고, 폴더 줄은 그 안에 실제로 다른 항목이 있으면 차이로 본다.
 fn next_compare_diff(
     rows: &[crate::ssh::compare::CompareRow],
     visible: &[crate::remote_ui::CompareVisibleRow],
@@ -2980,7 +2989,7 @@ fn next_compare_diff(
 ) -> Option<usize> {
     let is_diff = |i: usize| -> bool {
         let row = &rows[visible[i].row];
-        if row.state != crate::ssh::compare::CompareState::Same {
+        if row.state.is_different() {
             return true;
         }
         let is_dir = row.local.as_ref().is_some_and(|e| e.is_dir)
@@ -2989,9 +2998,8 @@ fn next_compare_diff(
             return false;
         }
         let prefix = format!("{}/", row.rel);
-        rows.iter().any(|r| {
-            r.rel.starts_with(&prefix) && r.state != crate::ssh::compare::CompareState::Same
-        })
+        rows.iter()
+            .any(|r| r.rel.starts_with(&prefix) && r.state.is_different())
     };
     if forward {
         (from + 1..visible.len()).find(|&i| is_diff(i))

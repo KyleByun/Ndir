@@ -650,7 +650,11 @@ fn main() -> io::Result<()> {
             last_sec = now_sec;
             dirty = true;
         }
-        if app.task.is_some() || app.find_running() || app.measure.is_some() {
+        if app.task.is_some()
+            || app.find_running()
+            || app.measure.is_some()
+            || app.compare_job.is_some()
+        {
             dirty = true;
         }
         // 긴 파일명은 커서가 머무는 동안 0.3초마다 한 칸씩 흐르므로 계속 다시 그린다.

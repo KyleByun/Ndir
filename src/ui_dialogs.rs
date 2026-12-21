@@ -26,6 +26,18 @@ fn sel_style(app: &App) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// 짝 고르기(Pick counterpart) 선택 목적지 커서 배경 — 테마 설정과 무관하게 항상 노란색 고정.
+pub(crate) const PICK_CURSOR_BG: Color = Color::LightYellow;
+
+/// 짝 고르기 커서 스타일 — 고정 노란 배경 + 검은 글씨.
+/// 테마의 색을 바꿔도 원본 빨간 선택과 구분되고 글자가 사라지지 않는다.
+pub(crate) fn pick_cursor_style() -> Style {
+    Style::default()
+        .bg(PICK_CURSOR_BG)
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD)
+}
+
 /// NCD·폴더 고르기 창이 차지하는 화면 비율(%).
 const POPUP_WIDTH_PCT: u16 = 85;
 const POPUP_HEIGHT_PCT: u16 = 85;
@@ -1373,6 +1385,100 @@ fn draw_measure_bar(app: &App, frame: &mut Frame, area: Rect, job: &crate::app::
     if x + counts.width() as u16 <= limit {
         put_at(frame, x, y, limit, &counts, base);
     }
+}
+
+/// 폴더 비교 중 하단 진행 바 — `Comparing [███░░░] 120/350 files  Esc: cancel`.
+/// 원격이 느릴 때 몇 개 파일 중 몇 개를 확인했는지 보여 주고 취소 안내를 남긴다.
+fn draw_compare_progress(
+    app: &App,
+    frame: &mut Frame,
+    x0: u16,
+    y: u16,
+    width: u16,
+    progress: &crate::ssh::compare::CompareProgress,
+) {
+    let base = Style::default().fg(Color::Gray);
+    let accent = Style::default()
+        .fg(color(app.cfg.theme.fkey_key))
+        .add_modifier(Modifier::BOLD);
+    frame
+        .buffer_mut()
+        .set_string(x0, y, " ".repeat(width as usize), base);
+    // 취소 안내는 오른쪽 끝에 고정한다(폭이 좁으면 생략 — 테두리 밖으로 넘치지 않게).
+    let esc = "Esc: cancel";
+    let limit = if width as usize >= esc.width() + 8 {
+        let esc_x = x0 + width - esc.width() as u16;
+        frame.buffer_mut().set_string(esc_x, y, esc, accent);
+        esc_x.saturating_sub(1)
+    } else {
+        x0 + width
+    };
+    let mut x = put_at(frame, x0, y, limit, " Comparing ", accent);
+    let count = progress.count_label();
+    // 파일 수 문구 자리를 남겨 두고 바 길이를 정한다.
+    let bar_w = (limit.saturating_sub(x) as usize)
+        .saturating_sub(count.width() + 3)
+        .min(16);
+    if bar_w >= 6 {
+        let cells: Vec<(char, Style)> = match progress.ratio() {
+            Some(r) => {
+                // 진행률이 1 미만이면 막대를 꽉 채우지 않는다(반올림으로 완료처럼 보이지 않게).
+                let filled = (((bar_w as f64) * r).round() as usize).min(bar_w.saturating_sub(1));
+                (0..bar_w)
+                    .map(|i| {
+                        if i < filled {
+                            ('█', Style::default().fg(Color::Green))
+                        } else {
+                            ('░', Style::default().fg(Color::DarkGray))
+                        }
+                    })
+                    .collect()
+            }
+            None => {
+                // 전체 개수를 아직 모를 때: 3칸 막대가 오른쪽으로 흐른다.
+                let span = 3usize.min(bar_w);
+                let head = progress
+                    .started
+                    .map(|s| (s.elapsed().as_millis() / 110) as usize % bar_w)
+                    .unwrap_or(0);
+                (0..bar_w)
+                    .map(|i| {
+                        if (head..head + span).contains(&i) {
+                            ('▒', Style::default().fg(Color::Green))
+                        } else {
+                            ('░', Style::default().fg(Color::DarkGray))
+                        }
+                    })
+                    .collect()
+            }
+        };
+        x = put_at(frame, x, y, limit, "[", base);
+        let mut run = String::new();
+        let mut run_style = cells.first().map(|(_, st)| *st).unwrap_or(base);
+        for (ch, st) in cells.iter().chain(std::iter::once(&('\0', base))) {
+            if *ch != '\0' && *st == run_style {
+                run.push(*ch);
+                continue;
+            }
+            x = put_at(frame, x, y, limit, &run, run_style);
+            run.clear();
+            run_style = *st;
+            if *ch != '\0' {
+                run.push(*ch);
+            }
+        }
+        x = put_at(frame, x, y, limit, "] ", base);
+    }
+    put_at(
+        frame,
+        x,
+        y,
+        limit,
+        &count,
+        Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
 }
 
 fn draw_drives(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::DrivesState) {
@@ -4297,6 +4403,8 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
             continue;
         }
         let selected = idx == st.sel;
+        // 짝 고르기 중이면 이 창이 선택 목적지 — 원본(빨강)과 구분되게 노란 커서로 그린다.
+        let pick_cursor = picking && selected;
         let line = if idx < off {
             let row_data = NetRow {
                 name: "..".to_string(),
@@ -4306,7 +4414,7 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
                 size: "<DIR>".to_string(),
                 time: String::new(),
             };
-            net_row_line(app, &row_data, w as usize, selected)
+            net_row_line(app, &row_data, w as usize, selected, pick_cursor)
         } else {
             let e = visible[idx - off];
             let row_data = NetRow {
@@ -4321,7 +4429,7 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
                 },
                 time: net_time(app, e.mtime),
             };
-            net_row_line(app, &row_data, w as usize, selected)
+            net_row_line(app, &row_data, w as usize, selected, pick_cursor)
         };
         frame.render_widget(
             Paragraph::new(line),
@@ -4354,6 +4462,12 @@ pub fn draw_net_pane(app: &mut App, frame: &mut Frame, area: Rect) {
             (format!(" {} : {}", label, text), input_field_style(app))
         }
         None => {
+            // 폴더 비교가 도는 동안에는 상태 줄에 진행 바(확인한 파일 수 / 전체)를 보여 준다.
+            if let Some(job) = app.compare_job.as_ref() {
+                let progress = job.progress.lock().map(|p| p.clone()).unwrap_or_default();
+                draw_compare_progress(app, frame, inner.x, status_y, inner.width, &progress);
+                return;
+            }
             let text = if st.busy {
                 if st.status.is_empty() {
                     " Loading…".to_string()
@@ -4414,7 +4528,14 @@ struct NetRow {
 const NET_SIZE_W: usize = 9;
 
 /// 네트워크 창 항목 한 줄 — 로컬 목록(entry_line)과 같은 배치(이름·크기·시각).
-fn net_row_line(app: &App, row: &NetRow, width: usize, selected: bool) -> Line<'static> {
+/// `pick_cursor` 면 선택 목적지 커서(노란 배경)로 그린다.
+fn net_row_line(
+    app: &App,
+    row: &NetRow,
+    width: usize,
+    selected: bool,
+    pick_cursor: bool,
+) -> Line<'static> {
     let mut fg = if row.is_parent || row.is_dir {
         Style::default()
             .fg(color(app.cfg.theme.dir))
@@ -4452,10 +4573,20 @@ fn net_row_line(app: &App, row: &NetRow, width: usize, selected: bool) -> Line<'
         spans.push(Span::styled(pad_name(&trunc(&name, width), width), fg));
     }
     let style = if selected {
+        let cursor = if pick_cursor {
+            pick_cursor_style()
+        } else {
+            sel_style(app)
+        };
         for s in spans.iter_mut() {
-            *s = Span::styled(s.content.to_string(), sel_style(app));
+            *s = Span::styled(s.content.to_string(), cursor);
         }
-        Style::default().bg(color(app.cfg.theme.sel_bg))
+        let bg = if pick_cursor {
+            PICK_CURSOR_BG
+        } else {
+            color(app.cfg.theme.sel_bg)
+        };
+        Style::default().bg(bg)
     } else {
         Style::default()
     };
@@ -4812,12 +4943,7 @@ fn draw_compare(
     if !st.result.warnings.is_empty() {
         keys.push(("w", "warnings"));
     }
-    if st
-        .result
-        .rows
-        .iter()
-        .any(|r| r.state != crate::ssh::compare::CompareState::Same)
-    {
+    if st.result.rows.iter().any(|r| r.state.is_different()) {
         keys.push(("F3/F4", "next/prev diff"));
     }
     if st.left_root.is_some() && (st.right_local.is_some() || st.upload.is_some()) {
@@ -5529,9 +5655,11 @@ mod c26_ui_tests {
             _ => panic!("비교 창"),
         };
         app.handle_key(key(crossterm::event::KeyCode::F(3)));
-        assert_eq!(sel(&app), 1, "F3 → 첫 차이");
-        app.handle_key(key(crossterm::event::KeyCode::F(3)));
-        assert_eq!(sel(&app), 3, "같은 줄은 건너뛴다");
+        assert_eq!(
+            sel(&app),
+            3,
+            "F3 → 첫 실제 차이(같은 줄·시각만 다른 b_newer 는 건너뛴다)"
+        );
         app.handle_key(key(crossterm::event::KeyCode::F(3)));
         assert_eq!(sel(&app), 5, "원격만 있는 줄도 차이다");
         app.handle_key(key(crossterm::event::KeyCode::F(3)));
@@ -5539,9 +5667,7 @@ mod c26_ui_tests {
         app.handle_key(key(crossterm::event::KeyCode::F(4)));
         assert_eq!(sel(&app), 3, "F4 → 이전 차이");
         app.handle_key(key(crossterm::event::KeyCode::F(4)));
-        assert_eq!(sel(&app), 1);
-        app.handle_key(key(crossterm::event::KeyCode::F(4)));
-        assert_eq!(sel(&app), 1, "처음에서는 그대로");
+        assert_eq!(sel(&app), 3, "처음 차이에서는 그대로");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6383,5 +6509,147 @@ mod c26_ui_tests {
             "차이 화면 내용이 확인창 뒤에 보인다: {text}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 폴더 비교 중 원격 창 하단에 진행 바(확인 파일/전체 파일)와 취소 안내가 보인다.
+    #[test]
+    fn net_pane_shows_compare_progress_bar_with_file_counts() {
+        use crate::ssh::compare::CompareProgress;
+        use crate::ssh::transfer::CompareJob;
+        let dir = std::env::temp_dir().join(format!("ndir_cmpprog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let mut st = net_pane();
+        st.busy = true;
+        st.status = "Comparing…".to_string();
+        app.net = Some(st);
+        app.net_focus = true;
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(CompareProgress {
+            phase: "Scanning remote",
+            done: 120,
+            total: 350,
+            started: None,
+        }));
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.compare_job = Some(CompareJob {
+            rx,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress: progress.clone(),
+        });
+        let rows = draw_to_rows(&mut app, 160, 30);
+        let text = rows.join("\n");
+        assert!(text.contains("Comparing"), "진행 바 제목: {text}");
+        assert!(text.contains("120/350 files"), "확인/전체 파일 수: {text}");
+        assert!(
+            text.contains('█') && text.contains('░'),
+            "채워진/빈 막대: {text}"
+        );
+        assert!(text.contains("Esc: cancel"), "취소 안내: {text}");
+        assert!(
+            !text.contains("Comparing…"),
+            "예전 'Comparing…' 한 줄 상태는 진행 바로 대체된다: {text}"
+        );
+
+        // 전체를 아직 모르면(total 0) 흐르는 막대와 확인한 파일 수만 보여 준다.
+        if let Some(job) = app.compare_job.as_ref() {
+            let mut p = job.progress.lock().unwrap();
+            p.total = 0;
+            p.done = 25;
+        }
+        let rows = draw_to_rows(&mut app, 160, 30);
+        let text = rows.join("\n");
+        assert!(text.contains("25 files"), "확인한 파일 수: {text}");
+        assert!(!text.contains("25/"), "전체를 모르면 분수 없이: {text}");
+        assert!(
+            text.contains('▒') && text.contains('░'),
+            "흐르는(불확정) 막대: {text}"
+        );
+
+        // 원격이 로컬 추정(10)보다 많아지면(12) 100% 로 단정하지 않고 불확정 막대 + `12+ files`.
+        if let Some(job) = app.compare_job.as_ref() {
+            let mut p = job.progress.lock().unwrap();
+            p.phase = "Scanning remote";
+            p.total = 10;
+            p.done = 12;
+        }
+        let rows = draw_to_rows(&mut app, 160, 30);
+        let text = rows.join("\n");
+        assert!(
+            text.contains("12+ files (est. 10)"),
+            "추정치를 넘으면 + 와 추정치 표시: {text}"
+        );
+        assert!(
+            text.contains('▒') && text.contains('░'),
+            "추정치를 넘으면 불확정 막대: {text}"
+        );
+        assert!(
+            !text.contains('█'),
+            "추정치를 넘었는데 100% 채워진 막대로 보이면 안 된다: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 짝 고르기(Pick counterpart) 중 원격 창의 선택 목적지 커서는 노란 배경, 평소 선택은 빨간 배경.
+    #[test]
+    fn net_pane_pick_counterpart_cursor_is_yellow_instead_of_red() {
+        let dir = std::env::temp_dir().join(format!("ndir_pickcursor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let mut st = net_pane();
+        st.sel = 1; // ..(0), docs(1)
+        app.net = Some(st);
+        app.net_focus = true;
+        let docs_cell_bg = |app: &mut App| -> ratatui::style::Color {
+            let (w, h) = (160u16, 30u16);
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
+            let buf = terminal.backend().buffer();
+            for y in 0..h {
+                let row: String = (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                if let Some(x0) = row.find("docs") {
+                    // 제목줄(`Network ... docs`)이 아니라 네트워크 창 목록의 docs 행.
+                    if x0 > (w as usize) / 2
+                        && row.contains("<DIR>")
+                        && !row.contains("Network nas")
+                    {
+                        return buf[(x0 as u16, y)].bg;
+                    }
+                }
+            }
+            panic!("docs row not found");
+        };
+        // 평소 원격 창 선택은 빨간 배경.
+        assert_eq!(docs_cell_bg(&mut app), ratatui::style::Color::Red);
+        // 짝 고르기(왼쪽 원본 → 오른쪽 원격에서 고르기)면 노란 배경.
+        app.compare_pick = Some(crate::remote_ui::ComparePick {
+            want_dir: true,
+            source_name: "proj".to_string(),
+            source_path: "/local/proj".to_string(),
+            from_local: true,
+        });
+        assert_eq!(
+            docs_cell_bg(&mut app),
+            ratatui::style::Color::LightYellow,
+            "선택 목적지 커서는 노란색"
+        );
+        // 테마의 hotkey 색을 검정/빨강으로 바꿔도 고정 노란색 유지(글자 사라짐·원본 혼동 없음).
+        app.cfg.theme.fkey_key = crate::config::ColorName::Black;
+        assert_eq!(
+            docs_cell_bg(&mut app),
+            ratatui::style::Color::LightYellow,
+            "테마와 무관하게 고정 노란색"
+        );
+        app.cfg.theme.fkey_key = crate::config::ColorName::Red;
+        assert_eq!(
+            docs_cell_bg(&mut app),
+            ratatui::style::Color::LightYellow,
+            "테마와 무관하게 고정 노란색(빨강 테마)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -170,8 +170,29 @@ impl App {
         }
         for ev in events {
             self.handle_remote_event(ev);
+            // 비교 중에는 목록 응답·읽기 응답 등이 원격 창 잠금을 풀지 못하게 다시 잠근다.
+            self.hold_compare_lock();
         }
         true
+    }
+
+    /// 비교 작업이 도는 동안 원격 창 입력 잠금을 유지한다 — 응답 처리(`apply_list` 등)가
+    /// `busy` 를 다시 계산해 풀어 버려도 비교가 끝날 때까지는 잠가 둔다.
+    pub(crate) fn hold_compare_lock(&mut self) {
+        if self.compare_job.is_none() {
+            return;
+        }
+        let Some(pane) = self.net.as_mut() else {
+            return;
+        };
+        // 다른 작업(삭제·목록·새로 고침·읽기)이 남아 있지 않을 때만 비교가 잠금을 소유한다.
+        if pane.pending.is_none()
+            && pane.refresh_path.is_none()
+            && pane.read_pending.is_none()
+            && !pane.deleting
+        {
+            pane.busy = true;
+        }
     }
 
     fn handle_remote_event(&mut self, ev: RemoteEvent) {
@@ -1124,6 +1145,9 @@ impl App {
         );
         if let Some(pane) = self.net.as_mut() {
             pane.status = "Comparing…".to_string();
+            // 비교 중에는 원격 창 입력을 잠근다(폴더 변경 등으로 결과가 어긋나지 않게).
+            // 취소·완료·실패 때 cancel_compare_job / poll_compare 가 다시 푼다.
+            pane.busy = true;
         }
         self.compare_ctx = Some(CompareCtx {
             local_root: local_dir.clone(),
@@ -1375,6 +1399,12 @@ impl App {
         match job.rx.try_recv() {
             Ok(Ok(result)) => {
                 self.compare_job = None;
+                // 결과를 버리는 경로에서도 비교가 잠근 원격 창을 먼저 푼다.
+                if let Some(pane) = self.net.as_mut() {
+                    if compare_owns_busy(pane) {
+                        pane.busy = false;
+                    }
+                }
                 // 짝을 고르는 중이거나 이전 비교가 취소됐으면(ctx 없음) 결과를 버린다.
                 if self.compare_pick.is_some() {
                     self.compare_ctx = None;
@@ -1413,13 +1443,40 @@ impl App {
                 self.status = msg;
                 true
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // 메인 상태줄에도 진행 상황(확인한 파일 수 / 전체 파일 수)을 보여 준다.
+                self.refresh_compare_status();
+                false
+            }
             Err(_) => {
                 self.compare_job = None;
                 self.compare_ctx = None;
+                if let Some(pane) = self.net.as_mut() {
+                    if compare_owns_busy(pane) {
+                        pane.busy = false;
+                    }
+                }
                 true
             }
         }
+    }
+
+    /// 비교가 도는 동안 상태줄 문구에 지금까지 확인한 파일 수를 반영한다.
+    fn refresh_compare_status(&mut self) {
+        let Some(ctx) = self.compare_ctx.as_ref() else {
+            return;
+        };
+        let Some(job) = self.compare_job.as_ref() else {
+            return;
+        };
+        let Ok(p) = job.progress.lock() else {
+            return;
+        };
+        let label = p.count_label();
+        drop(p);
+        let local = crate::fsutil::short_path(&ctx.local_root);
+        let remote = ctx.remote_root.clone();
+        self.status = format!("Comparing {local} ↔ {remote}  ({label})…");
     }
 
     /// 폴더 비교 화면에서 커서 줄을 반대쪽으로 복사한다(`→` = 오른쪽, `←` = 왼쪽).

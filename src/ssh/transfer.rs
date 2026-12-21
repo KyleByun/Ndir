@@ -18,7 +18,7 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use super::compare::{CompareResult, UploadFile};
+use super::compare::{CompareProgress, CompareResult, UploadFile};
 use super::connect::{Connection, Credentials, Target};
 use super::{remote_join, remote_name, remote_parent, sftp, SshError};
 use crate::task::{ConflictChoice, TaskHandle, TaskMsg};
@@ -1528,6 +1528,8 @@ pub struct CompareJob {
     pub rx: std::sync::mpsc::Receiver<Result<CompareResult, SshError>>,
     /// Esc 로 비교를 취소할 때 세운다(로컬·원격 순회가 확인한다).
     pub cancel: Arc<AtomicBool>,
+    /// 진행 상황(확인한 파일 수/전체 파일 수) — 워커가 갱신하고 화면이 읽는다.
+    pub progress: Arc<std::sync::Mutex<CompareProgress>>,
 }
 
 /// 로컬·원격 비교를 백그라운드에서 시작한다.
@@ -1540,26 +1542,52 @@ pub fn spawn_compare(
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
+    let progress = Arc::new(std::sync::Mutex::new(CompareProgress {
+        phase: "Scanning local",
+        started: Some(std::time::Instant::now()),
+        ..CompareProgress::default()
+    }));
+    let worker_progress = Arc::clone(&progress);
     std::thread::spawn(move || {
-        let result = run_compare(auth, local_root, remote_root, names, worker_cancel);
+        let result = run_compare(
+            auth,
+            local_root,
+            remote_root,
+            names,
+            worker_cancel,
+            worker_progress,
+        );
         let _ = tx.send(result);
     });
-    CompareJob { rx, cancel }
+    CompareJob {
+        rx,
+        cancel,
+        progress,
+    }
 }
 
-/// 워커 스레드: 연결 → 양쪽 트리 수집 → 분류.
+/// 워커 스레드: 연결 → 양쪽 트리 수집 → 분류. 진행 상황을 `progress` 에 남긴다.
 fn run_compare(
     auth: UploadAuth,
     local_root: PathBuf,
     remote_root: String,
     names: Option<Vec<String>>,
     cancel: Arc<AtomicBool>,
+    progress: Arc<std::sync::Mutex<CompareProgress>>,
 ) -> Result<CompareResult, SshError> {
+    let set_phase = |phase: &'static str, done: u64, total: u64| {
+        if let Ok(mut p) = progress.lock() {
+            p.phase = phase;
+            p.done = done;
+            p.total = total;
+        }
+    };
     // 취소됐으면 빈 결과로 끝난다 — 연결·인증을 새로 시도하지 않는다(UI 는 이미 job 을 버렸다).
     let cancelled = || CompareResult::default();
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled());
     }
+    set_phase("Scanning local", 0, 0);
     let local_cancel = Arc::clone(&cancel);
     let (mut local, mut warnings) = super::compare::walk_local(&local_root, &local_cancel);
     if cancel.load(Ordering::Relaxed) {
@@ -1568,6 +1596,9 @@ fn run_compare(
     if let Some(names) = &names {
         local = super::compare::filter_top_names(local, names);
     }
+    // 전체 파일 수 추정 — 로컬 파일 수를 기준으로 원격 순회 진행을 잰다.
+    let local_files = local.iter().filter(|e| !e.is_dir).count() as u64;
+    set_phase("Connecting", 0, local_files);
     let conn = Connection::open(&auth.target, &auth.cred, auth.timeout_ms)?;
     if cancel.load(Ordering::Relaxed) {
         conn.close();
@@ -1579,7 +1610,20 @@ fn run_compare(
         conn.close();
         return Ok(cancelled());
     }
-    let remote = conn.block_on(super::compare::walk_remote(&session, &remote_root, &cancel));
+    set_phase("Scanning remote", 0, local_files);
+    let remote_progress = Arc::clone(&progress);
+    let mut on_files = |found: u64| {
+        if let Ok(mut p) = remote_progress.lock() {
+            // 실제로 찾은 원격 파일 수만 기록한다. total(로컬 기준 추정)은 건드리지 않는다.
+            p.done = found;
+        }
+    };
+    let remote = conn.block_on(super::compare::walk_remote_with_progress(
+        &session,
+        &remote_root,
+        &cancel,
+        &mut on_files,
+    ));
     conn.close();
     let (mut remote, remote_warnings) = remote?;
     warnings.extend(remote_warnings);
@@ -1588,6 +1632,11 @@ fn run_compare(
         // 고르지 않은 최상위 항목의 경고는 버린다(비교 범위 밖).
         // 단 기준 폴더 자체의 오류(`rel == ""`)는 모든 선택 항목에 영향을 주므로 남긴다.
         warnings.retain(|w| w.in_scope(names));
+    }
+    // 분류 단계 — 원격에서 실제로 찾은 파일 수는 그대로 두고, 전체 추정은 지운다(불확정 막대).
+    if let Ok(mut p) = progress.lock() {
+        p.phase = "Comparing";
+        p.total = 0;
     }
     let mut result = super::compare::compare_trees(&local, &remote);
     result.warnings = warnings;
@@ -1825,7 +1874,15 @@ mod tests {
 
         // 취소 상태 — 연결을 시도하지 않고 빈 결과로 끝난다.
         let cancel = Arc::new(AtomicBool::new(true));
-        let result = run_compare(auth(), local.clone(), "/".to_string(), None, cancel);
+        let progress = Arc::new(std::sync::Mutex::new(CompareProgress::default()));
+        let result = run_compare(
+            auth(),
+            local.clone(),
+            "/".to_string(),
+            None,
+            cancel,
+            Arc::clone(&progress),
+        );
         assert!(
             result.is_ok(),
             "취소된 비교는 연결 오류 없이 끝나야 한다: {:?}",
@@ -1840,6 +1897,7 @@ mod tests {
             "/".to_string(),
             None,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(std::sync::Mutex::new(CompareProgress::default())),
         );
         assert!(result.is_err(), "취소 안 됐으면 연결을 시도한다");
         std::fs::remove_dir_all(&local).ok();
