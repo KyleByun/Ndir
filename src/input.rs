@@ -2043,6 +2043,8 @@ impl App {
                 st.hidden = !st.hidden;
                 st.clamp_compare_sel();
             }
+            // Tab — 왼쪽(로컬)·오른쪽(원격) 칸 사이에 키보드 포커스를 옮긴다.
+            KeyCode::Tab | KeyCode::BackTab => st.focus_right = !st.focus_right,
             // Space — 파일을 표시(선택)한다. 표시한 줄은 같은 파일이어도 복사 화살표가 뜬다.
             KeyCode::Char(' ') => {
                 if let Some(v) = visible.get(sel) {

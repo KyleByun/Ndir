@@ -1768,26 +1768,27 @@ const CMP_SEP_W: usize = 7;
 /// 오른쪽 칸은 왼쪽으로 복사(`←`). `to_right`/`to_left` 가 Some 이면 그 칸에 화살표를
 /// 보여 주고(그 스타일로 칠한다), None 이면 빈칸이다. 세로선은 `bar` 스타일.
 fn compare_separator_spans(
-    bar: Style,
+    left_bar: Style,
     to_right: Option<Style>,
     eq: &'static str,
     eq_style: Style,
     to_left: Option<Style>,
+    right_bar: Style,
 ) -> Vec<Span<'static>> {
-    let cell = |on: Option<Style>, ch: &'static str| -> Span<'static> {
+    let cell = |on: Option<Style>, ch: &'static str, bar: Style| -> Span<'static> {
         match on {
             Some(st) => Span::styled(ch, st),
             None => Span::styled(" ", bar),
         }
     };
     vec![
-        Span::styled("│", bar),
-        cell(to_right, "→"),
-        Span::styled("│", bar),
+        Span::styled("│", left_bar),
+        cell(to_right, "→", left_bar),
+        Span::styled("│", left_bar),
         Span::styled(eq, eq_style),
-        Span::styled("│", bar),
-        cell(to_left, "←"),
-        Span::styled("│", bar),
+        Span::styled("│", right_bar),
+        cell(to_left, "←", right_bar),
+        Span::styled("│", right_bar),
     ]
 }
 
@@ -1933,6 +1934,7 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
             eq,
             eq_style,
             to_left.then(|| arrow_style(right_cursor)),
+            bar_style,
         ));
         let line_y = inner.y + (i - st.top) as u16;
         if to_right {
@@ -2850,6 +2852,8 @@ fn help_lines() -> Vec<String> {
         "  Enter on a file opens the file compare, Esc returns to the folder compare (F3/F4 next/prev diff)"
             .to_string(),
         "  Folder compare: Space selects a file (even an identical one) so its copy arrows appear; ←/→ confirms over the compare"
+            .to_string(),
+        "  Folder compare focus: Tab moves the keyboard focus between sides — focused cursor bar is bright, the other dark red"
             .to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
@@ -4624,6 +4628,20 @@ enum CompareSide {
     Remote,
 }
 
+/// 폴더 비교에서 포커스가 없는 쪽의 커서 막대 배경 — 어두운 빨강(포커스 쪽은 현재 선택 색).
+const CMP_CURSOR_DIM_BG: Color = Color::Indexed(52);
+
+/// 폴더 비교 커서 막대 스타일 — 포커스가 있는 쪽은 현재 선택 색(밝게), 없는 쪽은 어두운 빨강.
+fn compare_cursor_style(app: &App, focused: bool) -> Style {
+    if focused {
+        sel_style(app)
+    } else {
+        Style::default()
+            .bg(CMP_CURSOR_DIM_BG)
+            .fg(Color::Indexed(250))
+    }
+}
+
 /// 폴더 비교 한쪽 칸의 색 — 날짜가 더 나중인(변경된) 쪽은 붉게, 한쪽에만 새로 생긴 쪽은 푸르게.
 ///
 /// 파일: 같은 항목은 흐린 회색, 종류(파일↔폴더)가 다른 항목은 자홍(`!`), 크기만 다른 항목은
@@ -4802,9 +4820,10 @@ fn fit_path_tail(path: &str, w: usize) -> String {
 /// 폴더 비교 목록의 머리줄 — 한쪽 칸의 이름(`label`)·크기·시각 열 이름.
 ///
 /// `label` 이 폴더 경로면 끝(폴더 이름)을 남기고 앞을 줄여 칸 폭에 맞춘다.
-fn compare_side_header(width: usize, label: &str) -> Vec<Span<'static>> {
+fn compare_side_header(width: usize, label: &str, focused: bool) -> Vec<Span<'static>> {
+    // 포커스가 있는 쪽의 머리줄은 밝게(흰색), 없는 쪽은 회색.
     let style = Style::default()
-        .fg(Color::Gray)
+        .fg(if focused { Color::White } else { Color::Gray })
         .add_modifier(Modifier::BOLD);
     let cols = compare_cols(width);
     let name_area = CMP_MARK_W + cols.name_w;
@@ -4843,6 +4862,7 @@ fn compare_side_line(
     side: CompareSide,
     width: usize,
     selected: bool,
+    focused: bool,
     info: CompareTreeInfo,
 ) -> Vec<Span<'static>> {
     let CompareTreeInfo {
@@ -4861,7 +4881,8 @@ fn compare_side_line(
     };
     let color = folder_compare_color(row, side, folder_changes);
     let style = if selected {
-        sel_style(app)
+        // 커서 막대 — 포커스가 있는 쪽은 밝게(현재 선택 색), 없는 쪽은 어두운 빨강.
+        compare_cursor_style(app, focused)
     } else if marked {
         // 표시(선택)한 항목 — 메인 목록과 같이 표시 색과 `*`.
         Style::default()
@@ -4950,6 +4971,7 @@ fn draw_compare(
         keys.push(("Space", "select"));
         keys.push(("→/←", "copy"));
     }
+    keys.push(("Tab", "side"));
     keys.push(("Esc", if st.choose_scope { "back" } else { "close" }));
     frame.render_widget(frame_block(app, &popup_title(&st.title, &keys)), rect);
     let inner = inner_of(rect);
@@ -4974,15 +4996,17 @@ fn draw_compare(
         _ => ("LOCAL".to_string(), "REMOTE".to_string()),
     };
     let sep_style = Style::default().fg(Color::DarkGray);
-    let mut header = compare_side_header(left_w, &left_label);
+    let focus_right = st.focus_right;
+    let mut header = compare_side_header(left_w, &left_label, !focus_right);
     header.extend(compare_separator_spans(
         sep_style,
         Some(sep_style),
         " ",
         sep_style,
         Some(sep_style),
+        sep_style,
     ));
-    header.extend(compare_side_header(right_w, &right_label));
+    header.extend(compare_side_header(right_w, &right_label, focus_right));
     frame.render_widget(
         Paragraph::new(Line::from(header)).style(popup_style(app)),
         Rect::new(inner.x, inner.y, inner.width, 1),
@@ -5009,41 +5033,57 @@ fn draw_compare(
             folder_changes,
             marked,
         };
-        let mut spans = compare_side_line(app, row, CompareSide::Local, left_w, selected, info);
+        let mut spans = compare_side_line(
+            app,
+            row,
+            CompareSide::Local,
+            left_w,
+            selected,
+            !focus_right,
+            info,
+        );
         // 가운데 띠 — `→`(오른쪽으로 복사) `=`/`≠`(같은지 다른지) `←`(왼쪽으로 복사).
         // 화살표는 바뀐 줄이거나(다름) 스페이스로 표시한 줄(같아도 복사 가능)에만 뜬다.
         // 가운데 `≠`·화살표는 실제로 다른 항목(한쪽만·크기·종류)에만 — 시각만 다른 Newer 는
         // 붉은색으로만 알리고 화살표를 띄우지 않는다(같으면 Space 로 표시해야 복사 가능).
         let differs = row.state.is_different() || folder_changes;
         let show_arrows = differs || marked;
-        let bar_style = if selected {
-            sel_style(app)
+        // 가운데 띠도 각 쪽의 커서 막대 색을 이어 받는다 — 왼쪽 절반은 왼쪽 칸 포커스,
+        // 오른쪽 절반은 오른쪽 칸 포커스(포커스 쪽 밝게, 아닌 쪽 어두운 빨강).
+        let left_bar = if selected {
+            compare_cursor_style(app, !focus_right)
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        let arrow_style = if selected {
-            Style::default()
-                .fg(Color::White)
-                .bg(color(app.cfg.theme.sel_bg))
+        let right_bar = if selected {
+            compare_cursor_style(app, focus_right)
         } else {
-            Style::default().fg(Color::LightGreen)
+            Style::default().fg(Color::DarkGray)
+        };
+        let arrow_style = |focused: bool| -> Style {
+            if selected {
+                compare_cursor_style(app, focused)
+            } else {
+                Style::default().fg(Color::LightGreen)
+            }
         };
         let to_right = show_arrows && row.local.is_some();
         let to_left = show_arrows && row.remote.is_some();
         let eq = if differs { "≠" } else { "=" };
         let eq_style = if selected {
-            bar_style
+            sel_style(app)
         } else if differs {
             Style::default().fg(Color::Yellow)
         } else {
             Style::default().fg(Color::DarkGray)
         };
         spans.extend(compare_separator_spans(
-            bar_style,
-            to_right.then_some(arrow_style),
+            left_bar,
+            to_right.then(|| arrow_style(!focus_right)),
             eq,
             eq_style,
-            to_left.then_some(arrow_style),
+            to_left.then(|| arrow_style(focus_right)),
+            right_bar,
         ));
         let line_y = inner.y + 1 + (i - off) as u16;
         if to_right {
@@ -5070,6 +5110,7 @@ fn draw_compare(
             CompareSide::Remote,
             right_w,
             selected,
+            focus_right,
             info,
         ));
         lines.push(Line::from(spans));
@@ -5094,7 +5135,7 @@ fn draw_compare(
         );
     }
     let foot = format!(
-        " {} changed, {} same, {} remote only   row {}/{}   Space select  →/← copy (click/key)  Alt+→/← folder  . hidden  Enter compare  Esc close ",
+        " {} changed, {} same, {} remote only   row {}/{}   Tab focus side  Space select  →/← copy  Alt+→/← folder  . hidden  Enter compare  Esc close ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,
@@ -6650,6 +6691,135 @@ mod c26_ui_tests {
             ratatui::style::Color::LightYellow,
             "테마와 무관하게 고정 노란색(빨강 테마)"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 폴더 비교 — 키보드 포커스가 있는 쪽은 커서 막대가 밝게(현재 선택 색)이고 머리줄도 흰색,
+    /// 포커스가 없는 쪽은 커서 막대를 어두운 빨강으로 그린다. Tab 으로 좌우 포커스를 바꾼다.
+    #[test]
+    fn folder_compare_focus_brightens_one_side_and_dims_the_other_to_dark_red() {
+        use ratatui::style::Color as C;
+        let dir = std::env::temp_dir().join(format!("ndir_cmpfocus_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.refresh();
+        let entry = |rel: &str| TreeEntry {
+            rel: rel.to_string(),
+            size: 4,
+            mtime: Some(100),
+            is_dir: false,
+        };
+        let result = CompareResult {
+            rows: vec![
+                CompareRow {
+                    rel: "a.txt".to_string(),
+                    state: CS::Same,
+                    local: Some(entry("a.txt")),
+                    remote: Some(entry("a.txt")),
+                },
+                CompareRow {
+                    rel: "b.txt".to_string(),
+                    state: CS::Same,
+                    local: Some(entry("b.txt")),
+                    remote: Some(entry("b.txt")),
+                },
+            ],
+            same: 2,
+            ..Default::default()
+        };
+        app.modal = Modal::Compare(crate::remote_ui::CompareState::new(result, "Compare"));
+        let bright = crate::ui::color(app.cfg.theme.sel_bg);
+        let dim = C::Indexed(52);
+
+        // 선택 줄의 한쪽 칸 이름 글자 셀의 배경/글자색 — nth(0=왼쪽, 1=오른쪽).
+        let render = |app: &mut App| -> (Vec<String>, ratatui::buffer::Buffer) {
+            let rows = draw_to_rows(app, 120, 24);
+            let backend = TestBackend::new(120, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            (rows, buf)
+        };
+        let cell_of =
+            |rows: &[String], buf: &ratatui::buffer::Buffer, needle: &str, nth: usize| -> (C, C) {
+                let y = rows
+                    .iter()
+                    .position(|r| r.contains(needle))
+                    .unwrap_or_else(|| panic!("{needle} 줄이 없다: {rows:?}"))
+                    as u16;
+                let chars: Vec<(u16, char)> = (0..120u16)
+                    .filter_map(|x| buf[(x, y)].symbol().chars().next().map(|c| (x, c)))
+                    .collect();
+                let hay: String = chars.iter().map(|(_, c)| *c).collect();
+                let byte = hay
+                    .match_indices(needle)
+                    .nth(nth)
+                    .unwrap_or_else(|| panic!("{needle}#{nth} 없음: {hay}"))
+                    .0;
+                let cidx = hay[..byte].chars().count();
+                let cell = &buf[(chars[cidx].0, y)];
+                (cell.fg, cell.bg)
+            };
+        let header_fg = |rows: &[String], buf: &ratatui::buffer::Buffer, label: &str| -> C {
+            let (fg, _) = cell_of(rows, buf, label, 0);
+            fg
+        };
+
+        // 기본 포커스는 왼쪽 — 왼쪽 커서 막대는 현재 선택 색(밝게), 오른쪽은 어두운 빨강.
+        let (rows, buf) = render(&mut app);
+        let (_, left_bg) = cell_of(&rows, &buf, "a.txt", 0);
+        let (_, right_bg) = cell_of(&rows, &buf, "a.txt", 1);
+        assert_eq!(left_bg, bright, "포커스가 있는 왼쪽은 밝은 현재 선택 색");
+        assert_eq!(right_bg, dim, "포커스가 없는 오른쪽은 어두운 빨강");
+        assert_eq!(
+            header_fg(&rows, &buf, "LOCAL"),
+            C::White,
+            "포커스 쪽 머리줄은 밝게"
+        );
+        assert_eq!(
+            header_fg(&rows, &buf, "REMOTE"),
+            C::Gray,
+            "포커스 없는 쪽 머리줄은 회색"
+        );
+
+        // Tab — 오른쪽으로 포커스가 옮겨가면 반대가 된다.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.modal {
+            Modal::Compare(st) => assert!(st.focus_right, "Tab → 오른쪽 포커스"),
+            _ => panic!("비교 창이어야 한다"),
+        }
+        let (rows, buf) = render(&mut app);
+        let (_, left_bg) = cell_of(&rows, &buf, "a.txt", 0);
+        let (_, right_bg) = cell_of(&rows, &buf, "a.txt", 1);
+        assert_eq!(left_bg, dim, "포커스가 없는 왼쪽은 어두운 빨강");
+        assert_eq!(right_bg, bright, "포커스가 있는 오른쪽은 밝은 현재 선택 색");
+        assert_eq!(header_fg(&rows, &buf, "LOCAL"), C::Gray, "왼쪽 머리줄 회색");
+        assert_eq!(
+            header_fg(&rows, &buf, "REMOTE"),
+            C::White,
+            "오른쪽 머리줄 밝게"
+        );
+
+        // Tab 한 번 더 — 다시 왼쪽 포커스.
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        match &app.modal {
+            Modal::Compare(st) => assert!(!st.focus_right, "다시 왼쪽 포커스"),
+            _ => panic!("비교 창이어야 한다"),
+        }
+        // 포커스는 화면 상태로 보관된다(다시 비교해도 유지).
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Tab,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        if let Modal::Compare(st) = &app.modal {
+            assert!(st.ui_state().focus_right, "ui_state 에 포커스 포함");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

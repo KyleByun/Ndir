@@ -1757,6 +1757,9 @@ pub struct CompareState {
     pub page: usize,
     /// 스페이스로 표시(선택)한 항목의 rel — 같은 파일도 복사할 수 있게 화살표를 띄운다.
     pub marked: HashSet<String>,
+    /// 키보드 포커스가 오른쪽(원격) 칸에 있는지 — 기본은 왼쪽(로컬). Tab 으로 뒤집는다.
+    /// 포커스가 있는 쪽은 선택 막대가 밝게(현재 선택 색), 없는 쪽은 어두운 빨강으로 그린다.
+    pub focus_right: bool,
 }
 
 impl CompareState {
@@ -1775,6 +1778,7 @@ impl CompareState {
             top: 0,
             page: 10,
             marked: HashSet::new(),
+            focus_right: false,
         }
     }
 
@@ -1886,6 +1890,7 @@ impl CompareState {
             sel: self.sel,
             top: self.top,
             marked: self.marked.clone(),
+            focus_right: self.focus_right,
         }
     }
 
@@ -1896,6 +1901,7 @@ impl CompareState {
         self.sel = ui.sel;
         self.top = ui.top;
         self.marked = ui.marked.clone();
+        self.focus_right = ui.focus_right;
         self.clamp_compare_sel();
     }
 
@@ -1918,6 +1924,7 @@ pub struct CompareUiState {
     pub sel: usize,
     pub top: usize,
     pub marked: HashSet<String>,
+    pub focus_right: bool,
 }
 
 /// 폴더 비교 화면에 보이는 한 줄 — 폴더를 접고 펼친 결과.

@@ -918,3 +918,19 @@ Alt-N 이 모달 연속(서버 선택 → 원격 폴더 고르기)으로 화면�
   `right_click_on_save_confirm_answers_no_and_keeps_the_edited_diff_flow`,
   `folder_compare_arrow_copies_a_file_both_directions_after_confirm`(← 목적지 확인),
   `compare_copy_arrows_are_clickable_with_the_mouse`(← 클릭 목적지), 폴더 비교 렌더 테스트 갱신.
+
+## 50. 폴더 비교 좌우 포커스 — 포커스 쪽 밝게, 반대쪽 커서는 어두운 빨강 (2026-12-21)
+
+- `CompareState.focus_right: bool`(기본 false = 왼쪽/로컬 포커스) 추가, `CompareUiState.focus_right`
+  로 다시 비교해도 유지(`ui_state`/`apply_ui_state`). `input::key_compare` 의 `Tab`/`BackTab` 이
+  좌우 포커스를 뒤집는다.
+- `ui_dialogs::compare_cursor_style(app, focused)` — 포커스 쪽은 `sel_style(app)`(현재 선택 색,
+  밝게), 포커스 없는 쪽은 `CMP_CURSOR_DIM_BG = Color::Indexed(52)`(어두운 빨강) + 회색 글자.
+- `compare_side_line` 에 `focused` 인자 추가: 선택 줄 스타일을 `compare_cursor_style(app, focused)`
+  로. `compare_side_header` 도 `focused` 인자 — 포커스 쪽 머리줄 흰색, 반대쪽 회색.
+- `compare_separator_spans` 가 왼쪽/오른쪽 세로선·화살표 스타일을 따로 받는다: 가운데 띠의 왼쪽
+  절반(`│ → │`)은 왼쪽 칸 커서 스타일, 오른쪽 절반(`│ ← │`)은 오른쪽 칸 커서 스타일, 가운데
+  `=`/`≠` 는 선택 줄에서 밝은 선택 색. 파일 비교 호출은 양쪽 같은 `bar_style`(변경 없음).
+- 제목 키 안내에 `Tab: side`, 하단 줄에 `Tab focus side`.
+- 테스트: `folder_compare_focus_brightens_one_side_and_dims_the_other_to_dark_red`(기본 왼쪽
+  밝음/오른쪽 Indexed(52), Tab 뒤 반대, 머리줄 White/Gray, `ui_state().focus_right`).

@@ -568,7 +568,10 @@ Register a server once, then copy files or folders to it over SFTP.
   window** (the compare stays visible behind it — it is not closed while you answer) and
   is applied right away — local folders are copied directly, a remote folder is uploaded
   or downloaded, and the compare is re-run afterwards with the fold state, marks and
-  selection kept. The list moves the cursor inside the
+  selection kept. One side holds the keyboard focus (the left/local side at first;
+  **`Tab`** moves it to the other side): the focused side's cursor bar is drawn **bright**
+  in the current selection colour and its header is white, while the unfocused side's
+  cursor bar is drawn in **dark red** and its header grey. The list moves the cursor inside the
   visible page without scrolling and only scrolls once the cursor leaves it (down at the
   bottom, up at the top). When both folders are local, the header row shows the two full
   folder paths instead of `LOCAL` / `REMOTE`. For a folder compare `c` uploads the changed files and `a`
@@ -1192,7 +1195,10 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   (`Alt+Right`/`Alt+Left` 는 폴더 줄과 그 아래 전체도 복사). 복사는 먼저 `Copy → <항목> to
   <대상>?` 확인(예/아니오)을 **폴더 비교 창 위에 뜨는 확인창**으로 묻고(비교창은 그대로 보임)
   그때 바로 합니다 — 로컬 폴더끼리는 바로 복사하고, 원격은 올리기/내려받기로 전송한 뒤
-  접기·표시·선택을 유지한 채 비교를 다시 돌립니다.
+  접기·표시·선택을 유지한 채 비교를 다시 돌립니다. 좌우 중 한 쪽이 키보드 포커스를 가지며
+  (처음은 왼쪽/로컬, **`Tab`** 으로 반대쪽으로 옮김), 포커스가 있는 쪽은 커서 막대를 **현재
+  선택 색으로 밝게** 그리고 머리줄도 흰색, 포커스가 없는 쪽은 커서 막대를 **어두운 빨강**으로
+  그리고 머리줄은 회색으로 그립니다.
   목록은 커서가 보이는 화면 안에서는 커서만 움직이고(스크롤하지 않음) 화면 밖으로 나갈 때만
   따라 내려가거나(맨 아래) 올라갑니다(맨 위). 두 폴더가 모두 로컬이면 머리줄에 `LOCAL`/`REMOTE`
   대신 두 폴더의 전체 경로를 보여 줍니다. 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
