@@ -331,6 +331,9 @@ pub struct Hits {
     /// 창 영역 뷰어의 본문 높이(마지막으로 그린 값) — 로컬/서버 창 각각.
     pub view_h_local: u16,
     pub view_h_net: u16,
+    /// 창 영역 뷰어를 마지막으로 그린 자리 — 휠을 어느 뷰어가 받을지 정한다.
+    pub view_local: Rect,
+    pub view_net: Rect,
     /// 파일 비교(차이 화면)의 본문 높이(마지막으로 그린 값) — F3/F4 이동에 쓴다.
     pub diff_h: u16,
     /// 네트워크 창 목록의 한 열 행 수(마지막으로 그린 값) — Left/Right·PageUp/Down 이동에 쓴다.
@@ -2131,10 +2134,14 @@ mod tests {
             lines: vec!["hit".to_string(), "x".to_string(), "hit".to_string()],
             top: 0,
             hscroll: 0,
+            shift: None,
+            width: 0,
+            height: 0,
             query: String::new(),
             hits: Vec::new(),
             cur: 0,
             hex: false,
+            md: None,
         };
         st.set_query("hit");
         app.modal = Modal::View(st);

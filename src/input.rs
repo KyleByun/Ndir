@@ -2589,6 +2589,9 @@ impl App {
         if self.task.is_some() {
             return;
         }
+        if self.wheel_view(ev) {
+            return;
+        }
         if !matches!(self.modal, Modal::None) {
             if ev.kind == MouseEventKind::Down(MouseButton::Right) {
                 self.cancel_modal();
@@ -2619,8 +2622,8 @@ impl App {
             return;
         }
         match ev.kind {
-            MouseEventKind::ScrollDown => self.move_sel(3),
-            MouseEventKind::ScrollUp => self.move_sel(-3),
+            MouseEventKind::ScrollDown => self.move_sel(WHEEL_LINES),
+            MouseEventKind::ScrollUp => self.move_sel(-WHEEL_LINES),
             MouseEventKind::Down(MouseButton::Right) => {
                 self.marked.clear();
                 self.filter = None;
@@ -2631,6 +2634,40 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// 휠이면 뷰어를 스크롤한다. 뷰어가 처리했으면 true. 2026-12-22
+    /// 창 영역 뷰어는 포커스와 상관없이 마우스가 올라간 쪽이 움직인다.
+    fn wheel_view(&mut self, ev: MouseEvent) -> bool {
+        let delta = match ev.kind {
+            MouseEventKind::ScrollDown => WHEEL_LINES,
+            MouseEventKind::ScrollUp => -WHEEL_LINES,
+            _ => return false,
+        };
+        if let Modal::View(st) = &mut self.modal {
+            st.scroll(delta, self.hits.list_height.max(1) as usize);
+            return true;
+        }
+        if !matches!(self.modal, Modal::None) {
+            return false;
+        }
+        let Some(net) = self.net.as_mut() else {
+            return false;
+        };
+        if let Some(st) = net.view.as_mut() {
+            if contains(self.hits.view_net, ev.column, ev.row) {
+                st.scroll(delta, self.hits.view_h_net.max(1) as usize);
+                return true;
+            }
+        }
+        if let Some(st) = self.local_view.as_mut() {
+            if contains(self.hits.view_local, ev.column, ev.row) {
+                st.scroll(delta, self.hits.view_h_local.max(1) as usize);
+            }
+            // 로컬 목록은 뷰어에 가려져 있으므로 다른 곳의 휠로도 움직이지 않는다.
+            return true;
+        }
+        false
     }
 
     /// 비교 화면 가운데 복사 화살표 클릭 — 그 줄로 커서를 옮기고 복사한다.
@@ -2788,6 +2825,9 @@ impl App {
     }
 }
 
+/// 휠 한 칸에 움직이는 줄 수(목록과 뷰어 공통).
+const WHEEL_LINES: i32 = 3;
+
 fn contains(rect: ratatui::layout::Rect, x: u16, y: u16) -> bool {
     x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
@@ -2941,8 +2981,13 @@ fn view_key_action(st: &mut ViewState, key: KeyEvent, h: usize) -> ViewKeyResult
             if st.find(forward, h) {
                 ViewKeyResult::Stay
             } else {
-                ViewKeyResult::Notice(format!("Not found: {}", st.query))
+                ViewKeyResult::Notice(st.not_found())
             }
+        }
+        // F2: 마크다운의 정리 화면과 원문을 오간다.
+        KeyCode::F(2) => {
+            st.toggle_markdown(h);
+            ViewKeyResult::Stay
         }
         KeyCode::Up => {
             st.scroll(-1, h);

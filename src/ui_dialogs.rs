@@ -251,8 +251,8 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_conflict(app, frame, area, &st);
             app.modal = Modal::Conflict(st);
         }
-        Modal::View(st) => {
-            draw_view(app, frame, area, &st);
+        Modal::View(mut st) => {
+            draw_view(app, frame, area, &mut st);
             app.modal = Modal::View(st);
         }
         Modal::Zip(st) => {
@@ -859,7 +859,7 @@ fn draw_conflict(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::Conf
     frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
 }
 
-pub fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::ViewState) {
+pub fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::viewer::ViewState) {
     clear_padded(frame, app, area);
     frame.render_widget(
         frame_block(
@@ -877,7 +877,18 @@ pub fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::V
         area.width.saturating_sub(2),
         area.height.saturating_sub(3),
     );
-    let gutter_w = line_number_width(st.lines.len()).min(inner.width);
+    st.fit_markdown(
+        inner.width.saturating_sub(2) as usize,
+        inner.height as usize,
+    );
+    // 정리한 마크다운은 원문 줄과 맞지 않으므로 라인번호 대신 한 칸 여백만 둔다.
+    let formatted = st.is_formatted();
+    let gutter_w = if formatted {
+        1
+    } else {
+        line_number_width(st.lines.len())
+    }
+    .min(inner.width);
     let gutter = Rect::new(inner.x, inner.y, gutter_w, inner.height);
     let text_area = Rect::new(
         inner.x + gutter_w,
@@ -885,7 +896,11 @@ pub fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::V
         inner.width.saturating_sub(gutter_w),
         inner.height,
     );
-    draw_line_numbers(frame, gutter, st.top, st.lines.len());
+    st.width = text_area.width as usize;
+    st.height = text_area.height as usize;
+    if !formatted {
+        draw_line_numbers(frame, gutter, st.top, st.lines.len());
+    }
     let lines: Vec<Line> = (0..text_area.height as usize)
         .filter_map(|i| {
             let line_no = st.top + i;
@@ -905,15 +920,24 @@ pub fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::V
     } else {
         ""
     };
+    let md_hint = match (&st.md, formatted) {
+        (None, _) => "",
+        (Some(_), true) => "  F2 source",
+        (Some(_), false) => "  F2 formatted",
+    };
     let footer = if st.query.is_empty() {
-        format!("{position}  Ctrl-F search  Up/Down PgUp/PgDn  Left/Right  Esc close{hint}")
+        format!(
+            "{position}{md_hint}  Ctrl-F search  Up/Down PgUp/PgDn  Left/Right  Esc close{hint}"
+        )
     } else {
+        // 긴 검색어가 결과 번호를 밀어내지 않게 줄여 보인다.
+        let query = trunc(&st.query, (area.width as usize / 3).max(8));
         let found = if st.hits.is_empty() {
-            format!("  /{}/  no match", st.query)
+            format!("  /{query}/  no match")
         } else {
-            format!("  /{}/  {} of {}", st.query, st.cur + 1, st.hits.len())
+            format!("  /{query}/  {} of {}", st.cur + 1, st.hits.len())
         };
-        format!("{position}{found}  F3 next  F4 prev  Ctrl-F find{hint}")
+        format!("{position}{found}  F3 next  F4 prev  Ctrl-F find{md_hint}{hint}")
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
@@ -931,7 +955,7 @@ pub fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &crate::viewer::V
 }
 
 /// 라인번호 바의 폭: 자리수 + 양쪽 여백 한 칸.
-fn line_number_width(total: usize) -> u16 {
+pub fn line_number_width(total: usize) -> u16 {
     let digits = total.max(1).to_string().chars().count().max(3);
     (digits + 2) as u16
 }
@@ -972,43 +996,39 @@ fn styled_view_line(
         .bg(color(app.cfg.theme.sel_bg))
         .fg(Color::White)
         .add_modifier(Modifier::BOLD);
-    let chars: Vec<char> = st.lines[line_no].chars().skip(st.hscroll).collect();
-    let total = chars.len().min(width);
-    let text_of = |a: usize, b: usize| -> String {
-        chars[a.min(chars.len())..b.min(chars.len())]
-            .iter()
-            .collect()
-    };
+    let offset = st.offset_of(line_no);
+    // 정리한 마크다운이면 글자마다 자기 스타일이 있고, 검색 결과 색은 그 위에 덮는다.
+    let runs = st.line_runs(line_no);
+    let mut cells: Vec<(char, Style)> = st.lines[line_no]
+        .chars()
+        .zip(
+            runs.iter()
+                .flat_map(|(n, style)| std::iter::repeat_n(*style, *n))
+                .chain(std::iter::repeat(base)),
+        )
+        .skip(offset)
+        .take(width)
+        .collect();
     let first = st.hits.partition_point(|h| h.line < line_no);
     let end = st.hits.partition_point(|h| h.line <= line_no);
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut pos = 0usize;
     for (k, hit) in st.hits[first..end].iter().enumerate() {
-        let start = hit.start.saturating_sub(st.hscroll);
-        if start >= total {
-            break;
+        let start = hit.start.saturating_sub(offset).min(cells.len());
+        let stop = (hit.start + hit.len)
+            .saturating_sub(offset)
+            .min(cells.len());
+        let style = if first + k == st.cur {
+            current_style
+        } else {
+            hit_style
+        };
+        for cell in &mut cells[start..stop] {
+            cell.1 = style;
         }
-        let start = start.max(pos);
-        let stop = (hit.start + hit.len).saturating_sub(st.hscroll).min(total);
-        if start > pos {
-            spans.push(Span::styled(text_of(pos, start), base));
-        }
-        if stop > start {
-            let style = if first + k == st.cur {
-                current_style
-            } else {
-                hit_style
-            };
-            spans.push(Span::styled(text_of(start, stop), style));
-        }
-        pos = stop.max(pos);
     }
-    if pos < total {
-        spans.push(Span::styled(text_of(pos, total), base));
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), base));
-    }
+    let spans: Vec<Span<'static>> = cells
+        .chunk_by(|a, b| a.1 == b.1)
+        .map(|part| Span::styled(part.iter().map(|c| c.0).collect::<String>(), part[0].1))
+        .collect();
     Line::from(spans)
 }
 
@@ -2870,9 +2890,12 @@ fn help_lines() -> Vec<String> {
         "[Viewer]".to_string(),
         "  F2 / Ctrl-V  Open the built-in viewer (F2 is fixed)".to_string(),
         "  Text files show line numbers; binary files open as a hex dump".to_string(),
+        "  Markdown (.md) opens formatted: F2 switches between formatted and source".to_string(),
         "  Ctrl-F search (centered box): F3 next match, F4 or Shift-F3 previous".to_string(),
         "  Ubuntu's default terminal cannot send Shift-F3, so use F4 there".to_string(),
-        "  Up/Down PgUp/PgDn scroll, Left/Right columns, Esc close".to_string(),
+        "  Up/Down PgUp/PgDn or mouse wheel scroll, Left/Right columns, Esc close"
+            .to_string(),
+        "  Home goes to the start and undoes any sideways scroll".to_string(),
         String::new(),
         "[Find files]".to_string(),
         "  Ctrl-F opens the find box: name pattern + optional text search".to_string(),
@@ -5307,6 +5330,574 @@ mod pane_viewer_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod markdown_viewer_tests {
+    use crate::app::{App, Modal};
+    use crate::config::Config;
+    use crate::viewer::ViewState;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Modifier;
+    use ratatui::Terminal;
+
+    /// `.md` 는 정리해서 그리고, 검색 색은 스타일 위에 덮으며, F2 로 원문을 본다. 2026-12-22
+    #[test]
+    fn markdown_is_drawn_formatted_and_f2_shows_the_source() {
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        let mut view = ViewState::from_bytes("a.md", "**bold** word\n".as_bytes());
+        view.set_query("word");
+        app.modal = Modal::View(view);
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut row = |app: &mut App| {
+            terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let y = (0..20)
+                .find(|y| {
+                    (0..100)
+                        .any(|x| buf[(x, *y)].symbol() == "b" && buf[(x + 1, *y)].symbol() == "o")
+                })
+                .unwrap();
+            (0..100).map(|x| buf[(x, y)].clone()).collect::<Vec<_>>()
+        };
+        let text = |cells: &[ratatui::buffer::Cell]| -> String {
+            cells.iter().map(|c| c.symbol()).collect()
+        };
+        let cells = row(&mut app);
+        assert!(text(&cells).contains(" bold word "), "{}", text(&cells));
+        let b = cells.iter().position(|c| c.symbol() == "b").unwrap();
+        assert!(cells[b].modifier.contains(Modifier::BOLD));
+        assert_ne!(
+            cells[b].bg,
+            cells[b + 5].bg,
+            "현재 검색 결과는 바탕색이 다르다"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        let cells = row(&mut app);
+        assert!(text(&cells).contains("1 **bold** word"), "{}", text(&cells));
+    }
+}
+
+#[cfg(test)]
+mod markdown_pane_tests {
+    use crate::app::App;
+    use crate::config::Config;
+    use crate::viewer::ViewState;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// 서버 창 뷰어는 그 창의 폭에 맞춰 줄을 바꾸고, F2 로 원문을 본다. 2026-12-22
+    #[test]
+    fn markdown_wraps_to_the_remote_pane_and_f2_toggles_it() {
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        let mut st =
+            crate::remote_ui::RemotePaneState::new("nas", "/data", "/data", &["/".to_string()]);
+        let text = format!("{}**last**", "word ".repeat(40));
+        st.view = Some(ViewState::from_bytes("x.md", text.as_bytes()));
+        app.net = Some(st);
+        app.net_focus = true;
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        terminal.draw(|f| crate::ui::draw(&mut app, f)).unwrap();
+        let view = |app: &App| {
+            app.net
+                .as_ref()
+                .unwrap()
+                .view
+                .as_ref()
+                .unwrap()
+                .lines
+                .clone()
+        };
+        let lines = view(&app);
+        assert!(
+            lines.len() >= 3 && lines.iter().all(|l| l.len() < 80),
+            "{lines:?}"
+        );
+        assert!(lines.last().unwrap().ends_with("last"));
+        app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert_eq!(view(&app), [text]);
+    }
+}
+
+#[cfg(test)]
+mod markdown_place_tests {
+    use crate::app::{App, Modal};
+    use crate::config::Config;
+    use crate::viewer::ViewState;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// 84x15 화면에 그려 글자를 모은다(두 칸 글자 뒤의 빈칸은 뺀다). 2026-12-22
+    fn screen(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(84, 15)).unwrap();
+        terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..15 {
+            let mut x = 0;
+            while x < 84 {
+                let s = buf[(x, y)].symbol();
+                out.push_str(s);
+                x += unicode_width::UnicodeWidthStr::width(s).max(1) as u16;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// 어디를 보다가 원문으로 바꿔도 맨 윗줄의 낱말이 화면에 남는다. 2026-12-22
+    #[test]
+    fn switching_to_source_keeps_the_text_on_screen() {
+        let plain: String = (0..400).map(|n| format!("word{n:04} ")).collect();
+        let marked: String = (0..300)
+            .map(|n| format!("**word{n:04}** 한글 표시 폭 `c` [l](u) "))
+            .collect();
+        let lines: String = (0..60)
+            .map(|k| {
+                let words: String = (0..14).map(|n| format!("word{:04} ", k * 14 + n)).collect();
+                format!("{words}\n")
+            })
+            .collect();
+        let docs = [
+            plain.clone(),
+            marked.clone(),
+            lines,
+            format!("- {marked}"),
+            format!("> - [ ] {marked}"),
+            format!("# {plain}"),
+            format!("|a|b|\n|-|-|\n|x|{marked}|"),
+        ];
+        for doc in docs {
+            for scroll in [0, 1, 7, 20, i32::MAX / 2] {
+                let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+                app.modal = Modal::View(ViewState::from_bytes("a.md", doc.as_bytes()));
+                screen(&mut app);
+                let height = app.hits.list_height as usize;
+                let Modal::View(v) = &mut app.modal else {
+                    panic!("뷰어가 열려 있어야 한다");
+                };
+                v.scroll(scroll, height);
+                let row = v.lines[v.top..]
+                    .iter()
+                    .find(|l| l.contains("word"))
+                    .unwrap();
+                let at = row.find("word").unwrap();
+                let word = row[at..at + 8].to_string();
+                v.toggle_markdown(height);
+                let shown = screen(&mut app);
+                assert!(shown.contains(&word), "{scroll} {word}\n{shown}");
+            }
+        }
+    }
+
+    /// 긴 줄에서 원문으로 바꾼 뒤에도 아래 짧은 줄과 검색 결과가 보인다. 2026-12-22
+    #[test]
+    fn short_lines_stay_visible_after_switching_on_a_long_line() {
+        let words: String = (0..400).map(|n| format!("word{n:04} ")).collect();
+        let heads: String = (0..25).map(|n| format!("## SECTION_{n:02}\n")).collect();
+        let doc = format!("{words}\n\n{heads}");
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        app.modal = Modal::View(ViewState::from_bytes("a.md", doc.as_bytes()));
+        let press = |app: &mut App, code: KeyCode| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            screen(app)
+        };
+        screen(&mut app);
+        press(&mut app, KeyCode::PageDown);
+        let text = press(&mut app, KeyCode::PageDown);
+        let at = text.find("word").unwrap();
+        let word = text[at..at + 8].to_string();
+        assert_ne!(word, "word0000");
+        let text = press(&mut app, KeyCode::F(2));
+        assert!(
+            text.contains(&word) && text.contains("## SECTION_05"),
+            "{text}"
+        );
+        let text = press(&mut app, KeyCode::PageDown);
+        assert!(text.contains("## SECTION_12"), "{text}");
+        for (query, shown) in [("SECTION_10", "## SECTION_10"), ("word0333", "word0333")] {
+            let height = app.hits.list_height as usize;
+            let Modal::View(v) = &mut app.modal else {
+                panic!("뷰어가 열려 있어야 한다");
+            };
+            v.set_query(query);
+            assert!(v.find_from_view(height));
+            // 검색어가 하단에도 나오므로 본문 줄만 본다.
+            let text = screen(&mut app);
+            let body = text
+                .lines()
+                .filter(|l| !l.contains(" of "))
+                .collect::<String>();
+            assert!(body.contains(shown), "{query}\n{text}");
+        }
+    }
+
+    /// 보던 줄이 맨 윗줄이 아닌 짧은 문서에서 옆으로 움직인 뒤에도 그 자리로 돌아온다. 2026-12-22
+    #[test]
+    fn sideways_moves_in_the_source_keep_the_line_being_read() {
+        let words: String = (0..400).map(|n| format!("word{n:04} ")).collect();
+        let heads = "## A\n\n## B\n\n## C\n\n## D\n\n";
+        // 본문에 보이는 낱말 번호들.
+        let numbers = |text: &str| -> Vec<usize> {
+            text.lines()
+                .skip(1)
+                .take(12)
+                .flat_map(|l| l.split("word").skip(1))
+                .filter_map(|w| w.get(..4)?.parse().ok())
+                .collect()
+        };
+        let cases: [(KeyCode, usize); 5] = [
+            (KeyCode::Right, 1),
+            (KeyCode::Right, 60),
+            (KeyCode::Left, 1),
+            (KeyCode::Left, 60),
+            (KeyCode::Left, 1000),
+        ];
+        for (code, times) in cases {
+            let doc = format!("{heads}{words}\n\n## END\n");
+            let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+            app.modal = Modal::View(ViewState::from_bytes("a.md", doc.as_bytes()));
+            let press = |app: &mut App, code: KeyCode| {
+                app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+                screen(app)
+            };
+            screen(&mut app);
+            press(&mut app, KeyCode::End);
+            press(&mut app, KeyCode::F(2));
+            let mut source = String::new();
+            for _ in 0..times {
+                source = press(&mut app, code);
+            }
+            let line = source.lines().find(|l| l.contains("word")).unwrap();
+            let seen: Vec<usize> = line
+                .split("word")
+                .skip(1)
+                .filter_map(|w| w.get(..4)?.parse().ok())
+                .collect();
+            let back = numbers(&press(&mut app, KeyCode::F(2)));
+            assert!(
+                back.iter().any(|n| seen.contains(n)),
+                "{code:?} x{times}: {seen:?} -> {back:?}"
+            );
+        }
+        // 줄을 넘기지 않아도 되는 짧은 줄에서 옆으로 움직인 경우.
+        let lines: String = (0..40).map(|n| format!("word{n:04} text  \n\n")).collect();
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        app.modal = Modal::View(ViewState::from_bytes("a.md", lines.as_bytes()));
+        screen(&mut app);
+        for code in [KeyCode::End, KeyCode::F(2), KeyCode::Right, KeyCode::F(2)] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            screen(&mut app);
+        }
+        let back = numbers(&screen(&mut app));
+        assert!(back.iter().all(|n| *n > 30) && !back.is_empty(), "{back:?}");
+    }
+
+    /// 보던 검색 결과는 F2 로 오가도 같은 결과가 화면에 남는다. 2026-12-22
+    #[test]
+    fn switching_keeps_the_current_match_on_screen() {
+        let marked: String = (0..120)
+            .map(|n| format!("**{n:03}hit** 한글 표시 폭 `c` [l](u) "))
+            .collect();
+        let joined: String = (0..120)
+            .map(|n| {
+                format!(
+                    "some *{n:03}hit* text{}",
+                    if n % 3 == 0 { "\n" } else { " " }
+                )
+            })
+            .collect();
+        let rows: String = (0..60)
+            .map(|n| {
+                format!(
+                    "|{:03}hit|{} {:03}hit end|\n",
+                    n * 2,
+                    "글 ".repeat(50),
+                    n * 2 + 1
+                )
+            })
+            .collect();
+        let code: String = (0..60)
+            .map(|n| format!("{:03}hit{}{:03}hit\n", n * 2, " ".repeat(120), n * 2 + 1))
+            .collect();
+        let docs = [
+            marked.clone(),
+            joined,
+            format!("# {marked}"),
+            format!("## A\n\n- x\n  - {marked}\n\n## END"),
+            format!("|a|b|\n|-|-|\n{rows}"),
+            format!("```\n{code}```\n"),
+        ];
+        // 현재 결과가 어느 낱말인지 보고, 그 낱말이 본문에 그려졌는지 확인한다.
+        let current = |app: &mut App| -> String {
+            let text = screen(app);
+            let Modal::View(v) = &app.modal else {
+                panic!("뷰어가 열려 있어야 한다");
+            };
+            let hit = v.hits[v.cur];
+            let word: String = v.lines[hit.line]
+                .chars()
+                .skip(hit.start - 3)
+                .take(6)
+                .collect();
+            assert!(text.contains(&word), "{word}\n{text}");
+            word
+        };
+        let press = |app: &mut App, code: KeyCode| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        for (d, doc) in docs.iter().enumerate() {
+            let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+            app.modal = Modal::View(ViewState::from_bytes("a.md", doc.as_bytes()));
+            screen(&mut app);
+            if let Modal::View(v) = &mut app.modal {
+                v.set_query("hit");
+            }
+            for step in 0..60 {
+                press(&mut app, KeyCode::F(3));
+                let word = current(&mut app);
+                press(&mut app, KeyCode::F(2));
+                assert_eq!(current(&mut app), word, "문서 {d}, {step}번째");
+                if step % 2 == 0 {
+                    press(&mut app, KeyCode::F(2));
+                    assert_eq!(current(&mut app), word, "문서 {d}, {step}번째 되돌리기");
+                }
+            }
+        }
+    }
+
+    /// 정리 화면에서 사라지는 결과가 앞에 있어도 다른 결과로 바뀌지 않는다. 2026-12-22
+    #[test]
+    fn hidden_matches_do_not_shift_the_current_match() {
+        // `<>` 로 감싼 foo 는 정리 화면에 보이지 않는다.
+        let docs = [
+            "FIRST foo [x](#foo) SECOND foo THIRD foo",
+            "A foo [x](http://a \"foo\") B foo [y](<foo>) C foo",
+            "# foo [x](#foo) A foo\n\n> - foo [x](#foo) `foo` \\*foo [x](#foo) foo",
+            "|a|b|\n|-|-|\n|foo \\| foo [x](#foo) foo|[x](#foo) foo \\| `foo`|",
+            "one [x](#foo) foo\ntwo foo [x](#foo)\nthree **foo** ![foo](foo)",
+            "```foo\nfoo foo\n```\n\n[foo](foo) foo",
+        ];
+        for doc in docs {
+            let mut v = ViewState::from_bytes("a.md", doc.as_bytes());
+            v.fit_markdown(80, 40);
+            v.set_query("foo");
+            let formatted = v.hits.len();
+            let mut kept = 0;
+            // 정리 화면의 모든 결과는 원문의 같은 자리로 갔다가 그대로 돌아온다.
+            for k in 0..formatted {
+                v.cur = k;
+                let before: String = v.lines[v.hits[k].line].clone();
+                v.toggle_markdown(40);
+                let hit = v.hits[v.cur];
+                let decorated = before.starts_with("┌─ foo");
+                v.toggle_markdown(40);
+                if !decorated {
+                    assert_eq!(v.cur, k, "{doc}: {before} / {hit:?}");
+                    kept += 1;
+                }
+            }
+            assert!(kept >= 2, "{doc}");
+            // 원문의 결과는 정리 화면에 있으면 돌아왔을 때 같은 결과다.
+            v.toggle_markdown(40);
+            let total = v.hits.len();
+            let mut same = 0;
+            for k in 0..total {
+                v.cur = k;
+                v.toggle_markdown(40);
+                v.toggle_markdown(40);
+                same += usize::from(v.cur == k);
+            }
+            assert!(same >= kept && kept <= total, "{doc}: {same} / {kept}");
+        }
+        // Checker 의 재현 순서: SECOND foo 는 SECOND foo 로 남는다.
+        let mut v = ViewState::from_bytes("a.md", docs[0].as_bytes());
+        v.toggle_markdown(40);
+        v.set_query("foo");
+        v.cur = 2;
+        v.toggle_markdown(40);
+        let hit = v.hits[v.cur];
+        assert!(v.lines[hit.line][..hit.start].ends_with("SECOND "));
+    }
+
+    /// 화면에 들어가는 결과는 길어도 전체가 보이고, F2 로 오가도 같은 결과다. 2026-12-22
+    #[test]
+    fn long_matches_are_fully_shown_and_kept() {
+        // 원문 본문 폭은 77칸이다. 마지막 둘은 화면보다 길다.
+        for (unit, count) in [
+            ("Q", 1),
+            ("Q", 40),
+            ("Q", 62),
+            ("Q", 77),
+            ("한", 38),
+            ("Q", 78),
+            ("한", 90),
+        ] {
+            let word = unit.repeat(count);
+            for (pad, name) in [("x", "a.md"), ("가", "a.md"), ("x", "a.txt")] {
+                let pad = pad.repeat(100);
+                let doc = format!("{pad} {word} {pad} {word} {pad} {word} end");
+                let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+                let mut view = ViewState::from_bytes(name, doc.as_bytes());
+                view.toggle_markdown(11);
+                app.modal = Modal::View(view);
+                screen(&mut app);
+                if let Modal::View(v) = &mut app.modal {
+                    v.set_query(&word);
+                    assert_eq!(v.hits.len(), 3);
+                }
+                let state = |app: &App| match &app.modal {
+                    Modal::View(v) => (v.cur, v.hits.len()),
+                    _ => panic!("뷰어가 열려 있어야 한다"),
+                };
+                let head: String = word.chars().take(38).collect();
+                for want in [1, 2, 0, 1] {
+                    app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE));
+                    let text = screen(&mut app);
+                    let fits = unicode_width::UnicodeWidthStr::width(word.as_str()) <= 77;
+                    let need = if fits { &word } else { &head };
+                    assert!(
+                        text.contains(need.as_str()),
+                        "{name} {unit}x{count}\n{text}"
+                    );
+                    assert_eq!(state(&app).0, want);
+                    assert!(text.contains(&format!("{} of 3", want + 1)), "{text}");
+                    app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+                    screen(&mut app);
+                    // 화면 줄보다 긴 낱말은 정리 화면에서 나뉘어 결과가 없을 수 있다.
+                    let kept = state(&app).1 == 3;
+                    if kept {
+                        assert_eq!(state(&app).0, want, "{name} {unit}x{count}");
+                    }
+                    assert!(kept || count >= 78);
+                    app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+                    screen(&mut app);
+                    if !kept {
+                        // 이어서 다음 결과를 보도록 번호만 되돌린다.
+                        if let Modal::View(v) = &mut app.modal {
+                            v.cur = want;
+                        }
+                    }
+                    assert_eq!(state(&app).0, want, "{name} {unit}x{count}");
+                }
+            }
+        }
+    }
+
+    /// 맨 아랫줄에 그려진 결과도 보이는 결과로 본다. 2026-12-22
+    #[test]
+    fn a_match_on_the_last_drawn_row_is_kept() {
+        let doc: String = (0..40).map(|n| format!("- foo{n:02}\n")).collect();
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        app.modal = Modal::View(ViewState::from_bytes("a.md", doc.as_bytes()));
+        screen(&mut app);
+        for row in 0..12 {
+            if let Modal::View(v) = &mut app.modal {
+                v.set_query("foo");
+                v.cur = row;
+            }
+            assert!(screen(&mut app).contains(&format!("foo{row:02}")));
+            for _ in 0..2 {
+                app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+                assert!(screen(&mut app).contains(&format!("foo{row:02}")));
+                let Modal::View(v) = &app.modal else {
+                    panic!("뷰어가 열려 있어야 한다");
+                };
+                assert_eq!(v.cur, row);
+            }
+            if let Modal::View(v) = &mut app.modal {
+                v.goto(false, 11);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod viewer_wheel_tests {
+    use crate::app::{App, Modal};
+    use crate::config::Config;
+    use crate::viewer::ViewState;
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// 100줄짜리 뷰어 상태를 만든다. 2026-12-22
+    fn long_view() -> ViewState {
+        ViewState::from_bytes("a.txt", "line\n".repeat(100).as_bytes())
+    }
+
+    /// 화면을 한 번 그려 뷰어 자리와 높이를 기록한다. 2026-12-22
+    fn draw(app: &mut App) {
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
+    }
+
+    /// 그 칸에서 휠을 한 칸 움직인다. 2026-12-22
+    fn wheel(app: &mut App, kind: MouseEventKind, column: u16) {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    /// 전체 화면 뷰어는 휠로 오르내리고 처음과 끝에서 멈춘다. 2026-12-22
+    #[test]
+    fn wheel_scrolls_the_full_screen_viewer() {
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        app.modal = Modal::View(long_view());
+        draw(&mut app);
+        let top = |app: &App| match &app.modal {
+            Modal::View(v) => v.top,
+            _ => panic!("뷰어가 열려 있어야 한다"),
+        };
+        wheel(&mut app, MouseEventKind::ScrollUp, 5);
+        assert_eq!(top(&app), 0);
+        wheel(&mut app, MouseEventKind::ScrollDown, 5);
+        wheel(&mut app, MouseEventKind::ScrollDown, 5);
+        assert_eq!(top(&app), 6);
+        wheel(&mut app, MouseEventKind::ScrollUp, 5);
+        assert_eq!(top(&app), 3);
+        for _ in 0..100 {
+            wheel(&mut app, MouseEventKind::ScrollDown, 5);
+        }
+        assert_eq!(top(&app), 100 - app.hits.list_height as usize);
+    }
+
+    /// 좌우 창 뷰어는 포커스가 아니라 마우스가 있는 쪽만 움직인다. 2026-12-22
+    #[test]
+    fn wheel_scrolls_the_viewer_under_the_pointer() {
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        let mut st =
+            crate::remote_ui::RemotePaneState::new("nas", "/data", "/data", &["/".to_string()]);
+        st.view = Some(long_view());
+        app.net = Some(st);
+        app.net_focus = false;
+        app.local_view = Some(long_view());
+        draw(&mut app);
+        let tops = |app: &App| {
+            (
+                app.local_view.as_ref().unwrap().top,
+                app.net.as_ref().unwrap().view.as_ref().unwrap().top,
+            )
+        };
+        wheel(&mut app, MouseEventKind::ScrollDown, 150);
+        assert_eq!(tops(&app), (0, 3));
+        assert!(!app.net_focus, "휠은 포커스를 옮기지 않는다");
+        wheel(&mut app, MouseEventKind::ScrollDown, 5);
+        assert_eq!(tops(&app), (3, 3));
+        // 서버 뷰어를 닫으면 그 자리의 휠은 가려진 로컬 목록도, 로컬 뷰어도 움직이지 않는다.
+        app.net.as_mut().unwrap().view = None;
+        draw(&mut app);
+        let sel = app.sel;
+        wheel(&mut app, MouseEventKind::ScrollDown, 150);
+        assert_eq!(app.local_view.as_ref().unwrap().top, 3);
+        assert_eq!(app.sel, sel);
     }
 }
 

@@ -5,6 +5,7 @@ mod fileops;
 mod find;
 mod fsutil;
 mod input;
+mod markdown;
 mod mcd;
 mod remote_flow;
 mod remote_ui;

@@ -603,7 +603,7 @@ impl App {
                         if text.is_empty() {
                             self.status = "Search cleared".to_string();
                         } else if !st.find_from_view(height) {
-                            self.status = format!("Not found: {text}");
+                            self.status = st.not_found();
                         }
                     }
                     self.modal = Modal::None;
@@ -616,7 +616,7 @@ impl App {
                         if text.is_empty() {
                             self.status = "Search cleared".to_string();
                         } else if !st.find_from_view(height) {
-                            self.status = format!("Not found: {text}");
+                            self.status = st.not_found();
                         }
                         self.modal = Modal::View(st);
                     }

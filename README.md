@@ -387,6 +387,20 @@ well.
 
 - Text files are shown line by line with a line-number bar on the left (dark gray
   background, white numbers aligned right).
+- Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`) open formatted to the
+  width of the window: headings, lists and task lists, tables, code blocks, quotes,
+  `[!NOTE]`-style callouts, links and emphasis. `F2` inside the viewer switches between
+  the formatted view and the source with line numbers. Code is not wrapped, so use
+  `Left`/`Right` for long lines. Search looks at the text on screen, so switch to the source to find
+  Markdown markers or a phrase that wraps. Files above 2 MB, or ones that would become
+  far too long when formatted, open as source only. Server files
+  work the same way.
+- The mouse wheel scrolls three lines at a time. With the network window open, the viewer
+  under the pointer scrolls, whichever pane has the focus.
+- When a match, or the text you were reading before `F2`, is far along a long line, only
+  that line is shown shifted. `Left`/`Right` then move that line, and `Home` goes to the
+  start of the file and undoes any sideways scroll.
+- `F2` keeps the current match on screen when it was visible before switching.
 - Binary files (NUL bytes, control characters or broken UTF-8) open as a hex dump:
   offset, sixteen hex bytes, then the printable characters. Files above 4 MB are shown
   from the first 4 MB with a truncation note.
@@ -1049,6 +1063,18 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
 
 - 텍스트 파일은 줄마다 왼쪽 라인번호 바와 함께 보여 줍니다(진한 회색 바탕, 흰 숫자를
   오른쪽 정렬).
+- 마크다운 파일(`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`)은 창 폭에 맞춰 정리해서
+  보여 줍니다. 제목, 목록과 할 일 목록, 표, 코드 블록, 인용, `[!NOTE]` 같은 알림 상자,
+  링크, 강조를 지원합니다. 뷰어 안에서 `F2` 를 누르면 정리 화면과 라인번호가 있는 원문을
+  오갑니다. 코드는 줄바꿈하지 않으므로 긴 줄은 `Left`/`Right` 로 봅니다. 검색은
+  화면에 보이는 글자에서 찾으므로 마크다운 기호나 줄이 나뉜 구절은 원문에서 찾습니다.
+  2MB 를 넘거나 정리하면 지나치게 길어지는 파일은 원문으로만 엽니다. 서버 파일도 똑같이 동작합니다.
+- 마우스 휠로 세 줄씩 스크롤합니다. 네트워크 창이 열려 있으면 포커스와 상관없이 마우스가
+  올라간 쪽 뷰어가 움직입니다.
+- 검색 결과나 `F2` 를 누르기 전에 보던 글자가 긴 줄의 먼 곳에 있으면 그 줄만 옆으로 넘겨
+  보여 줍니다. 이때 `Left`/`Right` 는 그 줄을 움직이고, `Home` 은 파일 처음으로 가면서
+  옆으로 넘긴 것도 되돌립니다.
+- `F2` 로 전환할 때 화면에 보이던 현재 검색 결과는 바뀐 화면에서도 보입니다.
 - 이진 파일(NUL 바이트·제어문자·깨진 UTF-8)은 hex 덤프로 보여 줍니다. 오프셋, 16바이트
   16진수, 출력 가능 문자 순서입니다. 4MB 를 넘는 파일은 앞 4MB 만 보여 주고 잘렸다고
   알립니다.
