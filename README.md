@@ -97,6 +97,13 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
 - Live filter (`?`), find files by name pattern (`Ctrl+F`), shell command with output popup (`/`)
 - File sizes in 1000-based units (`999`, `1.0K`, `2.5M`, `1.5G`)
 
+**Viewer, compare and servers**
+
+- [Markdown viewer](#markdown-viewer), [JSON tree viewer](#json-viewer) and
+  [syntax colors for 42 languages](#source-code-colors)
+- [Side-by-side folder and file compare](#compare--alt-p), also against a server
+- [SFTP servers](#servers-sftp--alt-n) in a pane next to the local list
+
 **Navigation**
 
 - `F10` **NCD** — a directory tree with box-drawing guides, expand/collapse, rename,
@@ -389,30 +396,6 @@ well.
 
 - Text files are shown line by line with a line-number bar on the left (dark gray
   background, white numbers aligned right).
-- Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`) open formatted to the
-  width of the window: headings, lists and task lists, tables, code blocks, quotes,
-  `[!NOTE]`-style callouts, links and emphasis. `F2` inside the viewer switches between
-  the formatted view and the source with line numbers. Code is not wrapped, so use
-  `Left`/`Right` for long lines. Search looks at the text on screen, so switch to the source to find
-  Markdown markers or a phrase that wraps. Files above 2 MB, or ones that would become
-  far too long when formatted, open as source only. Server files
-  work the same way.
-- JSON files (`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, and one value per
-  line in `.jsonl`/`.ndjson`) open as a tree. `Up`/`Down` move, `Right` opens an object or
-  array (again: its first item), `Left` closes it or goes to the parent, `Enter`, `Space` or
-  a click toggles, `+` opens everything and `-` closes everything. `Left`/`Right` on a long
-  value and `Shift+Left`/`Shift+Right` anywhere scroll sideways. `F2` switches to the plain
-  text and back, keeping your place and what was open. Search also looks inside closed
-  items and opens them. Key order, repeated keys and numbers are shown as written; comments
-  and trailing commas are accepted. A file that is not valid JSON, or has more than a
-  million items, opens as text with the reason at the bottom.
-- Source code is colored: keywords, functions, types, strings, comments, numbers, constants,
-  variables, attributes/decorators and keys. C, C++, Objective-C, C#, Java, Kotlin, Scala,
-  Swift, Go, Rust, Python, GDScript (Godot), JavaScript, TypeScript, Ruby, PHP, Perl, Lua, shell, PowerShell,
-  batch, SQL, HTML, XML, Vue, CSS, SCSS, YAML, TOML, INI, JSON, Makefile, CMake, Dockerfile,
-  Dart, Haskell, R, Julia, Zig, Elixir, Protocol Buffers and Terraform are recognized by
-  name, or by the `#!` line when there is no extension. Coloring is based on the text alone,
-  so unusual syntax can be colored wrong. Lines over 20,000 bytes are left plain.
 - The mouse wheel scrolls three lines at a time. With the network window open, the viewer
   under the pointer scrolls, whichever pane has the focus.
 - When a match, or the text you were reading before `F2`, is far along a long line, only
@@ -433,9 +416,132 @@ well.
   works in every terminal; `Shift+F3` also works in terminals with the kitty keyboard
   protocol (Ghostty, kitty, WezTerm).
 
+#### Markdown viewer
+
+Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`) open formatted to the
+width of the window: headings, lists and task lists, tables, code blocks, quotes,
+`[!NOTE]`-style callouts, links and emphasis. `F2` inside the viewer switches between
+the formatted view and the source with line numbers. Code is not wrapped, so use
+`Left`/`Right` for long lines. Search looks at the text on screen, so switch to the source to find
+Markdown markers or a phrase that wraps. Files above 2 MB, or ones that would become
+far too long when formatted, open as source only. Server files
+work the same way.
+
+| Formatted | Source (`F2`) |
+| --- | --- |
+| ![Formatted Markdown](docs/markdown-formatted.png) | ![Markdown source](docs/markdown-source.png) |
+
+#### JSON viewer
+
+JSON files (`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, and one value per
+line in `.jsonl`/`.ndjson`) open as a tree. `Up`/`Down` move, `Right` opens an object or
+array (again: its first item), `Left` closes it or goes to the parent, `Enter`, `Space` or
+a click toggles, `+` opens everything and `-` closes everything. `Left`/`Right` on a long
+value and `Shift+Left`/`Shift+Right` anywhere scroll sideways. `F2` switches to the plain
+text and back, keeping your place and what was open. Search also looks inside closed
+items and opens them. Key order, repeated keys and numbers are shown as written; comments
+and trailing commas are accepted. A file that is not valid JSON, or has more than a
+million items, opens as text with the reason at the bottom.
+
+| Tree | Plain text (`F2`) |
+| --- | --- |
+| ![JSON tree](docs/json-tree.png) | ![JSON as text](docs/json-text.png) |
+
+#### Source code colors
+
+**42 languages** are colored:
+
+| Group | Languages |
+| --- | --- |
+| Systems | C, C++, Objective-C, Rust, Go, Zig, Swift |
+| JVM / .NET | Java (Groovy, Gradle), Kotlin, Scala, C# |
+| Scripting | Python, Ruby, PHP, Perl, Lua, R, Julia, Elixir |
+| Web | JavaScript (JSX), TypeScript (TSX), HTML (Vue, Svelte), CSS, SCSS (Less, Sass) |
+| Game / app / functional | GDScript (Godot), Dart, Haskell |
+| Shell | sh/bash/zsh, fish, PowerShell, Batch (.bat, .cmd) |
+| Data and config | JSON, YAML, TOML, INI (.conf, .env, .properties), XML (SVG, plist), SQL, Protocol Buffers |
+| Build and infrastructure | Makefile, CMake, Dockerfile, Terraform (HCL) |
+
+| What | Color |
+| --- | --- |
+| Keywords | magenta, bold |
+| Functions | yellow |
+| Types, keys and attribute names | light cyan |
+| Strings | green |
+| Comments | gray, italic |
+| Numbers and constants | light red |
+| Decorators, macros, preprocessor | dark yellow |
+| Variables (`$x`, node paths) | light blue |
+
+The language is chosen by the file name, or by the `#!` line when there is no extension.
+Coloring is based on the text alone, so unusual syntax can be colored wrong. Lines over
+20,000 bytes are left plain. The exact shades depend on your terminal's palette.
+
+| Rust | Python |
+| --- | --- |
+| ![Rust in the viewer](docs/code-rust.png) | ![Python in the viewer](docs/code-python.png) |
+| **TypeScript** | **HTML + CSS + JavaScript** |
+| ![TypeScript in the viewer](docs/code-typescript.png) | ![HTML + CSS + JavaScript in the viewer](docs/code-html.png) |
+| **GDScript (Godot)** | **C++** |
+| ![GDScript (Godot) in the viewer](docs/code-gdscript.png) | ![C++ in the viewer](docs/code-cpp.png) |
+
+### Compare — Alt-P
+
+`Alt-P` (macOS `Ctrl-P`) compares two folders or two files side by side. Put the cursor on
+a folder or file, press `Alt-P`, then pick the one to compare it with.
+
+- **Folders**: the two trees are lined up row by row. `≠` marks different items, red is the
+  newer side, blue (`+` / `-`) exists on one side only. A `=` in the middle means the two are the same.
+  `Enter` or `Right` expands a folder.
+- **Copying**: `Right` / `Left`, or a click on the `→` / `←` arrows in the middle, copies the
+  item to the other side after a confirmation. `Alt+Right` / `Alt+Left` copies a whole folder.
+- **Files**: `Enter` on a file opens a line-by-line diff. `F3` / `F4` jump between the
+  differences, `Right` / `Left` copy the current line, and `Esc` asks before saving.
+
+Folder compare:
+
+![Folder compare](docs/compare-folder.png)
+
+Copying one file to the other side:
+
+![Copy confirmation in the folder compare](docs/compare-copy.png)
+
+File compare:
+
+![File compare](docs/compare-file.png)
+
+The same screens work with a server; see [Servers](#servers-sftp--alt-n) for that and for all
+the details.
+
 ### Servers (SFTP) — Alt-N
 
-Register a server once, then copy files or folders to it over SFTP.
+Connect to a server over SFTP and work with it next to your local files: browse, view, edit,
+copy, move, rename, delete and compare. In short:
+
+1. Register the server once in **Settings > Network** (`Shift-F1`).
+2. Press `Alt-N` (macOS `Ctrl-L`) and pick the server.
+3. The server's files open in their own pane. `Tab` switches panes, `Ctrl-C` copies and
+   `Ctrl-M` moves to the other pane.
+
+![Server list](docs/network-servers.png)
+
+![Network window beside the local list](docs/network-window.png)
+
+**Comparing with the server**: select a local file or folder, press `Alt-P`, select its
+counterpart in the server pane and press `Enter`.
+
+![Picking the server folder to compare with](docs/network-pick.png)
+
+Folder compare, local on the left and server on the right. `Right` uploads an item, `Left`
+downloads it, `c` uploads everything that changed:
+
+![Local folder compared with a server folder](docs/network-compare-folder.png)
+
+File compare with the copy on the server. Edits to the right side are uploaded when you save:
+
+![Local file compared with a server file](docs/network-compare-file.png)
+
+The details:
 
 - `F12` > **Tools** > **Network servers** (or `Alt-N`, macOS `Ctrl-L`) opens the **network
   window** — the same as the key. To register servers, open **Settings > Network**
@@ -811,6 +917,13 @@ cargo build --release && ./target/release/ndir --install
 - 실시간 필터(`?`), 이름 무늬로 파일 찾기(`Ctrl+F`), 셸 명령과 결과 팝업(`/`)
 - 파일 크기는 1000 단위로 `999`, `1.0K`, `2.5M`, `1.5G` 처럼 표시
 
+**뷰어, 비교, 서버**
+
+- [마크다운 뷰어](#마크다운-뷰어), [JSON 트리 뷰어](#json-뷰어),
+  [42개 언어 색 구분](#코드-색-구분)
+- [폴더·파일 나란히 비교](#비교compare--alt-p) — 서버와도 비교합니다
+- [SFTP 서버](#서버sftp--alt-n)를 로컬 목록 옆 창에서 사용
+
 **이동**
 
 - `F10` **NCD** — `├─ └─ │` 연결선이 있는 디렉토리 트리. 펼치기/접기, 이름 변경,
@@ -1093,27 +1206,6 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
 
 - 텍스트 파일은 줄마다 왼쪽 라인번호 바와 함께 보여 줍니다(진한 회색 바탕, 흰 숫자를
   오른쪽 정렬).
-- 마크다운 파일(`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`)은 창 폭에 맞춰 정리해서
-  보여 줍니다. 제목, 목록과 할 일 목록, 표, 코드 블록, 인용, `[!NOTE]` 같은 알림 상자,
-  링크, 강조를 지원합니다. 뷰어 안에서 `F2` 를 누르면 정리 화면과 라인번호가 있는 원문을
-  오갑니다. 코드는 줄바꿈하지 않으므로 긴 줄은 `Left`/`Right` 로 봅니다. 검색은
-  화면에 보이는 글자에서 찾으므로 마크다운 기호나 줄이 나뉜 구절은 원문에서 찾습니다.
-  2MB 를 넘거나 정리하면 지나치게 길어지는 파일은 원문으로만 엽니다. 서버 파일도 똑같이 동작합니다.
-- JSON 파일(`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, 줄마다 값이 하나인
-  `.jsonl`/`.ndjson`)은 트리로 엽니다. `Up`/`Down` 으로 이동하고, `Right` 는 객체나 배열을
-  열고(이미 열려 있으면 첫 항목으로), `Left` 는 닫거나 상위 항목으로 갑니다. `Enter`,
-  `Space`, 클릭으로도 열고 닫으며, `+` 는 모두 열기, `-` 는 모두 닫기입니다. 긴 값에서는
-  `Left`/`Right`, 어디서나 `Shift+Left`/`Shift+Right` 로 옆을 봅니다. `F2` 로 일반 텍스트와
-  트리를 오가며, 보던 자리와 열어 둔 상태가 남습니다. 검색은 닫힌 항목 속까지 찾아 열어
-  줍니다. 키 순서, 중복 키, 숫자 표기는 원문 그대로이고, 주석과 끝 쉼표도 받아 줍니다.
-  올바른 JSON 이 아니거나 항목이 백만 개를 넘으면 아래에 이유를 적고 텍스트로 엽니다.
-- 코드 파일은 키워드, 함수, 타입, 문자열, 주석, 숫자, 상수, 변수, 데코레이터·매크로, 키를
-  색으로 구분합니다. C, C++, Objective-C, C#, Java, Kotlin, Scala, Swift, Go, Rust, Python,
-  GDScript(Godot), JavaScript, TypeScript, Ruby, PHP, Perl, Lua, 셸, PowerShell, 배치, SQL, HTML, XML, Vue,
-  CSS, SCSS, YAML, TOML, INI, JSON, Makefile, CMake, Dockerfile, Dart, Haskell, R, Julia, Zig,
-  Elixir, Protocol Buffers, Terraform 을 파일 이름으로(확장자가 없으면 `#!` 줄로) 알아봅니다.
-  글자만 보고 칠하므로 드문 문법은 색이 틀릴 수 있습니다. 20,000바이트를 넘는 줄은 색 없이
-  보여 줍니다.
 - 마우스 휠로 세 줄씩 스크롤합니다. 네트워크 창이 열려 있으면 포커스와 상관없이 마우스가
   올라간 쪽 뷰어가 움직입니다.
 - 검색 결과나 `F2` 를 누르기 전에 보던 글자가 긴 줄의 먼 곳에 있으면 그 줄만 옆으로 넘겨
@@ -1134,9 +1226,129 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   터미널에서 동작하고, `Shift+F3` 은 kitty 키보드 프로토콜을 쓰는 터미널(Ghostty,
   kitty, WezTerm)에서 동작합니다.
 
+#### 마크다운 뷰어
+
+마크다운 파일(`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`)은 창 폭에 맞춰 정리해서
+보여 줍니다. 제목, 목록과 할 일 목록, 표, 코드 블록, 인용, `[!NOTE]` 같은 알림 상자,
+링크, 강조를 지원합니다. 뷰어 안에서 `F2` 를 누르면 정리 화면과 라인번호가 있는 원문을
+오갑니다. 코드는 줄바꿈하지 않으므로 긴 줄은 `Left`/`Right` 로 봅니다. 검색은
+화면에 보이는 글자에서 찾으므로 마크다운 기호나 줄이 나뉜 구절은 원문에서 찾습니다.
+2MB 를 넘거나 정리하면 지나치게 길어지는 파일은 원문으로만 엽니다. 서버 파일도 똑같이 동작합니다.
+
+| 정리 화면 | 원문 (`F2`) |
+| --- | --- |
+| ![정리한 마크다운](docs/markdown-formatted.png) | ![마크다운 원문](docs/markdown-source.png) |
+
+#### JSON 뷰어
+
+JSON 파일(`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, 줄마다 값이 하나인
+`.jsonl`/`.ndjson`)은 트리로 엽니다. `Up`/`Down` 으로 이동하고, `Right` 는 객체나 배열을
+열고(이미 열려 있으면 첫 항목으로), `Left` 는 닫거나 상위 항목으로 갑니다. `Enter`,
+`Space`, 클릭으로도 열고 닫으며, `+` 는 모두 열기, `-` 는 모두 닫기입니다. 긴 값에서는
+`Left`/`Right`, 어디서나 `Shift+Left`/`Shift+Right` 로 옆을 봅니다. `F2` 로 일반 텍스트와
+트리를 오가며, 보던 자리와 열어 둔 상태가 남습니다. 검색은 닫힌 항목 속까지 찾아 열어
+줍니다. 키 순서, 중복 키, 숫자 표기는 원문 그대로이고, 주석과 끝 쉼표도 받아 줍니다.
+올바른 JSON 이 아니거나 항목이 백만 개를 넘으면 아래에 이유를 적고 텍스트로 엽니다.
+
+| 트리 | 일반 텍스트 (`F2`) |
+| --- | --- |
+| ![JSON 트리](docs/json-tree.png) | ![JSON 텍스트](docs/json-text.png) |
+
+#### 코드 색 구분
+
+**42개 언어**에 색을 입힙니다.
+
+| 분류 | 언어 |
+| --- | --- |
+| 시스템 | C, C++, Objective-C, Rust, Go, Zig, Swift |
+| JVM / .NET | Java (Groovy, Gradle), Kotlin, Scala, C# |
+| 스크립트 | Python, Ruby, PHP, Perl, Lua, R, Julia, Elixir |
+| 웹 | JavaScript (JSX), TypeScript (TSX), HTML (Vue, Svelte), CSS, SCSS (Less, Sass) |
+| 게임·앱·함수형 | GDScript (Godot), Dart, Haskell |
+| 셸 | sh/bash/zsh, fish, PowerShell, Batch (.bat, .cmd) |
+| 데이터·설정 | JSON, YAML, TOML, INI (.conf, .env, .properties), XML (SVG, plist), SQL, Protocol Buffers |
+| 빌드·인프라 | Makefile, CMake, Dockerfile, Terraform (HCL) |
+
+| 구분 | 색 |
+| --- | --- |
+| 키워드 | 자홍색, 굵게 |
+| 함수 | 노란색 |
+| 타입, 키, 속성 이름 | 밝은 하늘색 |
+| 문자열 | 초록색 |
+| 주석 | 회색, 기울임 |
+| 숫자와 상수 | 밝은 빨간색 |
+| 데코레이터, 매크로, 전처리기 | 어두운 노란색 |
+| 변수(`$x`, 노드 경로) | 밝은 파란색 |
+
+언어는 파일 이름으로, 확장자가 없으면 `#!` 줄로 알아봅니다. 글자만 보고 칠하므로 드문
+문법은 색이 틀릴 수 있습니다. 20,000바이트를 넘는 줄은 색 없이 보여 줍니다. 실제 색감은
+터미널의 색 설정에 따라 다릅니다.
+
+| Rust | Python |
+| --- | --- |
+| ![Rust 색 구분](docs/code-rust.png) | ![Python 색 구분](docs/code-python.png) |
+| **TypeScript** | **HTML + CSS + JavaScript** |
+| ![TypeScript 색 구분](docs/code-typescript.png) | ![HTML + CSS + JavaScript 색 구분](docs/code-html.png) |
+| **GDScript (Godot)** | **C++** |
+| ![GDScript (Godot) 색 구분](docs/code-gdscript.png) | ![C++ 색 구분](docs/code-cpp.png) |
+
+### 비교(Compare) — Alt-P
+
+`Alt-P`(macOS `Ctrl-P`)로 폴더 두 개나 파일 두 개를 나란히 비교합니다. 폴더나 파일에
+커서를 두고 `Alt-P` 를 누른 뒤 비교할 상대를 고릅니다.
+
+- **폴더**: 두 트리를 같은 줄에 맞춰 보여 줍니다. `≠` 는 다른 항목, 빨간색은 더 새로운 쪽,
+  파란색(`+` / `-`)은 한쪽에만 있는 항목입니다. 가운데가 `=` 이면 서로 같습니다.
+  `Enter` 나 `Right` 로 폴더를 펼칩니다.
+- **복사**: `Right` / `Left` 나 가운데 `→` / `←` 화살표 클릭으로, 확인을 거쳐 반대쪽에
+  복사합니다. `Alt+Right` / `Alt+Left` 는 폴더를 통째로 복사합니다.
+- **파일**: 파일에서 `Enter` 를 누르면 줄 단위로 비교합니다. `F3` / `F4` 로 다른 곳을 오가고,
+  `Right` / `Left` 로 현재 줄을 복사하며, `Esc` 를 누르면 저장할지 묻습니다.
+
+폴더 비교:
+
+![폴더 비교](docs/compare-folder.png)
+
+파일 하나를 반대쪽으로 복사:
+
+![폴더 비교의 복사 확인](docs/compare-copy.png)
+
+파일 비교:
+
+![파일 비교](docs/compare-file.png)
+
+서버와도 같은 화면으로 비교합니다. 서버 비교와 자세한 동작은 [서버](#서버sftp--alt-n) 절에
+있습니다.
+
 ### 서버(SFTP) — Alt-N
 
-서버를 한 번 등록해 두고 파일·폴더를 SFTP 로 복사합니다.
+SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색, 보기, 편집, 복사, 이동, 이름
+변경, 삭제, 비교를 할 수 있습니다. 간단히는 이렇습니다.
+
+1. **Settings > Network**(`Shift-F1`)에서 서버를 한 번 등록합니다.
+2. `Alt-N`(macOS `Ctrl-L`)을 누르고 서버를 고릅니다.
+3. 서버의 파일이 별도 창에 열립니다. `Tab` 으로 창을 오가고, `Ctrl-C` 는 반대쪽 창으로
+   복사, `Ctrl-M` 은 이동입니다.
+
+![서버 목록](docs/network-servers.png)
+
+![로컬 목록 옆의 네트워크 창](docs/network-window.png)
+
+**서버와 비교하기**: 로컬 파일이나 폴더를 고르고 `Alt-P` 를 누른 뒤, 서버 창에서 상대를 골라
+`Enter` 를 누릅니다.
+
+![비교할 서버 폴더 고르기](docs/network-pick.png)
+
+폴더 비교 — 왼쪽이 로컬, 오른쪽이 서버입니다. `Right` 는 올리기, `Left` 는 내려받기, `c` 는
+바뀐 파일을 모두 올립니다.
+
+![로컬 폴더와 서버 폴더 비교](docs/network-compare-folder.png)
+
+서버에 있는 파일과의 비교 — 오른쪽을 고치고 저장하면 서버에 올라갑니다.
+
+![로컬 파일과 서버 파일 비교](docs/network-compare-file.png)
+
+자세한 동작:
 
 - `F12` > **Tools** > **Network servers** (또는 `Alt-N`, macOS `Ctrl-L`) 가 **네트워크 창**을
   엽니다 — 키와 같은 동작입니다. 서버 등록은 **Settings > Network** (`Shift-F1` → Network,

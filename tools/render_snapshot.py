@@ -23,7 +23,13 @@ PAL = {
 def col(s, d):
     if s in PAL: return PAL[s]
     if s.startswith('Indexed('):
-        n=int(s[8:-1]); return (n*37%256, n*91%256, n*53%256)
+        n=int(s[8:-1])
+        if n < 16: return list(PAL.values())[n]
+        if n > 231: return (8+(n-232)*10,)*3
+        # xterm 6x6x6 color cube
+        return tuple(0 if v == 0 else 55+v*40 for v in ((n-16)//36, (n-16)//6%6, (n-16)%6))
+    if s.startswith('Rgb('):
+        return tuple(int(v) for v in s[4:-1].split(','))
     return d
 
 snap = json.load(open(sys.argv[1]))
