@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use std::path::Path;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Modal};
 use crate::config::ColorName;
@@ -898,6 +898,9 @@ pub fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::viewe
     );
     st.width = text_area.width as usize;
     st.height = text_area.height as usize;
+    st.origin = (text_area.x, text_area.y);
+    st.show_cursor(st.height);
+    st.fit_code(st.height);
     if !formatted {
         draw_line_numbers(frame, gutter, st.top, st.lines.len());
     }
@@ -913,19 +916,25 @@ pub fn draw_view(app: &App, frame: &mut Frame, area: Rect, st: &mut crate::viewe
     let position = if st.hex {
         format!(" hex line {} / {}", st.top + 1, st.lines.len())
     } else {
-        format!(" line {} / {}", st.top + 1, st.lines.len())
+        let line = st.tree_cursor().unwrap_or(st.top) + 1;
+        format!(" line {line} / {}", st.lines.len())
     };
     let hint = if app.net.is_some() {
         "  Tab switch pane"
     } else {
         ""
     };
-    let md_hint = match (&st.md, formatted) {
-        (None, _) => "",
-        (Some(_), true) => "  F2 source",
-        (Some(_), false) => "  F2 formatted",
+    let md_hint = match (&st.md, &st.json, formatted) {
+        (None, None, _) => "",
+        (_, _, true) => "  F2 source",
+        (_, Some(_), false) => "  F2 tree",
+        (_, None, false) => "  F2 formatted",
     };
-    let footer = if st.query.is_empty() {
+    let footer = if let (Some(note), true) = (&st.note, st.query.is_empty()) {
+        format!("{position}  {note}  Ctrl-F search  Esc close{hint}")
+    } else if st.query.is_empty() && st.tree_cursor().is_some() {
+        format!("{position}{md_hint}  Right/Left open/close  Enter toggle  +/- all  Ctrl-F search  Esc close{hint}")
+    } else if st.query.is_empty() {
         format!(
             "{position}{md_hint}  Ctrl-F search  Up/Down PgUp/PgDn  Left/Right  Esc close{hint}"
         )
@@ -997,6 +1006,19 @@ fn styled_view_line(
         .fg(Color::White)
         .add_modifier(Modifier::BOLD);
     let offset = st.offset_of(line_no);
+    let selected = st.tree_cursor() == Some(line_no);
+    // 글자마다 색이 다른 화면에서는 검색 결과를 뒤집은 색으로 보여야 눈에 띈다.
+    let (hit_style, current_style) = if st.code.is_some() {
+        (
+            hit_style.add_modifier(Modifier::REVERSED),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        (hit_style, current_style)
+    };
     // 정리한 마크다운이면 글자마다 자기 스타일이 있고, 검색 결과 색은 그 위에 덮는다.
     let runs = st.line_runs(line_no);
     let mut cells: Vec<(char, Style)> = st.lines[line_no]
@@ -1009,6 +1031,14 @@ fn styled_view_line(
         .skip(offset)
         .take(width)
         .collect();
+    if selected {
+        // 커서 줄은 바탕색을 끝까지 채우고, 바탕에 묻히지 않게 글자는 흰색으로 쓴다.
+        let used: usize = cells.iter().map(|c| c.0.width().unwrap_or(0)).sum();
+        cells.extend(std::iter::repeat_n((' ', base), width.saturating_sub(used)));
+        for cell in &mut cells {
+            cell.1 = base.bg(color(app.cfg.theme.sel_bg));
+        }
+    }
     let first = st.hits.partition_point(|h| h.line < line_no);
     let end = st.hits.partition_point(|h| h.line <= line_no);
     for (k, hit) in st.hits[first..end].iter().enumerate() {
@@ -2891,6 +2921,9 @@ fn help_lines() -> Vec<String> {
         "  F2 / Ctrl-V  Open the built-in viewer (F2 is fixed)".to_string(),
         "  Text files show line numbers; binary files open as a hex dump".to_string(),
         "  Markdown (.md) opens formatted: F2 switches between formatted and source".to_string(),
+        "  JSON opens as a tree: Right opens, Left closes, Enter or click toggles,".to_string(),
+        "  + opens all, - closes all, Shift-Left/Right columns, F2 plain text".to_string(),
+        "  Source code files are colored (keywords, functions, strings, comments ...)".to_string(),
         "  Ctrl-F search (centered box): F3 next match, F4 or Shift-F3 previous".to_string(),
         "  Ubuntu's default terminal cannot send Shift-F3, so use F4 there".to_string(),
         "  Up/Down PgUp/PgDn or mouse wheel scroll, Left/Right columns, Esc close"
@@ -7412,5 +7445,133 @@ mod c26_ui_tests {
             assert!(st.ui_state().focus_right, "ui_state 에 포커스 포함");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod json_and_code_viewer_tests {
+    use crate::app::{App, Modal};
+    use crate::config::Config;
+    use crate::viewer::ViewState;
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::style::Color;
+    use ratatui::Terminal;
+
+    /// 화면을 그려 칸을 그대로 준다. (2026-12-23)
+    fn draw(app: &mut App) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// 화면에서 글자가 나온 첫 칸. (2026-12-23)
+    fn find(buf: &Buffer, text: &str) -> Option<(u16, u16)> {
+        let wanted: Vec<String> = text.chars().map(String::from).collect();
+        (0..20).find_map(|y| {
+            (0..160 - wanted.len() as u16)
+                .find(|x| (*x..).zip(&wanted).all(|(x, s)| buf[(x, y)].symbol() == s))
+                .map(|x| (x, y))
+        })
+    }
+
+    /// 키 하나를 누른다. (2026-12-23)
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// 그 칸을 왼쪽 클릭한다. (2026-12-23)
+    fn click(app: &mut App, (column, row): (u16, u16)) {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    /// JSON 은 트리로 열려 화살표와 클릭으로 열고 닫고, F2 로 원문을 본다. (2026-12-23)
+    #[test]
+    fn json_opens_as_a_tree_and_f2_shows_the_text() {
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        let text = "{\n  \"list\": [10, 20],\n  \"z\": 1\n}";
+        app.modal = Modal::View(ViewState::from_bytes("a.json", text.as_bytes()));
+        let buf = draw(&mut app);
+        assert!(find(&buf, "list: [2 items]").is_some() && find(&buf, "0: 10").is_none());
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        let buf = draw(&mut app);
+        assert!(find(&buf, "0: 10").is_some() && find(&buf, "F2 source").is_some());
+        let row = find(&buf, "list: [").unwrap();
+        assert_ne!(
+            buf[row].bg,
+            buf[(row.0, row.1 + 1)].bg,
+            "커서 줄은 바탕이 다르다"
+        );
+        click(&mut app, row);
+        assert!(find(&draw(&mut app), "0: 10").is_none(), "클릭하면 닫힌다");
+        press(&mut app, KeyCode::F(2));
+        let buf = draw(&mut app);
+        let key = find(&buf, "\"list\": [10, 20],").unwrap();
+        assert_eq!(buf[key].fg, Color::LightCyan);
+        assert!(find(&buf, "F2 tree").is_some());
+        press(&mut app, KeyCode::F(2));
+        press(&mut app, KeyCode::Enter);
+        assert!(find(&draw(&mut app), "1: 20").is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    /// 좌우 창의 트리는 누른 쪽만 움직이고 그 창이 포커스를 받는다. (2026-12-23)
+    #[test]
+    fn clicking_a_pane_tree_moves_the_focus() {
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        let mut st =
+            crate::remote_ui::RemotePaneState::new("nas", "/data", "/data", &["/".to_string()]);
+        st.view = Some(ViewState::from_bytes("r.json", b"{\"remote\":[7]}"));
+        app.net = Some(st);
+        app.local_view = Some(ViewState::from_bytes("l.json", b"{\"local\":[8]}"));
+        app.net_focus = false;
+        let at = find(&draw(&mut app), "remote: [").unwrap();
+        click(&mut app, at);
+        let buf = draw(&mut app);
+        assert!(app.net_focus && find(&buf, "0: 7").is_some());
+        assert!(find(&buf, "0: 8").is_none());
+        press(&mut app, KeyCode::Left);
+        assert!(find(&draw(&mut app), "0: 7").is_none());
+    }
+
+    /// 트리로 열 수 없는 JSON 은 이유와 함께 원문으로 연다. (2026-12-23)
+    #[test]
+    fn broken_json_shows_the_reason() {
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        app.modal = Modal::View(ViewState::from_bytes("a.json", b"{\"a\":\n1,,}"));
+        let buf = draw(&mut app);
+        assert!(find(&buf, "Not a JSON tree: missing key at line 2").is_some());
+        assert!(find(&buf, "1,,}").is_some());
+    }
+
+    /// 코드는 라인번호와 함께 색으로 구분되고, 화면 아래의 여러 줄 주석도 이어진다. (2026-12-23)
+    #[test]
+    fn code_is_drawn_with_colors() {
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        let text = format!(
+            "fn 한글run() {{ let s = \"text\"; }} // note\n/*{}\nstill\n*/ let",
+            "\n".repeat(60)
+        );
+        app.modal = Modal::View(ViewState::from_bytes("a.rs", text.as_bytes()));
+        let buf = draw(&mut app);
+        let color = |buf: &Buffer, text: &str| buf[find(buf, text).unwrap()].fg;
+        assert_eq!(color(&buf, "fn "), Color::LightMagenta);
+        assert_eq!(color(&buf, "run()"), Color::LightYellow);
+        assert_eq!(color(&buf, "\"text\""), Color::LightGreen);
+        assert_eq!(color(&buf, "// note"), Color::Gray);
+        press(&mut app, KeyCode::End);
+        let buf = draw(&mut app);
+        assert_eq!(color(&buf, "still"), Color::Gray);
+        assert_eq!(color(&buf, "let"), Color::LightMagenta);
     }
 }

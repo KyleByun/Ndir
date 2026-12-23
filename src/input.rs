@@ -1,6 +1,7 @@
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::layout::Rect;
 
 use crate::app::{
     ActionHit, App, BarMod, ChooseDirState, ConflictState, DirFocus, DrivesState, HelpState,
@@ -2589,7 +2590,7 @@ impl App {
         if self.task.is_some() {
             return;
         }
-        if self.wheel_view(ev) {
+        if self.wheel_view(ev) || self.click_view_tree(ev) {
             return;
         }
         if !matches!(self.modal, Modal::None) {
@@ -2665,6 +2666,40 @@ impl App {
                 st.scroll(delta, self.hits.view_h_local.max(1) as usize);
             }
             // 로컬 목록은 뷰어에 가려져 있으므로 다른 곳의 휠로도 움직이지 않는다.
+            return true;
+        }
+        false
+    }
+
+    /// 왼쪽 클릭이 JSON 트리의 항목이면 그 항목을 열거나 닫고 true. (2026-12-23)
+    /// 창 영역 뷰어면 키보드 포커스도 누른 창으로 옮긴다.
+    fn click_view_tree(&mut self, ev: MouseEvent) -> bool {
+        if ev.kind != MouseEventKind::Down(MouseButton::Left) {
+            return false;
+        }
+        let click = |st: &mut ViewState| {
+            let (x, y) = st.origin;
+            let area = Rect::new(x, y, st.width as u16, st.height as u16);
+            let hit = st.tree_cursor().is_some() && contains(area, ev.column, ev.row);
+            if hit {
+                st.click_tree((ev.row - y) as usize);
+            }
+            hit
+        };
+        match &mut self.modal {
+            Modal::View(st) => return click(st),
+            Modal::None => {}
+            _ => return false,
+        }
+        let Some(net) = self.net.as_mut() else {
+            return false;
+        };
+        if net.view.as_mut().is_some_and(click) {
+            self.net_focus = true;
+            return true;
+        }
+        if self.local_view.as_mut().is_some_and(click) {
+            self.net_focus = false;
             return true;
         }
         false
@@ -2966,6 +3001,10 @@ enum ViewKeyResult {
 fn view_key_action(st: &mut ViewState, key: KeyEvent, h: usize) -> ViewKeyResult {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    // JSON 트리에서는 화살표가 커서를 옮기고 항목을 열고 닫는다.
+    if st.tree_key(key, h) {
+        return ViewKeyResult::Stay;
+    }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') if !ctrl => ViewKeyResult::Close,
         // Ctrl-F: 검색어 입력창을 띄운다. 이전 검색어를 채워 두어 Enter 로 반복할 수 있게 한다.
@@ -2984,9 +3023,9 @@ fn view_key_action(st: &mut ViewState, key: KeyEvent, h: usize) -> ViewKeyResult
                 ViewKeyResult::Notice(st.not_found())
             }
         }
-        // F2: 마크다운의 정리 화면과 원문을 오간다.
+        // F2: 마크다운의 정리 화면이나 JSON 트리와 원문을 오간다.
         KeyCode::F(2) => {
-            st.toggle_markdown(h);
+            st.toggle_view(h);
             ViewKeyResult::Stay
         }
         KeyCode::Up => {

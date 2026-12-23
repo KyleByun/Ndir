@@ -397,6 +397,22 @@ well.
   Markdown markers or a phrase that wraps. Files above 2 MB, or ones that would become
   far too long when formatted, open as source only. Server files
   work the same way.
+- JSON files (`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, and one value per
+  line in `.jsonl`/`.ndjson`) open as a tree. `Up`/`Down` move, `Right` opens an object or
+  array (again: its first item), `Left` closes it or goes to the parent, `Enter`, `Space` or
+  a click toggles, `+` opens everything and `-` closes everything. `Left`/`Right` on a long
+  value and `Shift+Left`/`Shift+Right` anywhere scroll sideways. `F2` switches to the plain
+  text and back, keeping your place and what was open. Search also looks inside closed
+  items and opens them. Key order, repeated keys and numbers are shown as written; comments
+  and trailing commas are accepted. A file that is not valid JSON, or has more than a
+  million items, opens as text with the reason at the bottom.
+- Source code is colored: keywords, functions, types, strings, comments, numbers, constants,
+  variables, attributes/decorators and keys. C, C++, Objective-C, C#, Java, Kotlin, Scala,
+  Swift, Go, Rust, Python, GDScript (Godot), JavaScript, TypeScript, Ruby, PHP, Perl, Lua, shell, PowerShell,
+  batch, SQL, HTML, XML, Vue, CSS, SCSS, YAML, TOML, INI, JSON, Makefile, CMake, Dockerfile,
+  Dart, Haskell, R, Julia, Zig, Elixir, Protocol Buffers and Terraform are recognized by
+  name, or by the `#!` line when there is no extension. Coloring is based on the text alone,
+  so unusual syntax can be colored wrong. Lines over 20,000 bytes are left plain.
 - The mouse wheel scrolls three lines at a time. With the network window open, the viewer
   under the pointer scrolls, whichever pane has the focus.
 - When a match, or the text you were reading before `F2`, is far along a long line, only
@@ -1083,6 +1099,21 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   오갑니다. 코드는 줄바꿈하지 않으므로 긴 줄은 `Left`/`Right` 로 봅니다. 검색은
   화면에 보이는 글자에서 찾으므로 마크다운 기호나 줄이 나뉜 구절은 원문에서 찾습니다.
   2MB 를 넘거나 정리하면 지나치게 길어지는 파일은 원문으로만 엽니다. 서버 파일도 똑같이 동작합니다.
+- JSON 파일(`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, 줄마다 값이 하나인
+  `.jsonl`/`.ndjson`)은 트리로 엽니다. `Up`/`Down` 으로 이동하고, `Right` 는 객체나 배열을
+  열고(이미 열려 있으면 첫 항목으로), `Left` 는 닫거나 상위 항목으로 갑니다. `Enter`,
+  `Space`, 클릭으로도 열고 닫으며, `+` 는 모두 열기, `-` 는 모두 닫기입니다. 긴 값에서는
+  `Left`/`Right`, 어디서나 `Shift+Left`/`Shift+Right` 로 옆을 봅니다. `F2` 로 일반 텍스트와
+  트리를 오가며, 보던 자리와 열어 둔 상태가 남습니다. 검색은 닫힌 항목 속까지 찾아 열어
+  줍니다. 키 순서, 중복 키, 숫자 표기는 원문 그대로이고, 주석과 끝 쉼표도 받아 줍니다.
+  올바른 JSON 이 아니거나 항목이 백만 개를 넘으면 아래에 이유를 적고 텍스트로 엽니다.
+- 코드 파일은 키워드, 함수, 타입, 문자열, 주석, 숫자, 상수, 변수, 데코레이터·매크로, 키를
+  색으로 구분합니다. C, C++, Objective-C, C#, Java, Kotlin, Scala, Swift, Go, Rust, Python,
+  GDScript(Godot), JavaScript, TypeScript, Ruby, PHP, Perl, Lua, 셸, PowerShell, 배치, SQL, HTML, XML, Vue,
+  CSS, SCSS, YAML, TOML, INI, JSON, Makefile, CMake, Dockerfile, Dart, Haskell, R, Julia, Zig,
+  Elixir, Protocol Buffers, Terraform 을 파일 이름으로(확장자가 없으면 `#!` 줄로) 알아봅니다.
+  글자만 보고 칠하므로 드문 문법은 색이 틀릴 수 있습니다. 20,000바이트를 넘는 줄은 색 없이
+  보여 줍니다.
 - 마우스 휠로 세 줄씩 스크롤합니다. 네트워크 창이 열려 있으면 포커스와 상관없이 마우스가
   올라간 쪽 뷰어가 움직입니다.
 - 검색 결과나 `F2` 를 누르기 전에 보던 글자가 긴 줄의 먼 곳에 있으면 그 줄만 옆으로 넘겨

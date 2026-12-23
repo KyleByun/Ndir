@@ -2169,6 +2169,10 @@ mod tests {
             cur: 0,
             hex: false,
             md: None,
+            json: None,
+            code: None,
+            note: None,
+            origin: (0, 0),
         };
         st.set_query("hit");
         app.modal = Modal::View(st);

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,9 @@ use ratatui::style::Style;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use zip::ZipArchive;
 
+use crate::json_view::{self, JsonView};
 use crate::markdown;
+use crate::syntax::CodeView;
 
 pub const VIEW_LIMIT: u64 = 16 * 1024 * 1024;
 /// 이진 파일을 hex 로 보여 줄 때 읽는 최대 크기.
@@ -68,6 +71,14 @@ pub struct ViewState {
     pub hex: bool,
     /// 마크다운 파일이면 원문과 정리 상태.
     pub md: Option<MdView>,
+    /// JSON 파일이면 트리와 원문의 상태.
+    pub json: Option<Box<JsonView>>,
+    /// 색을 입혀 보여 줄 코드 파일이면 그 언어의 상태.
+    pub code: Option<CodeView>,
+    /// 하단에 덧붙일 알림(JSON 을 트리로 열지 못한 이유).
+    pub note: Option<String>,
+    /// 마지막으로 그린 본문의 왼쪽 위 칸(마우스 클릭 위치 계산용).
+    pub origin: (u16, u16),
 }
 
 impl ViewState {
@@ -125,7 +136,21 @@ impl ViewState {
             cur: 0,
             hex,
             md: None,
+            json: None,
+            code: None,
+            note: None,
+            origin: (0, 0),
         };
+        if !hex {
+            st.code = CodeView::for_file(name, &st.lines[0]);
+            if let Some(many) = json_view::json_name(name) {
+                match JsonView::new(&st.lines, many) {
+                    Ok(json) => st.json = json.map(Box::new),
+                    Err(why) => st.note = Some(format!("Not a JSON tree: {why}")),
+                }
+                st.toggle_json(1);
+            }
+        }
         if md {
             st.md = Some(MdView {
                 source: st.lines.clone(),
@@ -141,9 +166,16 @@ impl ViewState {
         st
     }
 
-    /// 정리한 마크다운 화면을 보여 주는 중인지 본다. 2026-12-22
+    /// 정리한 화면(마크다운이나 JSON 트리)을 보여 주는 중인지 본다. 2026-12-22
     pub fn is_formatted(&self) -> bool {
-        self.md.as_ref().is_some_and(|md| md.formatted)
+        self.md.as_ref().is_some_and(|md| md.formatted) || self.tree_cursor().is_some()
+    }
+
+    /// 정리한 화면과 원문을 바꾼다. 바꿀 화면이 없는 파일이면 그대로 둔다. (2026-12-23)
+    pub fn toggle_view(&mut self, height: usize) {
+        if !self.toggle_json(height) {
+            self.toggle_markdown(height);
+        }
     }
 
     /// 검색 결과가 없을 때의 알림. 정리 화면에는 기호가 없고 줄도 나뉘므로 원문을 권한다. 2026-12-22
@@ -156,12 +188,27 @@ impl ViewState {
         format!("Not found: {}{hint}", self.query)
     }
 
-    /// 정리한 줄의 (문자 수, 스타일) 구간. 원문이면 비어 있다. 2026-12-22
-    pub fn line_runs(&self, line: usize) -> &[(usize, Style)] {
-        self.md
-            .as_ref()
-            .and_then(|md| md.runs.get(line))
-            .map_or(&[], Vec::as_slice)
+    /// 정리한 줄이나 코드 줄의 (문자 수, 스타일) 구간. 색이 없는 줄이면 비어 있다. 2026-12-22
+    pub fn line_runs(&self, line: usize) -> Cow<'_, [(usize, Style)]> {
+        if let Some(md) = &self.md {
+            return Cow::Borrowed(md.runs.get(line).map_or(&[], Vec::as_slice));
+        }
+        if let Some(json) = self.json.as_ref().filter(|json| json.is_shown()) {
+            return Cow::Owned(json.line_runs(line));
+        }
+        match (&self.code, self.lines.get(line)) {
+            (Some(code), Some(text)) => Cow::Owned(code.line_runs(line, text)),
+            _ => Cow::Borrowed(&[]),
+        }
+    }
+
+    /// 그리기 직전에 부른다 — 화면에 보이는 코드 줄까지 해석해 둔다. (2026-12-23)
+    pub fn fit_code(&mut self, height: usize) {
+        if self.tree_cursor().is_none() {
+            if let Some(code) = self.code.as_mut() {
+                code.prepare(&self.lines, self.top + height);
+            }
+        }
     }
 
     /// 마크다운이면 정리 화면과 원문을 바꾼다. 마크다운이 아니면 false. 2026-12-22
@@ -220,7 +267,7 @@ impl ViewState {
     }
 
     /// 한 줄의 `from` 글자부터 `to` 글자 앞까지의 표시 폭. 2026-12-22
-    fn width_between(&self, line: usize, from: usize, to: usize) -> usize {
+    pub(crate) fn width_between(&self, line: usize, from: usize, to: usize) -> usize {
         let text = self.lines.get(line).map_or("", String::as_str);
         text.chars()
             .skip(from)
@@ -289,7 +336,7 @@ impl ViewState {
 
     /// 원문의 긴 줄에서 보던 글자가 화면 밖이면 그 줄만 그 글자까지 넘긴다. 2026-12-22
     /// `room` 은 본문 폭이다. 앞쪽 절반 안에 보이면 줄 처음부터 보여 준다.
-    fn reveal_column(&mut self, (line, column): markdown::Pos, room: usize) {
+    pub(crate) fn reveal_column(&mut self, (line, column): markdown::Pos, room: usize) {
         let Some(text) = self.lines.get(line) else {
             return;
         };
@@ -396,6 +443,7 @@ impl ViewState {
         let next = self.top as i32 + delta;
         self.top = next.clamp(0, max as i32) as usize;
         self.drop_shift(height);
+        self.drag_cursor(height);
     }
 
     /// 옆으로 넘긴 줄이 화면을 벗어났으면 되돌린다. 2026-12-22
@@ -440,7 +488,16 @@ impl ViewState {
         let needle: Vec<char> = self.query.chars().collect();
         let ignore_case = !self.query.chars().any(char::is_uppercase);
         for (line_no, line) in self.lines.iter().enumerate() {
+            // 트리에서는 이름과 값만 찾는다(표식·순번·항목 수는 문서의 글자가 아니다).
+            let tree = self.json.as_ref().filter(|json| json.is_shown());
+            let range = tree.map(|json| json.searchable(line_no));
             for start in line_matches(line, &needle, ignore_case) {
+                if range
+                    .as_ref()
+                    .is_some_and(|r| !holds(r, start, needle.len()))
+                {
+                    continue;
+                }
                 self.hits.push(Hit {
                     line: line_no,
                     start,
@@ -450,8 +507,15 @@ impl ViewState {
         }
     }
 
+    /// 화면 줄이 바뀐 뒤 같은 검색어의 결과를 다시 계산한다. (2026-12-23)
+    pub(crate) fn search_again(&mut self) {
+        let query = std::mem::take(&mut self.query);
+        self.set_query(&query);
+    }
+
     /// 현재 화면 위치에서 가장 가까운 검색 결과로 이동한다.
     pub fn find_from_view(&mut self, height: usize) -> bool {
+        self.open_matches(height);
         if self.hits.is_empty() {
             return false;
         }
@@ -466,6 +530,11 @@ impl ViewState {
 
     /// 다음(forward) / 이전 검색 결과로 이동하고 그 줄이 보이게 스크롤한다.
     pub fn find(&mut self, forward: bool, height: usize) -> bool {
+        if self.hits.is_empty() && self.tree_cursor().is_some() {
+            // 닫힌 묶음 속에만 있던 결과는 지금 처음 보이므로 건너뛰지 않는다.
+            return self.find_from_view(height);
+        }
+        self.open_matches(height);
         if self.hits.is_empty() {
             return false;
         }
@@ -492,6 +561,7 @@ impl ViewState {
         }
         self.drop_shift(height);
         self.reveal_hit(hit);
+        self.set_cursor(hit.line, h);
     }
 
     /// 검색 결과가 가로로 화면 밖이거나 잘렸으면 전체가 보이게 한다. 2026-12-22
@@ -579,6 +649,20 @@ fn hex_lines(bytes: &[u8]) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+/// 검색 결과가 그 글자 구간 안에 온전히 있는지. (2026-12-23)
+fn holds(range: &std::ops::Range<usize>, start: usize, len: usize) -> bool {
+    range.start <= start && start + len <= range.end
+}
+
+/// 한 줄의 `range` 글자 안에 검색어가 있는지(`set_query` 와 같은 규칙). (2026-12-23)
+pub(crate) fn has_match(line: &str, query: &str, range: &std::ops::Range<usize>) -> bool {
+    let needle: Vec<char> = query.chars().collect();
+    let ignore_case = !needle.iter().any(|c| c.is_uppercase());
+    line_matches(line, &needle, ignore_case)
+        .iter()
+        .any(|start| holds(range, *start, needle.len()))
 }
 
 /// 한 줄에서 바늘이 나오는 시작 위치(문자 인덱스)를 앞에서부터 모두 찾는다.
@@ -808,6 +892,10 @@ mod tests {
             cur: 0,
             hex: false,
             md: None,
+            json: None,
+            code: None,
+            note: None,
+            origin: (0, 0),
         }
     }
 
