@@ -582,6 +582,8 @@ fn main() -> io::Result<()> {
     let mut app = App::new(cfg, start);
     // NCD 크기 인덱스를 미리 읽어 둔다 — 첫 NCD 열기가 파일 파싱을 기다리지 않는다.
     std::thread::spawn(crate::size_index::prewarm);
+    // 취소된 작업이 기존 파일을 되돌리는 중이면 끝난 뒤에 나간다.
+    let _finish = task::FinishOverwrites;
     let mut terminal = init_terminal()?;
     if let Ok(true) = crossterm::terminal::supports_keyboard_enhancement() {
         app.keyboard_enhanced = true;

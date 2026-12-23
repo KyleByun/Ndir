@@ -184,6 +184,8 @@ pub struct UploadFile {
     pub rel: String,
     pub size: u64,
     pub mtime: Option<u64>,
+    /// 올릴 로컬 파일이 `rel` 과 다른 이름으로 있을 때의 경로(원격 이름을 로컬에서 쓸 수 없는 경우).
+    pub local: Option<std::path::PathBuf>,
 }
 
 impl CompareResult {
@@ -211,6 +213,7 @@ impl CompareResult {
                     rel: row.rel.clone(),
                     size: local.size,
                     mtime: local.mtime,
+                    local: None,
                 });
             }
         }
@@ -247,7 +250,7 @@ pub fn parent_dirs(rel: &str) -> Vec<String> {
 
 /// 로컬 트리(상대 경로 목록)와 읽지 못한 경로 목록.
 ///
-/// 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다. 권한 등으로 읽을 수 없는 항목은
+/// 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다. 건너뛴 링크와 읽을 수 없는 항목은
 /// 조용히 빼지 않고 경고로 돌려준다(비교가 불완전함을 사용자에게 알리기 위해).
 pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<WalkWarning>) {
     let mut out = Vec::new();
@@ -280,31 +283,18 @@ pub fn walk_local_names(
                 continue;
             }
         };
-        let is_link = link_md.file_type().is_symlink();
-        let md = if is_link {
-            std::fs::metadata(&abs).unwrap_or(link_md)
-        } else {
-            link_md
-        };
-        if md.is_dir() {
-            // 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다(기준 폴더 훑기와 같은 규칙).
-            if is_link {
-                continue;
+        match local_entry(&abs, link_md, name.clone()) {
+            Ok(entry) => {
+                if entry.is_dir {
+                    stack.push(PathBuf::from(name));
+                }
+                out.push(entry);
             }
-            out.push(TreeEntry {
+            Err(message) => warnings.push(WalkWarning {
+                side: WalkSide::Local,
                 rel: name.clone(),
-                size: 0,
-                mtime: mtime_secs(&md),
-                is_dir: true,
-            });
-            stack.push(PathBuf::from(name));
-        } else {
-            out.push(TreeEntry {
-                rel: name.clone(),
-                size: md.len(),
-                mtime: mtime_secs(&md),
-                is_dir: false,
-            });
+                message,
+            }),
         }
     }
     walk_local_dirs(root, &mut stack, cancel, &mut out, &mut warnings);
@@ -371,33 +361,48 @@ fn walk_local_dirs(
                     continue;
                 }
             };
-            let is_link = link_md.file_type().is_symlink();
-            let md = if is_link {
-                std::fs::metadata(entry.path()).unwrap_or(link_md)
-            } else {
-                link_md
-            };
-            if md.is_dir() {
-                if is_link {
-                    continue;
+            match local_entry(&entry.path(), link_md, child_posix.clone()) {
+                Ok(item) => {
+                    if item.is_dir {
+                        stack.push(child_rel);
+                    }
+                    out.push(item);
                 }
-                out.push(TreeEntry {
+                Err(message) => warnings.push(WalkWarning {
+                    side: WalkSide::Local,
                     rel: child_posix,
-                    size: 0,
-                    mtime: mtime_secs(&md),
-                    is_dir: true,
-                });
-                stack.push(child_rel);
-            } else {
-                out.push(TreeEntry {
-                    rel: child_posix,
-                    size: md.len(),
-                    mtime: mtime_secs(&md),
-                    is_dir: false,
-                });
+                    message,
+                }),
             }
         }
     }
+}
+
+/// 폴더 링크는 순환을 막기 위해 따라가지 않는다. 결과에 적는 이유.
+const FOLDER_LINK: &str = "link to a folder, not followed";
+
+/// 로컬 항목 하나의 정보. 링크면 가리키는 파일의 크기와 시각을 쓴다. (2026-12-23)
+///
+/// 폴더 링크·깨진 링크·특수 파일 링크는 다루지 않고 이유를 돌려준다.
+fn local_entry(path: &Path, link_md: std::fs::Metadata, rel: String) -> Result<TreeEntry, String> {
+    let md = if link_md.file_type().is_symlink() {
+        let md = std::fs::metadata(path).map_err(|e| format!("broken link ({e})"))?;
+        if md.is_dir() {
+            return Err(FOLDER_LINK.to_string());
+        }
+        if !md.is_file() {
+            return Err("link to a special file".to_string());
+        }
+        md
+    } else {
+        link_md
+    };
+    Ok(TreeEntry {
+        rel,
+        size: if md.is_dir() { 0 } else { md.len() },
+        mtime: mtime_secs(&md),
+        is_dir: md.is_dir(),
+    })
 }
 
 /// 파일의 수정 시각(유닉스 초).
@@ -437,7 +442,17 @@ pub async fn walk_remote_with_progress(
     }
     let entries = sftp::list_dir(sftp, root, true).await?;
     let mut stack: Vec<String> = Vec::new();
-    collect_remote(entries, "", &mut out, &mut stack);
+    collect_remote(
+        sftp,
+        root,
+        entries,
+        "",
+        cancel,
+        &mut out,
+        &mut stack,
+        &mut warnings,
+    )
+    .await;
     let mut files = file_count(&out);
     on_files(files);
     walk_remote_dirs(
@@ -486,9 +501,14 @@ pub async fn walk_remote_names(
                 });
                 stack.push(name.clone());
             }
-            Ok(Some(m)) if m.is_dir => {
-                // 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다(기준 폴더 훑기와 같은 규칙).
-            }
+            Ok(Some(m)) if m.is_symlink => match linked_file(sftp, &path, name.clone()).await {
+                Ok(entry) => out.push(entry),
+                Err(message) => warnings.push(WalkWarning {
+                    side: WalkSide::Remote,
+                    rel: name.clone(),
+                    message,
+                }),
+            },
             Ok(Some(m)) => {
                 out.push(TreeEntry {
                     rel: name.clone(),
@@ -517,14 +537,39 @@ pub async fn walk_remote_names(
     Ok((out, warnings, missing))
 }
 
-/// 폴더 목록 응답에서 항목을 모으고 하위 폴더를 스택에 넣는다(숨김·임시 파일 제외).
-fn collect_remote(
+/// 원격 링크가 가리키는 파일의 정보. 폴더 링크 등 따라가지 않는 것은 이유를 돌려준다.
+/// (2026-12-23)
+async fn linked_file(sftp: &SftpSession, path: &str, rel: String) -> Result<TreeEntry, String> {
+    let target = sftp::follow_link(sftp, path).await?;
+    if target.is_dir {
+        return Err(FOLDER_LINK.to_string());
+    }
+    Ok(TreeEntry {
+        rel,
+        size: target.size,
+        mtime: target.mtime,
+        is_dir: false,
+    })
+}
+
+/// 폴더 목록 응답에서 항목을 모으고 하위 폴더를 스택에 넣는다(임시 파일 제외).
+///
+/// 목록에는 링크 자체의 크기가 오므로, 링크는 가리키는 파일의 정보를 다시 읽는다.
+#[allow(clippy::too_many_arguments)]
+async fn collect_remote(
+    sftp: &SftpSession,
+    root: &str,
     entries: Vec<sftp::RemoteEntry>,
     rel: &str,
+    cancel: &AtomicBool,
     out: &mut Vec<TreeEntry>,
     stack: &mut Vec<String>,
+    warnings: &mut Vec<WalkWarning>,
 ) {
     for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         if sftp::is_temp_name(&entry.name) {
             continue;
         }
@@ -533,21 +578,26 @@ fn collect_remote(
         } else {
             format!("{rel}/{}", entry.name)
         };
-        if entry.is_dir && !entry.is_symlink {
-            out.push(TreeEntry {
-                rel: child_rel.clone(),
-                size: 0,
-                mtime: entry.mtime,
-                is_dir: true,
-            });
+        if entry.is_symlink {
+            let path = super::remote_join(root, &child_rel);
+            match linked_file(sftp, &path, child_rel.clone()).await {
+                Ok(item) => out.push(item),
+                Err(message) => warnings.push(WalkWarning {
+                    side: WalkSide::Remote,
+                    rel: child_rel,
+                    message,
+                }),
+            }
+            continue;
+        }
+        out.push(TreeEntry {
+            rel: child_rel.clone(),
+            size: if entry.is_dir { 0 } else { entry.size },
+            mtime: entry.mtime,
+            is_dir: entry.is_dir,
+        });
+        if entry.is_dir {
             stack.push(child_rel);
-        } else if !entry.is_dir {
-            out.push(TreeEntry {
-                rel: child_rel,
-                size: entry.size,
-                mtime: entry.mtime,
-                is_dir: false,
-            });
         }
     }
 }
@@ -581,7 +631,7 @@ async fn walk_remote_dirs(
             }
         };
         let before = out.len();
-        collect_remote(entries, &rel, out, stack);
+        collect_remote(sftp, root, entries, &rel, cancel, out, stack, warnings).await;
         *files += file_count(&out[before..]);
         on_files(*files);
     }
@@ -689,7 +739,7 @@ fn push_chars(
 pub fn warnings_lines(warnings: &[WalkWarning]) -> Vec<String> {
     let mut lines: Vec<String> = vec![
         format!(
-            "{} item(s) could not be read — this compare is incomplete.",
+            "{} item(s) could not be read or followed — this compare is incomplete.",
             warnings.len()
         ),
         String::new(),

@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
+
+use crate::fsutil;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictChoice {
@@ -162,9 +164,34 @@ struct Worker {
     skipped: u64,
     /// 이동에서 이미 덮어쓰기를 승인한 대상 — 복사 대체 경로에서 또 묻지 않는다.
     approved_dst: Option<PathBuf>,
+    /// 지금 복사하는 항목의 실제 경로 — 그 안으로 복사하면 끝없이 반복되므로 막는다.
+    root: Option<PathBuf>,
+    /// 이미 있는 파일은 바꿔치기하지 않고 내용만 써 넣는다(권한·ACL·소유자 유지).
+    in_place: bool,
 }
 
 impl Worker {
+    fn new(tx: Sender<TaskMsg>, cancel: Arc<AtomicBool>) -> Worker {
+        Worker {
+            tx,
+            cancel,
+            done: 0,
+            total: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+            last_report: std::time::Instant::now(),
+            written_of_current: 0,
+            overwrite_all: false,
+            skip_all: false,
+            errors: Vec::new(),
+            copied: 0,
+            skipped: 0,
+            approved_dst: None,
+            root: None,
+            in_place: false,
+        }
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -231,12 +258,22 @@ impl Worker {
         }
     }
 
+    /// 파일 하나를 복사한다. `false` 는 **취소**일 때만 돌려준다 — 실패는 오류로 남기고
+    /// 다음 항목으로 넘어가게 한다.
     fn copy_file(&mut self, src: &Path, dst: &Path) -> bool {
         if self.cancelled() {
             return false;
         }
         let size = fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0);
-        if dst.exists() {
+        if fsutil::same_file(src, dst) {
+            self.errors.push(format!(
+                "{}: source and destination are the same file",
+                src.display()
+            ));
+            self.finish_bytes(src, size);
+            return true;
+        }
+        if taken(dst) {
             match self.ask(src, dst) {
                 ConflictChoice::Overwrite | ConflictChoice::OverwriteAll => {}
                 ConflictChoice::Skip | ConflictChoice::SkipAll => {
@@ -271,9 +308,58 @@ impl Worker {
                     self.errors.push(format!("{}: {e}", src.display()));
                 }
                 self.finish_bytes(src, size.saturating_sub(self.written_of_current));
-                false
+                !cancelled_here
             }
         }
+    }
+
+    /// 심볼릭 링크를 링크 그대로 복사한다(대상 폴더의 내용은 따라가지 않는다).
+    ///
+    /// 링크를 만들 수 없는 곳(FAT 드라이브·Windows 권한)에서는 파일 링크만 내용으로 복사한다.
+    fn copy_link(&mut self, src: &Path, dst: &Path) -> bool {
+        if self.cancelled() {
+            return false;
+        }
+        let size = fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0);
+        // 링크가 가리키는 파일 자체를 그 링크로 바꾸면 내용이 사라진다.
+        if fsutil::same_file(src, dst) && !fsutil::is_symlink(dst) {
+            self.errors.push(format!(
+                "{}: the link points to the destination itself",
+                src.display()
+            ));
+            self.finish_bytes(src, size);
+            return true;
+        }
+        if taken(dst) {
+            match self.ask(src, dst) {
+                ConflictChoice::Overwrite | ConflictChoice::OverwriteAll => {}
+                ConflictChoice::Skip | ConflictChoice::SkipAll => {
+                    self.skipped += 1;
+                    self.finish_bytes(src, size);
+                    return true;
+                }
+                ConflictChoice::Cancel => return false,
+            }
+        }
+        self.written_of_current = 0;
+        let mut result = match create_temp_link(src, dst) {
+            Ok(tmp) => replace_with(&tmp, dst).inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            }),
+            Err(e) => Err(e),
+        };
+        if result.is_err() && fs::metadata(src).is_ok_and(|m| m.is_file()) {
+            result = self.stream_copy(src, dst).map(|_| ());
+        }
+        match result {
+            Ok(()) => self.copied += 1,
+            Err(e) if self.cancelled() && e.kind() == std::io::ErrorKind::Interrupted => {
+                return false
+            }
+            Err(e) => self.errors.push(format!("{}: {e}", src.display())),
+        }
+        self.finish_bytes(src, size.saturating_sub(self.written_of_current));
+        true
     }
 
     /// 파일을 1MiB 씩 읽어 쓰면서 진행률을 알린다. 큰 파일도 복사되는 양이 보인다.
@@ -282,11 +368,33 @@ impl Worker {
     /// 취소·실패로 중간에 멈춰도 대상이 잘리지 않도록 **임시 파일**에 먼저 쓰고,
     /// 완주했을 때만 대상 자리로 옮긴다. 실패하면 임시 파일을 지운다.
     fn stream_copy(&mut self, src: &Path, dst: &Path) -> std::io::Result<u64> {
-        use std::io::{Read, Write};
+        self.written_of_current = 0;
         let mut input = fs::File::open(src)?;
+        let perms = fs::metadata(src).ok().map(|md| md.permissions());
+        self.stream_to(&mut input, src, dst, perms)
+    }
+
+    /// `input` 을 끝까지 읽어 임시 파일에 쓴 뒤 `dst` 자리로 옮긴다(`label` 은 진행 표시용).
+    /// `in_place` 면 이미 있는 파일은 바꿔치기하지 않고 그 파일에 써 넣는다.
+    fn stream_to(
+        &mut self,
+        input: &mut dyn std::io::Read,
+        label: &Path,
+        dst: &Path,
+        perms: Option<fs::Permissions>,
+    ) -> std::io::Result<u64> {
+        use std::io::Write;
         // 임시 파일은 `create_new` 로 새로 만든다 — 같은 이름의 기존 파일이나
         // 심볼릭 링크가 있어도 그것을 자르거나 덮어쓰지 않는다.
-        let (tmp, mut output) = create_temp(dst)?;
+        let into_existing =
+            self.in_place && fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_file());
+        let mode = if into_existing {
+            // 폴더의 기본 ACL 이 물려준 사용자에게도 열리지 않도록 본인만 읽게 한다.
+            Some(PRIVATE_MODE)
+        } else {
+            perms.as_ref().and_then(unix_mode)
+        };
+        let (tmp, mut output) = create_temp(dst, mode)?;
         let mut created = true;
         let result = (|| -> std::io::Result<u64> {
             let mut buf = vec![0u8; COPY_CHUNK];
@@ -306,15 +414,21 @@ impl Worker {
                 output.write_all(&buf[..n])?;
                 written += n as u64;
                 self.written_of_current += n as u64;
-                self.add_bytes(n as u64, src);
+                self.add_bytes(n as u64, label);
             }
             output.flush()?;
-            if let Ok(md) = fs::metadata(src) {
-                let _ = fs::set_permissions(&tmp, md.permissions());
+            if let (Some(perms), false) = (&perms, into_existing) {
+                let _ = fs::set_permissions(&tmp, perms.clone());
             }
             Ok(written)
         })();
+        drop(output);
         match result {
+            // 임시 파일은 `write_into` 가 지운다.
+            Ok(written) if into_existing => {
+                created = false;
+                write_into(&tmp, dst, perms, &self.cancel).map(|_| written)
+            }
             Ok(written) => match replace_with(&tmp, dst) {
                 Ok(()) => {
                     created = false;
@@ -337,6 +451,21 @@ impl Worker {
         if self.cancelled() {
             return false;
         }
+        // 링크나 다른 마운트 경로를 거쳐 자기 자신이나 자기 안으로 복사하면 끝없이 반복되고,
+        // 이동이면 원본까지 지워진다.
+        let into_itself = fsutil::same_file(src, dst)
+            || match (&self.root, fsutil::real_path(dst)) {
+                (Some(root), Some(real)) => real.starts_with(root),
+                _ => false,
+            };
+        if into_itself {
+            self.errors.push(format!(
+                "{}: cannot copy a folder into itself ({})",
+                src.display(),
+                dst.display()
+            ));
+            return true;
+        }
         // 같은 이름의 파일이 있으면 지우지 않고, 다 복사될 때까지 백업으로 보관한다.
         let existed_before = dst.exists();
         let mut backup: Option<PathBuf> = None;
@@ -357,24 +486,32 @@ impl Worker {
             }
         }
         let errors_before = self.errors.len();
+        let copied_before = self.copied;
         if let Err(e) = fs::create_dir_all(dst) {
             self.errors.push(format!("{}: {e}", dst.display()));
             self.restore_backup(backup, dst);
             return true;
         }
         let ok = self.copy_children(src, dst);
-        // 조금이라도 실패했으면 백업을 되돌린다(기존 파일을 잃지 않는다).
-        let clean = ok && !self.cancelled() && self.errors.len() == errors_before;
-        if clean {
-            if let Some(path) = backup {
-                let _ = fs::remove_file(&path);
-            }
-        } else {
-            // 우리가 새로 만든 폴더만 지운다 — 원래 있던 폴더(합치기)는 건드리지 않는다.
-            if !existed_before {
-                let _ = fs::remove_dir_all(dst);
+        let cancelled = !ok || self.cancelled();
+        if backup.is_some() && (cancelled || self.errors.len() > errors_before) {
+            // 파일을 폴더로 바꾸던 중이면 조금이라도 실패했을 때 원래 파일을 되돌린다.
+            // 그러면 복사한 것이 남지 않으므로 갯수에서 빼고 그 사실을 알린다.
+            self.copied = copied_before;
+            if !cancelled {
+                self.errors.push(format!(
+                    "{}: folder not copied, the existing file was kept",
+                    dst.display()
+                ));
             }
             self.restore_backup(backup, dst);
+        } else if let Some(path) = backup {
+            let _ = fs::remove_file(&path);
+        } else if cancelled && !existed_before {
+            // 취소하면 우리가 새로 만든 폴더만 지운다 — 원래 있던 폴더(합치기)는 그대로 둔다.
+            // 실패는 취소와 다르다: 이미 복사한 파일을 남긴다.
+            self.copied = copied_before;
+            let _ = fs::remove_dir_all(dst);
         }
         ok
     }
@@ -414,6 +551,10 @@ impl Worker {
                 if !self.copy_dir(&child, &target) {
                     return false;
                 }
+            } else if md.file_type().is_symlink() {
+                if !self.copy_link(&child, &target) {
+                    return false;
+                }
             } else if !self.copy_file(&child, &target) {
                 return false;
             }
@@ -444,7 +585,7 @@ impl Worker {
         }
         // rename 은 원본이 사라진 뒤라 크기를 못 재므로 미리 구해 둔다.
         let whole = total_bytes(&[src.to_path_buf()], &AtomicBool::new(false));
-        if dst.exists() {
+        if taken(dst) {
             match self.ask(src, dst) {
                 // 기존 대상은 지우지 않는다 — rename 이 원자적으로 갈아 끼우고,
                 // 그게 안 되는 경우(다른 파일시스템 등)는 아래 복사 경로가
@@ -474,6 +615,8 @@ impl Worker {
         let copied_ok = if md.is_dir() && !md.file_type().is_symlink() {
             // 폴더는 기존 폴더에 합친다(안의 파일들은 각자 임시 파일로 교체된다).
             self.copy_dir(src, dst)
+        } else if md.file_type().is_symlink() {
+            self.copy_link(src, dst)
         } else {
             self.copy_file(src, dst)
         };
@@ -494,6 +637,11 @@ impl Worker {
         } else if self.skipped > skipped_before {
             let _ = self.tx.send(TaskMsg::Info(format!(
                 "Some files skipped; source kept: {}",
+                src.display()
+            )));
+        } else if self.errors.len() > errors_before {
+            let _ = self.tx.send(TaskMsg::Info(format!(
+                "Some files failed; source kept: {}",
                 src.display()
             )));
         }
@@ -563,15 +711,50 @@ impl Worker {
         let mut summary = format!("{verb} {word}: {} item(s)", self.copied);
         if !self.errors.is_empty() {
             summary.push_str(&format!(", {} failed", self.errors.len()));
-            let head: Vec<String> = self.errors.iter().take(5).cloned().collect();
+            let mut head: Vec<String> = self.errors.iter().take(5).cloned().collect();
+            if self.errors.len() > head.len() {
+                head.push(format!("... and {} more", self.errors.len() - head.len()));
+            }
             let _ = self.tx.send(TaskMsg::Info(head.join("\n")));
         }
         let _ = self.tx.send(TaskMsg::Done { summary });
     }
 }
 
+/// 그 자리에 무엇이든 있는지(깨진 링크도 있는 것으로 본다).
+fn taken(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// `src` 링크와 같은 곳을 가리키는 새 링크를 대상 옆 임시 이름으로 만든다.
+fn create_temp_link(src: &Path, dst: &Path) -> std::io::Result<PathBuf> {
+    let points_to = fs::read_link(src)?;
+    for n in 0..TEMP_TRIES {
+        let path = sibling(dst, &format!("{n}.part"));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&points_to, &path);
+        #[cfg(windows)]
+        let made = if src.is_dir() {
+            std::os::windows::fs::symlink_dir(&points_to, &path)
+        } else {
+            std::os::windows::fs::symlink_file(&points_to, &path)
+        };
+        match made {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free temporary name next to the target",
+    ))
+}
+
 /// 임시 파일 이름을 몇 번까지 비켜 가며 시도할지.
 const TEMP_TRIES: u32 = 100;
+/// 본인만 읽고 쓰는 유닉스 권한.
+const PRIVATE_MODE: u32 = 0o600;
 
 /// 대상과 같은 폴더의 임시 경로 — 같은 폴더여야 rename 이 원자적이다.
 fn sibling(dst: &Path, tag: &str) -> PathBuf {
@@ -588,19 +771,274 @@ fn sibling(dst: &Path, tag: &str) -> PathBuf {
 
 /// 임시 파일을 **새로** 만든다. 같은 이름이 있으면 다음 번호를 쓴다.
 /// `create_new` 라 기존 파일이나 심볼릭 링크를 자르지 않는다.
-fn create_temp(dst: &Path) -> std::io::Result<(PathBuf, fs::File)> {
-    create_temp_tag(dst, "part")
+///
+/// `mode` 는 내용에 줄 유닉스 권한이다. 쓰는 동안에도 그보다 많은 사용자에게 열리지 않게 만든다.
+fn create_temp(dst: &Path, mode: Option<u32>) -> std::io::Result<(PathBuf, fs::File)> {
+    create_temp_tag(dst, "part", mode)
+}
+
+/// 유닉스 권한 비트. 유닉스가 아니면 None. (2026-12-23)
+fn unix_mode(perms: &fs::Permissions) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(perms.mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = perms;
+        None
+    }
+}
+
+/// 기존 파일에 써 넣는 동안 읽기 잠금을 잡는다. 프로그램은 이 잠금이 풀린 뒤에 끝난다.
+static OVERWRITING: RwLock<()> = RwLock::new(());
+
+/// 기존 파일을 쓰거나 되돌리는 중이면 끝날 때까지 기다리고, 새로 시작하지 못하게 한다.
+/// (2026-12-23)
+fn wait_for_overwrites() -> RwLockWriteGuard<'static, ()> {
+    if let Ok(guard) = OVERWRITING.try_write() {
+        return guard;
+    }
+    eprintln!("ndir: finishing the file being written...");
+    OVERWRITING.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `main` 이 어떤 이유로 끝나든(화면 오류 포함) 쓰던 파일을 마저 정리하게 한다. (2026-12-23)
+pub struct FinishOverwrites;
+
+impl Drop for FinishOverwrites {
+    fn drop(&mut self) {
+        std::mem::forget(wait_for_overwrites());
+    }
+}
+
+/// 같은 종류의 오류에 설명을 붙인다.
+fn explain(e: std::io::Error, text: std::fmt::Arguments) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{e} — {text}"))
+}
+
+/// `input` 을 끝까지 `output` 에 옮긴다. 조각마다 취소를 확인한다. (2026-12-23)
+fn copy_chunks(
+    input: &mut fs::File,
+    output: &mut fs::File,
+    cancel: &AtomicBool,
+    mut after_chunk: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<u64> {
+    use std::io::{ErrorKind, Read, Write};
+    let mut buf = vec![0u8; COPY_CHUNK];
+    let mut written = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = match input.read(&mut buf) {
+            Ok(0) => return Ok(written),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        output.write_all(&buf[..n])?;
+        written += n as u64;
+        after_chunk()?;
+    }
+}
+
+/// 다 받은 임시 파일의 내용을 기존 파일에 써 넣고 임시 파일을 지운다. (2026-12-23)
+///
+/// 파일을 바꿔치기하지 않으므로 ACL·소유자가 남는다. `perms` 가 있으면 그 권한으로 바꾼다.
+/// 먼저 옛 내용을 `.bak` 에 복사해 두고, 오류나 취소로 멈추면 내용과 권한을 되돌린다.
+fn write_into(
+    tmp: &Path,
+    dst: &Path,
+    perms: Option<fs::Permissions>,
+    cancel: &AtomicBool,
+) -> std::io::Result<()> {
+    let _busy = OVERWRITING.read().unwrap_or_else(|e| e.into_inner());
+    let result = overwrite(tmp, dst, perms, cancel);
+    let _ = fs::remove_file(tmp);
+    result
+}
+
+/// `write_into` 의 본체. 임시 파일은 부르는 쪽이 지운다. (2026-12-23)
+fn overwrite(
+    tmp: &Path,
+    dst: &Path,
+    perms: Option<fs::Permissions>,
+    cancel: &AtomicBool,
+) -> std::io::Result<()> {
+    use std::io::Seek;
+    let not_changed = |e| explain(e, format_args!("the existing file was not changed"));
+    let mut input = fs::File::open(tmp).map_err(not_changed)?;
+    let mut output = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dst)
+        .map_err(not_changed)?;
+    let old = output.metadata().map_err(not_changed)?;
+    if let Some(perms) = &perms {
+        if let Err(e) = limit_access(&output, &old.permissions(), perms, &input, dst) {
+            let _ = output.set_permissions(old.permissions());
+            return Err(not_changed(e));
+        }
+    }
+    let backup = match back_up(&mut output, dst, cancel) {
+        Ok(backup) => backup,
+        Err(e) => {
+            let _ = output.set_permissions(old.permissions());
+            return Err(not_changed(e));
+        }
+    };
+    // 먼저 비우지 않고 덮어써야 디스크가 거의 찼을 때 기존 공간을 다시 쓸 수 있다.
+    let written = output
+        .rewind()
+        .and_then(|()| copy_chunks(&mut input, &mut output, cancel, || fault(Step::Write, dst)))
+        .and_then(|n| output.set_len(n))
+        .and_then(|()| match perms {
+            Some(perms) if output.metadata()?.permissions() != perms => {
+                fault(Step::FinalMode, dst)?;
+                output.set_permissions(perms)
+            }
+            _ => Ok(()),
+        });
+    let Err(e) = written else {
+        let _ = fs::remove_file(&backup);
+        return Ok(());
+    };
+    match put_back(&backup, &mut output, &old, dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Err(explain(e, format_args!("the existing file was restored")))
+        }
+        // 취소 중이어도 조용히 넘어가지 않도록 `Interrupted` 가 아닌 오류로 알린다.
+        Err(why) => Err(std::io::Error::other(format!(
+            "{e} — the existing file could not be restored ({why}), its old content is kept at {}",
+            backup.display()
+        ))),
+    }
+}
+
+/// 새 내용을 쓰기 전에 기존 파일을 옛 권한과 새 권한의 공통 부분으로 좁힌다. (2026-12-23)
+///
+/// 좁히지 못하면 오류다. 권한을 저장하지 못하는 드라이브(FAT 등)에서는 임시 파일도 이미
+/// 같은 권한으로 열려 있으므로 그대로 쓴다.
+fn limit_access(
+    output: &fs::File,
+    old: &fs::Permissions,
+    new: &fs::Permissions,
+    tmp: &fs::File,
+    dst: &Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if old != new {
+        use std::os::unix::fs::PermissionsExt;
+        let both = old.mode() & new.mode() & 0o777;
+        fault(Step::Limit, dst)?;
+        output.set_permissions(fs::Permissions::from_mode(both))?;
+        let is_wider = |f: &fs::File, than: u32| {
+            f.metadata()
+                .map(|m| m.permissions().mode() & 0o777 & !than != 0)
+        };
+        if is_wider(output, both)? && !is_wider(tmp, PRIVATE_MODE)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "its permissions cannot be changed",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (output, old, new, tmp, dst);
+    Ok(())
+}
+
+/// 기존 파일의 내용을 대상 옆의 본인만 읽는 `.bak` 파일에 복사한다. (2026-12-23)
+fn back_up(old: &mut fs::File, dst: &Path, cancel: &AtomicBool) -> std::io::Result<PathBuf> {
+    let (path, mut file) = create_temp_tag(dst, "bak", Some(PRIVATE_MODE))?;
+    match copy_chunks(old, &mut file, cancel, || fault(Step::BackUp, dst)) {
+        Ok(_) => Ok(path),
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            Err(e)
+        }
+    }
+}
+
+/// 옛 내용·권한·수정 시각을 되돌린다. 취소 중이어도 끝까지 한다. (2026-12-23)
+fn put_back(
+    backup: &Path,
+    output: &mut fs::File,
+    old: &fs::Metadata,
+    dst: &Path,
+) -> std::io::Result<()> {
+    use std::io::Seek;
+    fault(Step::Restore, dst)?;
+    let mut input = fs::File::open(backup)?;
+    output.rewind()?;
+    let n = std::io::copy(&mut input, output)?;
+    output.set_len(n)?;
+    if output.metadata()?.permissions() != old.permissions() {
+        output.set_permissions(old.permissions())?;
+    }
+    if let Ok(time) = old.modified() {
+        let _ = output.set_modified(time);
+    }
+    Ok(())
+}
+
+/// 기존 파일에 써 넣는 단계. 테스트가 단계마다 오류를 넣을 때 쓴다.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Limit,
+    BackUp,
+    Write,
+    FinalMode,
+    Restore,
+}
+
+/// 테스트에서 `dst` 의 이 단계에 걸어 둔 오류를 낸다. 실제 프로그램에서는 아무것도 하지 않는다.
+fn fault(step: Step, dst: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    tests::injected(step, dst)?;
+    let _ = (step, dst);
+    Ok(())
+}
+
+/// 덮어쓸 파일의 권한(링크면 가리키는 파일의 것). 유닉스가 아니면 옮길 권한이 없다.
+/// (2026-12-23)
+fn existing_permissions(dst: &Path) -> Option<fs::Permissions> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let md = fs::metadata(dst).ok().filter(|m| m.is_file())?;
+        Some(fs::Permissions::from_mode(md.permissions().mode() & 0o777))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dst;
+        None
+    }
 }
 
 /// 태그를 붙인 임시 파일을 새로 만든다(`create_new` — 기존 파일·링크를 건드리지 않는다).
-fn create_temp_tag(dst: &Path, tag: &str) -> std::io::Result<(PathBuf, fs::File)> {
+fn create_temp_tag(
+    dst: &Path,
+    tag: &str,
+    mode: Option<u32>,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode | PRIVATE_MODE);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     for n in 0..TEMP_TRIES {
         let path = sibling(dst, &format!("{n}.{tag}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
+        match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -617,7 +1055,7 @@ fn create_temp_tag(dst: &Path, tag: &str) -> std::io::Result<(PathBuf, fs::File)
 /// 백업 경로도 `create_temp` 처럼 비어 있는 이름을 먼저 차지해 두므로, 남아 있던
 /// 백업 파일을 덮어쓰지 않는다(차지한 파일은 지우고 그 자리로 rename 한다).
 fn stash(dst: &Path) -> std::io::Result<PathBuf> {
-    let (placeholder, file) = create_temp_tag(dst, "bak")?;
+    let (placeholder, file) = create_temp_tag(dst, "bak", None)?;
     drop(file);
     // 예약한 자리로 **그대로** rename 한다. Unix 는 원자적으로 우리가 만든 빈 파일을
     // 대체하므로, 그 사이에 다른 파일이 끼어들 틈이 없다(지웠다 다시 옮기지 않는다).
@@ -716,22 +1154,9 @@ pub fn spawn_transfer(sources: Vec<PathBuf>, dest: PathBuf, move_mode: bool) -> 
             });
             return;
         }
-        let mut w = Worker {
-            tx: tx.clone(),
-            cancel: cancel_worker,
-            done: 0,
-            total,
-            done_bytes: 0,
-            total_bytes: bytes_total,
-            last_report: std::time::Instant::now(),
-            written_of_current: 0,
-            overwrite_all: false,
-            skip_all: false,
-            errors: Vec::new(),
-            copied: 0,
-            skipped: 0,
-            approved_dst: None,
-        };
+        let mut w = Worker::new(tx, cancel_worker);
+        w.total = total;
+        w.total_bytes = bytes_total;
         // 세어 둔 값을 화면에 알린다(그 전까지는 "Preparing…").
         w.report(Path::new(""), true);
         let mut ok = true;
@@ -741,13 +1166,17 @@ pub fn spawn_transfer(sources: Vec<PathBuf>, dest: PathBuf, move_mode: bool) -> 
                 break;
             }
             let name = src.file_name().map(PathBuf::from).unwrap_or_default();
-            let self_copy = !move_mode && dest.join(&name) == *src;
+            // 같은 폴더인지는 링크를 풀어 견준다(링크 경로로 고른 같은 폴더도 자기 자신이다).
+            let same_dir = dest.join(&name) == *src
+                || src.parent().is_some_and(|p| fsutil::same_file(p, &dest));
+            let self_copy = !move_mode && same_dir;
+            w.root = fsutil::real_path(src);
             let target = if self_copy {
                 unique_target(&dest, &name, true)
             } else {
                 dest.join(&name)
             };
-            if move_mode && target == *src {
+            if move_mode && same_dir {
                 w.skipped += 1;
                 let bytes = total_bytes(&[src.clone()], &AtomicBool::new(false));
                 w.finish_bytes(src, bytes);
@@ -757,6 +1186,9 @@ pub fn spawn_transfer(sources: Vec<PathBuf>, dest: PathBuf, move_mode: bool) -> 
                 w.move_item(src, &target)
             } else if src.is_dir() {
                 w.copy_dir(src, &target)
+            } else if fsutil::is_symlink(src) && !src.exists() {
+                // 가리키는 곳이 없는 링크는 읽을 내용이 없으므로 링크 그대로 복사한다.
+                w.copy_link(src, &target)
             } else {
                 w.copy_file(src, &target)
             };
@@ -777,6 +1209,163 @@ pub fn spawn_transfer(sources: Vec<PathBuf>, dest: PathBuf, move_mode: bool) -> 
     });
     TaskHandle {
         title,
+        rx,
+        cancel,
+        done: 0,
+        total: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        current: "Preparing…".to_string(),
+    }
+}
+
+/// 폴더 비교에서 고른 항목 하나를 정해진 자리로 복사한다(확인창에서 덮어쓰기를 승인한 뒤).
+pub fn spawn_copy_over(src: PathBuf, dst: PathBuf) -> TaskHandle {
+    spawn_worker("Copy", move |w| {
+        w.total = count_items(std::slice::from_ref(&src), &w.cancel);
+        w.total_bytes = total_bytes(std::slice::from_ref(&src), &w.cancel);
+        w.overwrite_all = true;
+        w.in_place = true;
+        w.root = fsutil::real_path(&src);
+        if src.is_dir() {
+            w.copy_dir(&src, &dst);
+        } else {
+            w.copy_file(&src, &dst);
+        }
+    })
+}
+
+/// zip 을 폴더에 푼다. `marked` 가 비어 있으면 전체, 아니면 고른 항목만 푼다.
+///
+/// 복사와 같이 임시 파일에 쓴 뒤 교체하고, 같은 이름이 있으면 묻는다.
+pub fn spawn_extract(archive: PathBuf, marked: Vec<String>, dest: PathBuf) -> TaskHandle {
+    spawn_worker("Extract", move |w| {
+        w.in_place = true;
+        if let Err(e) = w.extract(&archive, &marked, &dest) {
+            w.errors.push(format!("{}: {e}", archive.display()));
+        }
+    })
+}
+
+/// 고른 항목인지. 폴더(`이름/`)만 그 아래 전체를 고른 것으로 본다 — `a` 를 골랐다고
+/// `abc.txt` 까지 풀지 않는다.
+fn zip_selected(marked: &[String], name: &str) -> bool {
+    marked.is_empty()
+        || marked
+            .iter()
+            .any(|m| m == name || (m.ends_with('/') && name.starts_with(m.as_str())))
+}
+
+impl Worker {
+    fn extract(&mut self, archive: &Path, marked: &[String], dest: &Path) -> Result<(), String> {
+        let file = fs::File::open(archive).map_err(|e| e.to_string())?;
+        let mut ar = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let mut picked = Vec::new();
+        for i in 0..ar.len() {
+            // 압축을 풀 수 없는 항목(암호 등)도 이름은 읽히므로 원본 정보로 고른다.
+            match ar.by_index_raw(i) {
+                Ok(f) => {
+                    let name = f.name().unwrap_or_default().to_string();
+                    if zip_selected(marked, &name) {
+                        self.total += u64::from(!f.is_dir());
+                        self.total_bytes = self.total_bytes.saturating_add(f.size());
+                        picked.push((i, name));
+                    }
+                }
+                Err(e) => self.errors.push(format!("entry {i}: {e}")),
+            }
+        }
+        let root = fsutil::real_path(dest).ok_or("cannot read the target folder")?;
+        for (i, name) in picked {
+            if self.cancelled() {
+                break;
+            }
+            let mut f = match ar.by_index(i) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.errors.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            let Some(rel) = f.enclosed_name() else {
+                self.errors
+                    .push(format!("{name}: unsafe path, not extracted"));
+                continue;
+            };
+            let out = dest.join(&rel);
+            let is_dir = f.is_dir();
+            let folder = if is_dir {
+                Some(out.as_path())
+            } else {
+                out.parent()
+            };
+            // 대상 폴더 안의 링크를 따라 밖에 쓰지 않는다.
+            if let Some(folder) = folder {
+                if !fsutil::real_path(folder).is_some_and(|p| p.starts_with(&root)) {
+                    self.errors
+                        .push(format!("{name}: a link leads outside the target folder"));
+                    continue;
+                }
+                if let Err(e) = fs::create_dir_all(folder) {
+                    self.errors.push(format!("{}: {e}", folder.display()));
+                    continue;
+                }
+            }
+            if is_dir {
+                continue;
+            }
+            let size = f.size();
+            if fsutil::same_file(archive, &out) {
+                self.errors
+                    .push(format!("{name}: would overwrite the zip file itself"));
+                self.finish_bytes(&out, size);
+                continue;
+            }
+            if taken(&out) {
+                match self.ask(Path::new(&name), &out) {
+                    ConflictChoice::Overwrite | ConflictChoice::OverwriteAll => {}
+                    ConflictChoice::Skip | ConflictChoice::SkipAll => {
+                        self.skipped += 1;
+                        self.finish_bytes(&out, size);
+                        continue;
+                    }
+                    ConflictChoice::Cancel => {
+                        self.cancel.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+            self.written_of_current = 0;
+            // 링크 자리에는 새 파일이 생기므로 가리키던 파일의 권한을 준다. 일반 파일은 그 파일에
+            // 써 넣으므로(`in_place`) 권한이 그대로다.
+            let perms = if fsutil::is_symlink(&out) {
+                existing_permissions(&out)
+            } else {
+                None
+            };
+            match self.stream_to(&mut f, &out, &out, perms) {
+                Ok(_) => self.copied += 1,
+                // 취소로 멈춘 것만 조용히 넘긴다. 취소 중에 난 다른 오류는 알린다.
+                Err(e) if self.cancelled() && e.kind() == std::io::ErrorKind::Interrupted => break,
+                Err(e) => self.errors.push(format!("{name}: {e}")),
+            }
+            self.finish_bytes(&out, size.saturating_sub(self.written_of_current));
+        }
+        Ok(())
+    }
+}
+
+/// 작업 하나를 백그라운드 스레드에서 돌리고 끝나면 요약을 보낸다.
+fn spawn_worker(verb: &'static str, work: impl FnOnce(&mut Worker) + Send + 'static) -> TaskHandle {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut w = Worker::new(tx, Arc::clone(&cancel));
+    std::thread::spawn(move || {
+        work(&mut w);
+        w.finish(verb);
+    });
+    TaskHandle {
+        title: verb.to_string(),
         rx,
         cancel,
         done: 0,
@@ -903,22 +1492,9 @@ pub fn spawn_delete(paths: Vec<PathBuf>) -> TaskHandle {
             current: "Preparing…".to_string(),
         });
         let total = count_items(&prescan_paths, &prescan_cancel);
-        let mut w = Worker {
-            tx: tx.clone(),
-            cancel: cancel_worker,
-            done: 0,
-            total,
-            done_bytes: 0,
-            total_bytes: 0,
-            last_report: std::time::Instant::now(),
-            written_of_current: 0,
-            overwrite_all: true,
-            skip_all: false,
-            errors: Vec::new(),
-            copied: 0,
-            skipped: 0,
-            approved_dst: None,
-        };
+        let mut w = Worker::new(tx, cancel_worker);
+        w.total = total;
+        w.overwrite_all = true;
         // 집계된 수를 화면에 알린다(그 전까지는 "Preparing…").
         w.report(Path::new(""), true);
         for p in &paths {
@@ -1383,6 +1959,8 @@ mod tests {
             copied: 0,
             skipped: 0,
             approved_dst: Some(PathBuf::from("/tmp/already-ok")),
+            root: None,
+            in_place: false,
         };
         // 이미 승인한 대상은 묻지 않고 바로 덮어쓴다.
         let choice = w.ask(Path::new("/src/x"), Path::new("/tmp/already-ok"));
@@ -1440,6 +2018,8 @@ mod tests {
             copied: 1,
             skipped: 0,
             approved_dst: None,
+            root: None,
+            in_place: false,
         };
         w.finish("Copy");
         let mut summary = String::new();
@@ -1478,6 +2058,8 @@ mod tests {
             copied: 0,
             skipped: 0,
             approved_dst: None,
+            root: None,
+            in_place: false,
         };
         w.finish("Copy");
         let msgs: Vec<_> = rx.try_iter().collect();
@@ -1634,6 +2216,539 @@ mod tests {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut ar.by_name("sub/c.txt").unwrap(), &mut text).unwrap();
         assert_eq!(text, "cccc");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 링크나 `..` 를 거쳐 자기 안으로 복사해도 끝없이 반복하지 않는다.
+    #[test]
+    #[cfg(unix)]
+    fn copying_a_folder_into_itself_through_a_link_is_refused() {
+        let dir = tmpdir("selfcopy");
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::write(dir.join("a/f"), b"f").unwrap();
+        fs::create_dir(dir.join("c")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a/b"), dir.join("link")).unwrap();
+        for dest in ["link", "c/../a/b"] {
+            for move_mode in [false, true] {
+                let task = spawn_transfer(vec![dir.join("a")], dir.join(dest), move_mode);
+                let outcome = run_task_full(task);
+                assert!(outcome.summary.contains("failed"), "{}", outcome.summary);
+                assert!(
+                    outcome.info.iter().any(|s| s.contains("into itself")),
+                    "{:?}",
+                    outcome.info
+                );
+                assert_eq!(fs::read_dir(dir.join("a/b")).unwrap().count(), 0);
+                assert!(dir.join("a/f").exists());
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 대상이 원본 자신을 가리키는 링크여도 이동이 원본을 지우지 않는다.
+    #[test]
+    #[cfg(unix)]
+    fn moving_onto_a_link_to_the_source_keeps_the_source() {
+        let dir = tmpdir("selfmove");
+        fs::create_dir_all(dir.join("a/sub")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::write(dir.join("a/sub/x"), b"contents").unwrap();
+        std::os::unix::fs::symlink(dir.join("a/sub"), dir.join("b/sub")).unwrap();
+        for move_mode in [false, true] {
+            let task = spawn_transfer(vec![dir.join("a/sub")], dir.join("b"), move_mode);
+            let outcome = run_task_full(task);
+            assert!(outcome.summary.contains("failed"), "{}", outcome.summary);
+            assert_eq!(fs::read(dir.join("a/sub/x")).unwrap(), b"contents");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 파일 하나가 실패해도 나머지와 다음 항목을 복사하고, 복사한 것을 지우지 않는다.
+    /// 링크는 깨졌거나 폴더를 가리켜도 링크 그대로 복사한다.
+    #[test]
+    #[cfg(unix)]
+    fn one_failed_file_does_not_stop_or_undo_the_copy() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tmpdir("keepgoing");
+        fs::create_dir_all(dir.join("src/inner")).unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        fs::write(dir.join("src/a"), b"a").unwrap();
+        fs::write(dir.join("src/locked"), b"secret").unwrap();
+        fs::set_permissions(dir.join("src/locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(dir.join("src/z"), b"z").unwrap();
+        symlink("missing", dir.join("src/broken")).unwrap();
+        symlink("inner", dir.join("src/folder")).unwrap();
+        symlink("a", dir.join("src/file")).unwrap();
+        fs::write(dir.join("next"), b"next").unwrap();
+
+        let sources = vec![dir.join("src"), dir.join("next")];
+        let task = spawn_transfer(sources, dir.join("out"), false);
+        let outcome = run_task_full(task);
+        assert_eq!(
+            outcome.summary, "Copy partial: 6 item(s), 1 failed",
+            "{:?}",
+            outcome.info
+        );
+        assert!(outcome.info.iter().any(|s| s.contains("locked")));
+        let out = dir.join("out/src");
+        assert_eq!(fs::read(out.join("a")).unwrap(), b"a");
+        assert_eq!(fs::read(out.join("z")).unwrap(), b"z");
+        assert_eq!(fs::read(dir.join("out/next")).unwrap(), b"next");
+        for (link, to) in [("broken", "missing"), ("folder", "inner"), ("file", "a")] {
+            assert_eq!(fs::read_link(out.join(link)).unwrap(), Path::new(to));
+        }
+        assert!(!out.join("locked").exists());
+        assert_no_leftovers(&out);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 링크를, 그 링크가 가리키는 파일 자리에 덮어쓰지 않는다(내용이 사라진다).
+    #[test]
+    #[cfg(unix)]
+    fn a_link_does_not_replace_the_file_it_points_to() {
+        let dir = tmpdir("linkself");
+        fs::create_dir_all(dir.join("src/d")).unwrap();
+        fs::create_dir_all(dir.join("out/d")).unwrap();
+        fs::write(dir.join("out/d/x"), b"contents").unwrap();
+        std::os::unix::fs::symlink(dir.join("out/d/x"), dir.join("src/d/x")).unwrap();
+        for move_mode in [false, true] {
+            let task = spawn_transfer(vec![dir.join("src/d")], dir.join("out"), move_mode);
+            let outcome = run_task_full(task);
+            assert!(outcome.summary.contains("failed"), "{}", outcome.summary);
+            assert_eq!(fs::read(dir.join("out/d/x")).unwrap(), b"contents");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &str)]) {
+        let mut zw = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, text) in entries {
+            zw.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zw, text.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    /// zip 풀기는 고른 것만 풀고, 같은 이름이 있으면 묻는다.
+    #[test]
+    fn extract_takes_only_the_marked_entries_and_asks_before_overwriting() {
+        let dir = tmpdir("extract");
+        let zip = dir.join("p.zip");
+        write_zip(&zip, &[("a", "new"), ("abc.txt", "abc"), ("d/x", "x")]);
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("a"), b"old").unwrap();
+
+        let run = |marked: &[&str], choice| {
+            let marked = marked.iter().map(|s| s.to_string()).collect();
+            run_task_answering(spawn_extract(zip.clone(), marked, out.clone()), choice)
+        };
+        run(&["a"], ConflictChoice::Skip);
+        assert_eq!(fs::read(out.join("a")).unwrap(), b"old", "건너뜀");
+        assert!(!out.join("abc.txt").exists(), "고르지 않은 파일");
+        let outcome = run(&["a"], ConflictChoice::Cancel);
+        assert!(outcome.summary.contains("cancelled"), "{}", outcome.summary);
+        assert_eq!(fs::read(out.join("a")).unwrap(), b"old", "취소");
+        run(&["a", "d/"], ConflictChoice::Overwrite);
+        assert_eq!(fs::read(out.join("a")).unwrap(), b"new", "덮어쓰기");
+        assert_eq!(fs::read(out.join("d/x")).unwrap(), b"x", "폴더는 하위까지");
+        assert!(!out.join("abc.txt").exists());
+        let outcome = run(&[], ConflictChoice::Overwrite);
+        assert_eq!(outcome.summary, "Extract done: 3 item(s)");
+        assert!(out.join("abc.txt").exists(), "고른 것이 없으면 전체");
+        assert_no_leftovers(&out);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// zip 으로 기존 파일을 덮어써도 그 파일의 권한은 그대로다.
+    #[test]
+    #[cfg(unix)]
+    fn extracting_over_a_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("extractmode");
+        let zip = dir.join("p.zip");
+        let modes = [("secret", 0o600), ("run.sh", 0o755), ("shared", 0o664)];
+        write_zip(&zip, &modes.map(|(name, _)| (name, "new")));
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        for (name, mode) in modes {
+            fs::write(out.join(name), b"old").unwrap();
+            fs::set_permissions(out.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let outcome = run_task_answering(
+            spawn_extract(zip, Vec::new(), out.clone()),
+            ConflictChoice::OverwriteAll,
+        );
+        assert_eq!(outcome.summary, "Extract done: 3 item(s)");
+        for (name, mode) in modes {
+            assert_eq!(fs::read(out.join(name)).unwrap(), b"new", "{name}");
+            let now = fs::metadata(out.join(name)).unwrap().permissions().mode();
+            assert_eq!(now & 0o777, mode, "{name}");
+        }
+        assert_no_leftovers(&out);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `path` 의 ACL 을 바꾸거나(`setfacl`) 읽는다(`getfacl`). 도구나 지원이 없으면 None.
+    #[cfg(unix)]
+    fn acl(tool: &str, args: &[&str], path: &Path) -> Option<String> {
+        let out = std::process::Command::new(tool)
+            .args(args)
+            .arg(path)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    /// 덮어써도 기존 파일의 ACL 이 남고, 폴더의 기본 ACL 이 끼어들지 않는다(zip 풀기·비교 복사).
+    #[test]
+    #[cfg(unix)]
+    fn overwriting_keeps_the_acl_and_the_file_itself() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tmpdir("acl");
+        let zip = dir.join("p.zip");
+        write_zip(&zip, &[("f", "new")]);
+        let src = dir.join("src");
+        fs::write(&src, b"new").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let target = out.join("f");
+        for extract in [true, false] {
+            fs::write(&target, b"older").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+            let has_acl = acl("setfacl", &["-m", "u:60001:r"], &target).is_some()
+                && acl("setfacl", &["-d", "-m", "u:60002:r"], &out).is_some();
+            if !has_acl {
+                eprintln!("ACL 을 쓸 수 없어 파일이 그대로인지만 확인한다");
+            }
+            let before = acl("getfacl", &["-cpn"], &target);
+            let inode = fs::metadata(&target).unwrap().ino();
+            let task = if extract {
+                spawn_extract(zip.clone(), Vec::new(), out.clone())
+            } else {
+                spawn_copy_over(src.clone(), target.clone())
+            };
+            let outcome = run_task_answering(task, ConflictChoice::Overwrite);
+            assert!(outcome.summary.contains("1 item(s)"), "{}", outcome.summary);
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
+            let after = acl("getfacl", &["-cpn"], &target);
+            assert_eq!(after, before, "extract={extract}");
+            if has_acl {
+                assert!(after.unwrap().contains("user:60001:r--"));
+            }
+            assert_no_leftovers(&out);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 비교 복사로 덮어쓴 결과(권한·ACL)는 `fs::copy` 와 같다: 권한은 원본을 따르고 ACL 항목은 남는다.
+    #[test]
+    #[cfg(unix)]
+    fn copy_over_leaves_the_same_access_as_fs_copy() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tmpdir("copyover");
+        let (src, ours, reference) = (dir.join("src"), dir.join("ours"), dir.join("reference"));
+        for (src_mode, dst_mode) in [(0o600, 0o664), (0o644, 0o600), (0o755, 0o640)] {
+            fs::write(&src, b"new").unwrap();
+            fs::set_permissions(&src, fs::Permissions::from_mode(src_mode)).unwrap();
+            for dst in [&ours, &reference] {
+                let _ = fs::remove_file(dst);
+                fs::write(dst, b"older").unwrap();
+                fs::set_permissions(dst, fs::Permissions::from_mode(dst_mode)).unwrap();
+                let _ = acl("setfacl", &["-m", "u:60001:rw"], dst);
+            }
+            let inode = fs::metadata(&ours).unwrap().ino();
+            run_task_full(spawn_copy_over(src.clone(), ours.clone()));
+            fs::copy(&src, &reference).unwrap();
+            assert_eq!(fs::read(&ours).unwrap(), b"new");
+            let md = fs::metadata(&ours).unwrap();
+            assert_eq!(md.ino(), inode);
+            assert_eq!(md.permissions().mode() & 0o777, src_mode);
+            assert_eq!(
+                acl("getfacl", &["-cpn"], &ours),
+                acl("getfacl", &["-cpn"], &reference),
+                "{src_mode:o} → {dst_mode:o}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 읽기 전용 파일은 덮어쓰지 않고 실패로 알린다. 임시 파일도 남기지 않는다.
+    #[test]
+    #[cfg(unix)]
+    fn extracting_over_a_read_only_file_keeps_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("extractro");
+        let zip = dir.join("p.zip");
+        write_zip(&zip, &[("ro", "new")]);
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("ro"), b"old").unwrap();
+        fs::set_permissions(out.join("ro"), fs::Permissions::from_mode(0o400)).unwrap();
+        // root 로 돌리면 읽기 전용도 쓸 수 있어 확인할 수 없다.
+        if fs::OpenOptions::new()
+            .write(true)
+            .open(out.join("ro"))
+            .is_err()
+        {
+            let outcome = run_task_answering(
+                spawn_extract(zip, Vec::new(), out.clone()),
+                ConflictChoice::Overwrite,
+            );
+            assert!(outcome.summary.contains("1 failed"), "{}", outcome.summary);
+            assert_eq!(fs::read(out.join("ro")).unwrap(), b"old");
+            assert_no_leftovers(&out);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    type Fault = Box<dyn Fn() -> std::io::Result<()> + Send>;
+    /// 단계와 대상 파일마다 걸어 둔 오류.
+    static FAULTS: std::sync::Mutex<Vec<(Step, PathBuf, Fault)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn injected(step: Step, dst: &Path) -> std::io::Result<()> {
+        let faults = FAULTS.lock().unwrap();
+        match faults.iter().find(|(s, p, _)| *s == step && p == dst) {
+            Some((_, _, fault)) => fault(),
+            None => Ok(()),
+        }
+    }
+
+    fn inject(step: Step, dst: &Path, fault: impl Fn() -> std::io::Result<()> + Send + 'static) {
+        let mut faults = FAULTS.lock().unwrap();
+        faults.push((step, dst.to_path_buf(), Box::new(fault)));
+    }
+
+    /// 어느 단계에서 오류나 취소가 나도 기존 파일의 내용·권한·ACL 이 그대로다(zip·비교 복사).
+    #[test]
+    #[cfg(unix)]
+    fn an_interrupted_overwrite_restores_the_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tmpdir("rollback");
+        // 여러 조각으로 나뉘는 크기 — 새 내용이 더 긴 경우와 짧은 경우를 모두 본다.
+        let big = "n".repeat(COPY_CHUNK * 2 + 10);
+        let mut case = 0;
+        for (new, old) in [(big.as_str(), "old"), ("new", big.as_str())] {
+            for extract in [true, false] {
+                for step in [Step::Limit, Step::BackUp, Step::Write, Step::FinalMode] {
+                    for cancel in [false, true] {
+                        // zip 은 권한을 바꾸지 않는다. 권한 단계는 취소를 보지 않는다.
+                        if matches!(step, Step::Limit | Step::FinalMode) && (extract || cancel) {
+                            continue;
+                        }
+                        case += 1;
+                        let what = format!("{step:?} extract={extract} cancel={cancel}");
+                        let out = dir.join(format!("out{case}"));
+                        fs::create_dir(&out).unwrap();
+                        let (src, zip) = (out.join("src"), out.join("p.zip"));
+                        fs::write(&src, new).unwrap();
+                        // 755 는 기존 664 와 겹치지 않는 비트가 있어 마지막 권한 단계를 거친다.
+                        let mode = if step == Step::FinalMode {
+                            0o755
+                        } else {
+                            0o600
+                        };
+                        fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
+                        write_zip(&zip, &[("f", new)]);
+                        let target = out.join("f");
+                        fs::write(&target, old).unwrap();
+                        fs::set_permissions(&target, fs::Permissions::from_mode(0o664)).unwrap();
+                        let _ = acl("setfacl", &["-m", "u:60001:rw"], &target);
+                        let access = acl("getfacl", &["-cpn"], &target);
+                        let before = fs::metadata(&target).unwrap();
+
+                        let handle = Arc::new(std::sync::OnceLock::<Arc<AtomicBool>>::new());
+                        let seen = Arc::clone(&handle);
+                        inject(step, &target, move || {
+                            if cancel {
+                                seen.wait().store(true, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                            Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+                        });
+                        let task = if extract {
+                            spawn_extract(zip, Vec::new(), out.clone())
+                        } else {
+                            spawn_copy_over(src, target.clone())
+                        };
+                        handle.set(Arc::clone(&task.cancel)).unwrap();
+                        let outcome = run_task_full(task);
+
+                        let word = if cancel { "cancelled: 0" } else { "failed: 0" };
+                        assert!(
+                            outcome.summary.contains(word),
+                            "{what}: {}",
+                            outcome.summary
+                        );
+                        assert_eq!(outcome.info.is_empty(), cancel, "{what}");
+                        assert!(fs::read_to_string(&target).unwrap() == old, "{what}: 내용");
+                        let after = fs::metadata(&target).unwrap();
+                        assert_eq!(after.ino(), before.ino(), "{what}");
+                        assert_eq!(after.mode(), before.mode(), "{what}");
+                        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+                        assert_eq!(acl("getfacl", &["-cpn"], &target), access, "{what}");
+                        assert_no_leftovers(&out);
+                    }
+                }
+            }
+        }
+        assert_eq!(case, 20);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 되돌리기까지 실패하면(취소 중이어도) 옛 내용을 본인만 읽는 파일에 남기고 위치를 알린다.
+    #[test]
+    fn a_failed_restore_keeps_the_old_content_and_says_where() {
+        for cancel in [false, true] {
+            let dir = tmpdir("norestore");
+            let (src, dst) = (dir.join("src"), dir.join("dst"));
+            fs::write(&src, "new").unwrap();
+            fs::write(&dst, "old content").unwrap();
+            let handle = Arc::new(std::sync::OnceLock::<Arc<AtomicBool>>::new());
+            let seen = Arc::clone(&handle);
+            inject(Step::Write, &dst, move || {
+                if cancel {
+                    seen.wait().store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Err(std::io::Error::other("disk error"))
+            });
+            inject(Step::Restore, &dst, || {
+                Err(std::io::Error::other("disk error"))
+            });
+            let task = spawn_copy_over(src, dst.clone());
+            handle.set(Arc::clone(&task.cancel)).unwrap();
+            let outcome = run_task_full(task);
+            assert!(outcome.summary.contains("1 failed"), "{}", outcome.summary);
+            let backup = sibling(&dst, "0.bak");
+            assert_eq!(fs::read(&backup).unwrap(), b"old content");
+            assert!(
+                outcome.info[0].contains(&backup.display().to_string()),
+                "{:?}",
+                outcome.info
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&backup).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+            assert!(!sibling(&dst, "0.part").exists());
+            FAULTS.lock().unwrap().retain(|(_, p, _)| *p != dst);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// 쓰기는 되지만 권한은 바꿀 수 없는 실제 파일이면 쓰지 않고 실패한다.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_file_whose_permissions_cannot_be_limited_is_not_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("nochmod");
+        let tmp = dir.join("tmp");
+        fs::write(&tmp, b"secret").unwrap();
+        // 커널이 chmod 만 거부하는 파일이다.
+        let target = Path::new("/proc/self/comm");
+        let before = fs::read(target).unwrap();
+        let e = write_into(
+            &tmp,
+            target,
+            Some(fs::Permissions::from_mode(0o100600)),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("was not changed"), "{e}");
+        assert_eq!(fs::read(target).unwrap(), before);
+        assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 종료할 때 기존 파일에 쓰는 중이면 되돌리기가 끝날 때까지 기다린다.
+    #[test]
+    fn quitting_waits_until_the_file_is_restored() {
+        let dir = tmpdir("quitwait");
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        fs::write(&src, "new").unwrap();
+        fs::write(&dst, "old").unwrap();
+        let (started, wait_started) = channel();
+        inject(Step::Write, &dst, move || {
+            let _ = started.send(());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Ok(())
+        });
+        let task = spawn_copy_over(src, dst.clone());
+        wait_started.recv().unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new", "쓰는 중이다");
+        task.request_cancel();
+        drop(wait_for_overwrites());
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert_no_leftovers(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 압축 파일 자신을 덮어쓰는 항목은 풀지 않는다.
+    #[test]
+    fn extracting_does_not_overwrite_the_archive_itself() {
+        let dir = tmpdir("extractself");
+        let zip = dir.join("p.zip");
+        write_zip(&zip, &[("p.zip", "new"), ("z", "last")]);
+        let before = fs::read(&zip).unwrap();
+        let outcome = run_task_answering(
+            spawn_extract(zip.clone(), Vec::new(), dir.clone()),
+            ConflictChoice::OverwriteAll,
+        );
+        assert!(outcome.summary.contains("1 failed"), "{}", outcome.summary);
+        assert_eq!(fs::read(&zip).unwrap(), before);
+        assert_eq!(fs::read(dir.join("z")).unwrap(), b"last");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 비공개 내용을 쓰는 임시 파일은 만들 때부터 다른 사용자에게 열리지 않는다.
+    #[test]
+    #[cfg(unix)]
+    fn temp_files_are_never_wider_than_the_final_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("tempmode");
+        let (tmp, _file) = create_temp(&dir.join("secret"), Some(0o400)).unwrap();
+        let mode = fs::metadata(&tmp).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 대상 폴더 안의 링크를 따라가 바깥 파일을 덮어쓰지 않는다.
+    #[test]
+    #[cfg(unix)]
+    fn extract_does_not_write_outside_through_links() {
+        use std::os::unix::fs::symlink;
+        let dir = tmpdir("extractlink");
+        let zip = dir.join("p.zip");
+        write_zip(&zip, &[("a", "new"), ("d/x", "new"), ("e/x", "new")]);
+        let (out, outside) = (dir.join("out"), dir.join("outside"));
+        fs::create_dir(&out).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("x"), b"old").unwrap();
+        symlink(outside.join("x"), out.join("a")).unwrap();
+        symlink(&outside, out.join("d")).unwrap();
+        let outcome = run_task_full(spawn_extract(zip, Vec::new(), out.clone()));
+        assert_eq!(fs::read(outside.join("x")).unwrap(), b"old");
+        assert_eq!(
+            fs::read(out.join("a")).unwrap(),
+            b"new",
+            "링크를 파일로 교체"
+        );
+        assert_eq!(fs::read(out.join("e/x")).unwrap(), b"new", "나머지는 푼다");
+        assert!(
+            outcome.info.iter().any(|s| s.contains("outside")),
+            "{:?}",
+            outcome.info
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

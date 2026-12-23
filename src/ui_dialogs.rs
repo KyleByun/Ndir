@@ -2806,7 +2806,7 @@ fn help_lines() -> Vec<String> {
         "  %d  same as %D but raw (no quotes)".to_string(),
         "  Example: nano %F   -> opens the selected file in nano".to_string(),
         "  Example: xdg-open %D   -> opens the current dir in the file browser".to_string(),
-        "  Example: tar czf out.tgz %f   -> raw path suits glob-less commands".to_string(),
+        "  Example: tar czf out.tgz %F   -> prefer %F: raw names can run commands".to_string(),
         String::new(),
         "[Inside NCD]".to_string(),
         "  Up/Down move  Left collapse/parent  Right expand/child".to_string(),
@@ -5144,7 +5144,7 @@ fn draw_compare(
     );
     if warn_line {
         let warn_text = format!(
-            " ! {} folder(s) could not be read — press w for details: {} ",
+            " ! {} not read or followed — press w for details: {} ",
             st.result.warnings.len(),
             st.result.warnings[0].display_line()
         );

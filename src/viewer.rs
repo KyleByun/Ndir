@@ -704,48 +704,6 @@ impl ZipState {
         (count, bytes)
     }
 
-    /// 지정된 항목만 현재 디렉토리에 풀어 준다. 지정이 없으면 전체를 푼다.
-    pub fn extract_marked(&self, dir: &Path) -> Result<usize, String> {
-        let file = fs::File::open(&self.path).map_err(|e| format!("Open failed: {e}"))?;
-        let mut ar = ZipArchive::new(file).map_err(|e| format!("Not a zip: {e}"))?;
-        let mut written = 0usize;
-        for i in 0..ar.len() {
-            let Ok(mut f) = ar.by_index(i) else { continue };
-            let Some(rel) = f.enclosed_name() else {
-                continue;
-            };
-            let name = f.name().unwrap_or_default().to_string();
-            if !self.marked.is_empty() {
-                let hit = self.marked.contains(&name)
-                    || self.marked.iter().any(|m| name.starts_with(m.as_str()));
-                if !hit {
-                    continue;
-                }
-            }
-            let out = dir.join(&rel);
-            if f.is_dir() {
-                if let Err(e) = fs::create_dir_all(&out) {
-                    return Err(format!("{}: {e}", out.display()));
-                }
-                continue;
-            }
-            if let Some(parent) = out.parent() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    return Err(format!("{}: {e}", parent.display()));
-                }
-            }
-            let mut target = match fs::File::create(&out) {
-                Ok(t) => t,
-                Err(e) => return Err(format!("{}: {e}", out.display())),
-            };
-            if let Err(e) = std::io::copy(&mut f, &mut target) {
-                return Err(format!("{}: {e}", out.display()));
-            }
-            written += 1;
-        }
-        Ok(written)
-    }
-
     pub fn move_sel(&mut self, delta: i32) {
         if self.entries.is_empty() {
             return;

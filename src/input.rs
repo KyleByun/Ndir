@@ -821,7 +821,7 @@ impl App {
                     if let Some(p) = st.tree.selected_path() {
                         if st.tree.is_drive_root(&p) {
                             st.tree.set_status("Cannot delete a drive root");
-                        } else if self.cwd.starts_with(&p) {
+                        } else if fsutil::removes_cwd(&p, &self.cwd) {
                             // 현재 폴더(또는 그 조상)는 지울 수 없다 — 창은 그대로 둔다.
                             st.tree
                                 .set_status("Cannot delete the current directory or its parents");

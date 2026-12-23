@@ -120,7 +120,8 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
 - Function keys `F1`–`F9`, `Shift+F2`–`F9`, `Ctrl+F1`–`F9` run commands you register;
   pressing an empty slot opens a prompt to type one
 - Command variables: `%F` selected file, `%D` current directory (shell-quoted),
-  `%f` / `%d` the same without quoting
+  `%f` / `%d` the same without quoting — prefer `%F`/`%D`: an unquoted name can contain
+  spaces or shell commands. In the server pane all four are always inserted safely
 - The function-key bar paints `F3`–`F9` and `Setup` as white cells with black text, divided
   by a thin `│` one column wide; `F1`/`F2` keep the theme look. `F10`–`F12` are not repeated
   there because the bottom action bar already shows NCD / QCD / Menu
@@ -216,7 +217,7 @@ ndir --help          # short key reference
 | `Left` / `Right` | previous / next column |
 | `Home` / `End` | first / last on screen |
 | `PgUp` / `PgDn` | one screen up / down |
-| `Enter` | open directory, run program, view archive or text (documents open in the OS viewer) |
+| `Enter` | open directory, run program, view archive or text (documents open in the OS viewer). On Linux/macOS a file with the execute bit runs only when it is a shell script (`.sh` …) or starts like a program (`#!`, ELF, Mach-O); `.txt`, `.md`, `.csv`, `.json` … are always shown |
 | `Space` | mark / unmark the file |
 | `Backspace` / `\` | parent directory / root (`..` row also works) |
 | `[` / `]` | previous / next drive |
@@ -350,7 +351,8 @@ while a permission error counts as a failure.
 
 Inside the archive viewer: `Space` marks an entry, `a` marks all, and `e` extracts the
 marked entries (or everything when nothing is marked). Extraction asks for the target
-folder first — `Enter` extracts, `Esc` returns to the archive listing.
+folder first — `Enter` extracts, `Esc` returns to the archive listing. When a file with the
+same name exists, extraction asks before overwriting it, like copy and move.
 
 `Ctrl+Z` compresses the marked files (or the current one) into a single zip. A box in
 the middle of the screen shows the archive name taken from the first item, editable
@@ -457,7 +459,7 @@ Register a server once, then copy files or folders to it over SFTP.
   `t` types a path to jump to, `F2`/`Ctrl-V` views the selected file, `F1`–`F9` (also with
   Shift/Ctrl) run the configured hotkeys — with the server pane focused a hotkey that uses
   `%f`/`%F` on a remote file downloads it to a temp file, runs the command (e.g.
-  `nano %f`) and uploads it back when the content changed — `Shift-D` opens the server's
+  `nano %F`) and uploads it back when the content changed — `Shift-D` opens the server's
   drive/volume list and `Shift-F` a server folder tree to move the pane, `Ctrl-R` renames,
   `Ctrl-N`/`Ctrl-K` makes a folder, `Ctrl-D`/`Del` deletes (a `Confirm delete` popup like the
   local dialogs: `Enter`/`y` yes, `Esc`/`n` no; marked items are deleted
@@ -591,10 +593,14 @@ Register a server once, then copy files or folders to it over SFTP.
   folder paths instead of `LOCAL` / `REMOTE`. For a folder compare `c` uploads the changed files and `a`
   uploads every local file to the compared remote folder; `Esc` closes the window (and
   `Esc` while the compare is still running cancels it). Folders that could not be read are
-  never dropped silently: the window shows a yellow `… could not be read — press w for
+  never dropped silently: the window shows a yellow `… not read or followed — press w for
   details: …` line, **`w`** opens the full list of every unreadable path with its reason
   (re-wrapped for the window width each time it is drawn, scrollable, spaces in paths kept
-  exactly), and the summary repeats the count and the paths.
+  exactly), and the summary repeats the count and the paths. Links to files are transferred
+  and compared as the file they point to. Links to folders are not followed (they could loop),
+  and they are listed there too, together with broken links.
+- A file is never put in the place of a folder with the same name, in either direction: the
+  transfer reports `a folder with that name already exists` and leaves the folder alone.
 - Every upload and download writes `.{name}.ndir-part` (plus `.ndir-part.meta` with the
   original size and mtime) and only swaps it to the real name once the size checks out — the
   previous file is never deleted first, so a failed or cancelled transfer leaves it untouched.
@@ -811,7 +817,8 @@ cargo build --release && ./target/release/ndir --install
 - `F1`~`F9`, `Shift+F2`~`F9`, `Ctrl+F1`~`F9` 에 명령을 등록해 실행합니다.
   비어 있는 자리를 누르면 바로 입력창이 열려 등록할 수 있습니다
 - 명령 안에서 `%F`(선택한 파일), `%D`(현재 디렉토리)는 셸 인용까지 붙여 치환되고,
-  `%f` / `%d` 는 인용 없이 치환됩니다
+  `%f` / `%d` 는 인용 없이 치환됩니다. 파일 이름에 공백이나 셸 명령이 들어 있을 수 있으니
+  `%F`/`%D` 를 쓰세요. 서버 창에서는 넷 다 항상 안전하게 넣습니다
 - 상단 기능키 바는 `F3`~`F9` 와 `Setup` 만 **흰 바탕 + 검은 글씨** 칸으로 칠하고, 칸 사이는
   **얇은 `│` 한 칸**으로 나눕니다. `F1`·`F2` 는 테마 색 그대로이고, `F10`~`F12` 는 하단 액션
   바에 이미 있어 상단에서 뺐습니다
@@ -935,7 +942,7 @@ ndir --help          # 간단한 키 안내
 | `←` / `→` | 왼쪽/오른쪽 칸 |
 | `Home` / `End` | 화면 처음 / 끝 |
 | `PgUp` / `PgDn` | 한 화면 위 / 아래 |
-| `Enter` | 디렉토리 열기, 프로그램 실행, 압축·텍스트 보기 |
+| `Enter` | 디렉토리 열기, 프로그램 실행, 압축·텍스트 보기. Linux·macOS 에서 실행 권한이 있는 파일은 셸 스크립트(`.sh` 등)이거나 프로그램 머리말(`#!`, ELF, Mach-O)이 있을 때만 실행하고, `.txt`·`.md`·`.csv`·`.json` 등은 항상 내용을 보여 줍니다 |
 | `Space` | 파일 선택(마킹) |
 | `Backspace` / `\` | 상위 디렉토리 / 루트 (`..` 행도 같은 동작) |
 | `[` / `]` | 이전 / 다음 드라이브 |
@@ -996,6 +1003,13 @@ ndir --help          # 간단한 키 안내
 승인한 덮어쓰기는 복사 경로로 넘어가도 다시 묻지 않습니다. 실패는
 `Copy cancelled` 가 아니라 `Copy failed: …` 와 원인 몇 줄로 보고됩니다.
 
+압축 풀기와 폴더 비교의 복사가 기존 파일을 덮어쓸 때는 파일을 갈아 끼우지 않고 그 파일에
+**써 넣습니다** — 소유자와 ACL 이 남습니다. 새 내용을 임시 파일에 다 받고 옛 내용을 `.bak` 파일에
+복사해 둔 뒤에 쓰므로, 오류가 나거나 취소·종료해도 옛 내용과 권한으로 되돌립니다(그만큼 빈 공간이
+더 필요합니다). 되돌리지 못하면 `.bak` 파일의 위치를 알립니다. 쓰는 도중 프로그램이 강제로 꺼지면
+옛 내용은 같은 폴더의 `.이름.ndir-숫자-숫자.bak` 에 남습니다. 비교 복사에서 권한을 바꿀 수 없는
+파일(다른 사용자 소유 등)은 덮어쓰지 않고 실패로 알립니다.
+
 시간 칸은 내용에 맞춰 폭을 잡으므로 시각이 잘리지 않습니다. 이름이 길면 남는 폭만 쓰고
 `…` 로 줄어듭니다. 그 줄에 커서를 두면 파일명이 **0.3초에 한 글자씩** 왼쪽으로 흐르며
 확장자까지 보여 준 뒤, 잠시 멈췄다가 다시 오른쪽으로 돌아옵니다 — 창을 넓히지 않고도
@@ -1027,7 +1041,7 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
 
 압축 보기 안에서는 `Space` 로 항목을 지정하고 `a` 로 전체 지정, `e` 로 지정한 항목만
 (지정이 없으면 전체) 풉니다. 풀기 전에 대상 폴더를 묻고, `Enter` 면 풀고 `Esc` 면
-압축 내용 화면으로 돌아옵니다.
+압축 내용 화면으로 돌아옵니다. 같은 이름의 파일이 있으면 복사·이동처럼 덮어쓸지 묻습니다.
 
 `Ctrl+Z` 는 지정한 파일들(없으면 현재 파일)을 zip 하나로 묶습니다. 화면 가운데 입력
 상자에 첫 항목 이름에서 딴 압축 파일 이름이 채워지고, 고친 뒤 `Enter` 를 누르면
@@ -1126,7 +1140,7 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   커서가 머무릅니다(로컬·원격 목록 모두), `Left`/`Right` 는
   열 이동, `Home`/`End`/`PgUp`/`PgDn` 이동, `.` 숨김, `Space` 표시, `Ctrl-A` 전체
   표시/해제, `t` 경로 직접 입력, `F2`/`Ctrl-V` 선택한 파일 보기, `F1`~`F9`(Shift·Ctrl 조합도)
-  는 설정된 hotkey 실행 — 서버 창에서 `%f`/`%F` 를 쓰는 hotkey(예: `nano %f`)는 원격 파일을
+  는 설정된 hotkey 실행 — 서버 창에서 `%f`/`%F` 를 쓰는 hotkey(예: `nano %F`)는 원격 파일을
   임시로 받아 명령을 돌리고 내용이 바뀌면 서버로 되올립니다 — `Shift-D` 서버 드라이브/볼륨
   목록, `Shift-F` 서버 폴더 트리 고르기, `Ctrl-R` 이름 변경, `Ctrl-N`/`Ctrl-K` 폴더 생성,
   `Ctrl-D`/`Del` 삭제(`Confirm delete` 팝업 — 다른 확인창과 같은 박스에서 `Enter`/`y` 예,
@@ -1148,6 +1162,9 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   비게 된 폴더는 목적지에 그 폴더가 실제로 있을 때만 정리합니다(만들기 실패·취소로 옮기지
   못한 폴더는 남김). 원본이 목적지와 같은 실제 파일이면(같은 장비·마운트 별칭) 그 원본은
   지우지 않고 요약에 `source(s) kept` 로 알립니다.
+- 파일을 가리키는 링크는 그 **파일의 내용**을 올리고 내려받습니다. 폴더를 가리키는 링크는 끝없이
+  돌 수 있어 따라가지 않으며, 깨진 링크와 함께 결과 창에 적습니다. 같은 이름의 **폴더**가 있는
+  자리에는 파일을 올리거나 받지 않고 `a folder with that name already exists` 로 알립니다.
 - **복사는 `Ctrl-C`** 로 합니다: 네트워크 창이 없으면 평소대로 로컬 복사이고, 열려 있으면
   **포커스가 있는 쪽**의 선택(표시한 항목, 없으면 커서 항목)을 **반대쪽 창의 현재 폴더**로
   복사합니다 — 로컬 → 원격은 업로드, 원격 창에 포커스가 있을 때의 원격 → 로컬은

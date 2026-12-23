@@ -132,10 +132,13 @@ impl App {
             .iter()
             .filter(|src| {
                 if move_mode {
+                    // 링크를 옮기는 것은 링크 자체만 옮기므로 대상 폴더 안으로 가도 된다.
                     let name = src.file_name().map(PathBuf::from).unwrap_or_default();
-                    dest.join(&name) != **src && !(src.is_dir() && dest.starts_with(src))
+                    let into_itself =
+                        !fsutil::is_symlink(src) && src.is_dir() && fsutil::is_within(&dest, src);
+                    dest.join(&name) != **src && !into_itself
                 } else {
-                    !(src.is_dir() && dest.starts_with(src))
+                    !(src.is_dir() && fsutil::is_within(&dest, src))
                 }
             })
             .cloned()
@@ -160,32 +163,22 @@ impl App {
         self.modal = Modal::None;
     }
 
-    /// zip 을 지정한 폴더에 푼다(선택이 비면 전체).
+    /// zip 을 지정한 폴더에 푸는 작업을 시작한다(선택이 비면 전체).
     fn extract_zip_to(&mut self, archive: &Path, selected: &[String], dest: &Path) {
-        let Ok(zip) = ZipState::open(archive) else {
+        if ZipState::open(archive).is_err() {
             self.open_message("Cannot open archive", &archive.display().to_string());
             return;
-        };
-        let mut zip = zip;
-        zip.marked = selected.iter().cloned().collect();
-        match zip.extract_marked(dest) {
-            Ok(n) => {
-                self.status = format!(
-                    "Extracted {n} file(s) from {} into {}",
-                    archive.display(),
-                    dest.display()
-                );
-                self.return_modal = None;
-                self.modal = Modal::None;
-                self.refresh();
-            }
-            Err(e) => {
-                self.status = format!("Extract failed: {e}");
-                self.return_modal = None;
-                self.modal = Modal::None;
-            }
         }
+        self.task = Some(task::spawn_extract(
+            archive.to_path_buf(),
+            selected.to_vec(),
+            dest.to_path_buf(),
+        ));
+        self.status = format!("Extract started: {}", dest.display());
+        self.return_modal = None;
+        self.modal = Modal::None;
     }
+
     /// 삭제 확인 후 백그라운드 작업을 시작한다.
     /// permanent=false 면 휴지통으로 이동한다(설정으로 기본값 결정).
     pub fn confirm_and_delete(&mut self, paths: Vec<PathBuf>, mcd: bool) {
@@ -198,7 +191,7 @@ impl App {
             self.status = "Nothing selected".to_string();
             return;
         }
-        if paths.iter().any(|p| self.cwd.starts_with(p)) {
+        if paths.iter().any(|p| fsutil::removes_cwd(p, &self.cwd)) {
             self.status = "Cannot delete the current directory or its parents".to_string();
             return;
         }
@@ -252,7 +245,7 @@ impl App {
             return;
         }
         let permanent = permanent || !self.cfg.delete_to_trash;
-        if paths.iter().any(|p| self.cwd.starts_with(p)) {
+        if paths.iter().any(|p| fsutil::removes_cwd(p, &self.cwd)) {
             self.status = "Cannot delete the current directory or its parents".to_string();
             return;
         }
@@ -335,7 +328,7 @@ impl App {
                 mcd,
                 permanent,
             } => {
-                if paths.iter().any(|p| self.cwd.starts_with(p)) {
+                if paths.iter().any(|p| fsutil::removes_cwd(p, &self.cwd)) {
                     self.status = "Cannot delete the current directory or its parents".to_string();
                     self.restore_return_modal();
                     return;
@@ -677,7 +670,8 @@ impl App {
         }
         // 실행 비트가 붙은 문서(PDF 등)는 프로그램이 아니므로 셸로 돌리지 않는다.
         let viewer = fsutil::opens_with_viewer(&entry.ext);
-        if entry.is_exec && !viewer {
+        // 받은 글 파일이 셸 명령으로 실행되지 않도록 진짜 프로그램일 때만 실행한다.
+        if entry.is_exec && !viewer && fsutil::is_program(&entry.path, &entry.ext) {
             let cmd = fsutil::quote_arg(&entry.path);
             self.run_request = Some(crate::app::RunRequest {
                 cmd,

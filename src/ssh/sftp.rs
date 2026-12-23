@@ -131,6 +131,19 @@ pub async fn metadata(sftp: &SftpSession, path: &str) -> Result<Option<RemoteMet
     }
 }
 
+/// 링크가 가리키는 파일·폴더의 정보. 깨졌거나 특수 파일이면 이유를 돌려준다. (2026-12-23)
+pub async fn follow_link(sftp: &SftpSession, path: &str) -> Result<RemoteMeta, String> {
+    let md = sftp
+        .metadata(path)
+        .await
+        .map_err(|e| format!("broken link ({e})"))?;
+    let kind = md.file_type();
+    if md.permissions.is_some() && !kind.is_dir() && !kind.is_file() {
+        return Err("link to a special file".to_string());
+    }
+    Ok(RemoteMeta::from_attrs(&md, true))
+}
+
 /// 폴더 내용(이름 순 정렬). `show_hidden=false` 면 `.` 로 시작하는 이름을 뺀다.
 pub async fn list_dir(
     sftp: &SftpSession,
@@ -272,7 +285,30 @@ pub async fn read_file_preview(sftp: &SftpSession, path: &str) -> Result<Vec<u8>
     Ok(sftp.read(path).await?)
 }
 
-/// 이름 변경. 서버가 `posix-rename@openssh.com` 를 지원하면 대상이 있어도 원자적으로 바뀐다.
+/// 사용자의 이름 변경 — 같은 이름이 이미 있으면 덮어쓰지 않고 오류로 알린다.
+///
+/// 확인 뒤에 다른 곳에서 같은 이름을 만들어도 덮지 않도록 일반 rename 만 쓴다.
+pub async fn rename_new(sftp: &SftpSession, from: &str, to: &str) -> Result<(), SshError> {
+    if metadata(sftp, to).await?.is_some() {
+        // 대소문자를 가리지 않는 서버(Windows·macOS)에서 `a` → `A` 는 자기 자신이 보인다.
+        // 폴더 목록에 새 이름이 따로 없을 때만 자기 자신으로 본다.
+        let new_name = super::remote_name(to);
+        let case_only = from != to && from.to_lowercase() == to.to_lowercase();
+        let own = case_only
+            && !list_dir(sftp, &super::remote_parent(to), true)
+                .await?
+                .iter()
+                .any(|e| e.name == new_name);
+        if !own {
+            return Err(SshError::Sftp(format!("already exists: {new_name}")));
+        }
+        return rename(sftp, from, to).await;
+    }
+    sftp.rename(from, to).await?;
+    Ok(())
+}
+
+/// 전송의 교체용 이름 변경(대상을 덮어쓸 수 있다). 서버가 `posix-rename@openssh.com` 를 지원하면 대상이 있어도 원자적으로 바뀐다.
 pub async fn rename(sftp: &SftpSession, from: &str, to: &str) -> Result<(), SshError> {
     match sftp.rename(from, to).await {
         Ok(()) => Ok(()),

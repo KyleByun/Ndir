@@ -85,12 +85,15 @@ impl From<std::io::Error> for SshError {
 
 /// 원격 경로를 정규화한다 — 중복 `/` 를 합치고 뒤의 `/` 를 뺀다.
 ///
+/// 공백은 이름의 일부라 자르지 않는다(`foo ` 와 `foo` 는 다른 폴더다). 사용자가 입력한
+/// 경로의 앞뒤 공백은 입력을 받는 쪽에서 뺀다.
+///
 /// 루트는 `/` 로, Windows 드라이브 루트는 `C:/` 로 남긴다(드라이브 루트는 뒤의 `/` 를
 /// 유지해야 `list_dir("C:/")` 가 모든 SFTP 서버에서 동작한다).
 pub fn normalize_remote(path: &str) -> String {
     let mut out = String::new();
     let mut prev_slash = false;
-    for c in path.trim().chars() {
+    for c in path.chars() {
         if c == '/' {
             if !prev_slash {
                 out.push('/');
@@ -137,7 +140,7 @@ pub fn windows_drive(path: &str) -> Option<char> {
 
 /// Win32 OpenSSH 가 홈을 `/C:/Users/...` 처럼 앞에 `/` 를 붙여 줄 때 `C:/Users/...` 로 맞춘다.
 pub fn normalize_windows_root(path: &str) -> String {
-    let p = path.trim();
+    let p = path;
     if let Some(rest) = p.strip_prefix('/') {
         if windows_drive(rest).is_some() {
             return normalize_remote(rest);
@@ -191,6 +194,15 @@ mod tests {
         assert_eq!(normalize_remote("/"), "/");
         assert_eq!(normalize_remote(""), "/");
         assert_eq!(normalize_remote("/a"), "/a");
+    }
+
+    /// 이름 끝의 공백을 자르면 `foo ` 를 지울 때 `foo` 가 지워진다.
+    #[test]
+    fn spaces_in_names_are_kept() {
+        assert_eq!(normalize_remote("/a/foo "), "/a/foo ");
+        assert_eq!(remote_join("/a/foo ", "x"), "/a/foo /x");
+        assert_eq!(remote_parent("/a/foo /x"), "/a/foo ");
+        assert_eq!(remote_name("/a/ foo "), " foo ");
     }
 
     #[test]

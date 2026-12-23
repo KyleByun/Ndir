@@ -1616,10 +1616,18 @@ impl App {
 
     pub fn expand_command(&self, cmd: &str) -> String {
         let cur = self.current_path().unwrap_or_else(|| self.cwd.clone());
-        cmd.replace("%F", &fsutil::quote_arg(&cur))
-            .replace("%f", &cur.display().to_string())
-            .replace("%D", &fsutil::quote_arg(&self.cwd))
-            .replace("%d", &self.cwd.display().to_string())
+        let expanded = fsutil::expand_vars(cmd, |var, _| {
+            Ok::<_, std::convert::Infallible>(match var {
+                'F' => fsutil::quote_arg(&cur),
+                'f' => cur.display().to_string(),
+                'D' => fsutil::quote_arg(&self.cwd),
+                _ => self.cwd.display().to_string(),
+            })
+        });
+        match expanded {
+            Ok(s) => s,
+            Err(never) => match never {},
+        }
     }
 
     pub fn execute_command_line(&mut self, cmd: &str) {
@@ -1697,6 +1705,19 @@ impl App {
                     // 폴더 비교에서 시작한 항목 복사가 끝났으면 비교를 다시 돌려 결과를 새로
                     // 보여 준다(펼침·선택 같은 화면 상태는 되살린다).
                     if let Some(after) = self.compare_after_task.take() {
+                        if let Some(right) = after.right_local {
+                            let summary = std::mem::take(&mut self.status);
+                            self.local_compare_folders(after.local_root, right);
+                            self.status = summary;
+                            if let Modal::Compare(st) = &mut self.modal {
+                                st.apply_ui_state(&after.ui);
+                            }
+                            if !info.is_empty() {
+                                let back = std::mem::replace(&mut self.modal, Modal::None);
+                                self.open_message_over("Task result", &info, back);
+                            }
+                            return;
+                        }
                         self.compare_ui_restore = Some(after.ui);
                         self.net_refresh = false;
                         if self.net.is_some() {
@@ -2085,7 +2106,7 @@ mod tests {
 
     #[test]
     fn expand_command_substitutes_variables() {
-        let app = demo_app("expand");
+        let mut app = demo_app("expand");
         let cwd = app.cwd.display().to_string();
         let file_path = app.cwd.join("a.txt");
         let file = file_path.display().to_string();
@@ -2096,6 +2117,12 @@ mod tests {
         assert_eq!(app.expand_command("cd %D"), format!("cd {quoted_cwd}"));
         assert_eq!(app.expand_command("echo %f"), format!("echo {}", file));
         assert_eq!(app.expand_command("echo %d"), format!("echo {}", cwd));
+        assert_eq!(app.expand_command("date +%Y %"), "date +%Y %");
+        // 파일 이름에 든 `%f` 는 다시 바뀌지 않는다(바뀌면 인용이 깨져 명령이 실행된다).
+        app.cwd = app.cwd.join("x%f'y");
+        let quoted_cwd = crate::fsutil::quote_arg(&app.cwd);
+        assert_eq!(app.expand_command("cd %D"), format!("cd {quoted_cwd}"));
+        app.cwd.pop();
         let _ = std::fs::remove_dir_all(&app.cwd);
     }
 
@@ -3062,6 +3089,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 풀 자리에 같은 이름이 있으면 복사와 같은 충돌 창이 뜬다.
+    #[test]
+    fn extracting_over_an_existing_file_opens_the_conflict_window() {
+        let (dir, path) = make_zip("extractask");
+        std::fs::write(dir.join("one.txt"), "mine").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        app.start_extract(path, Vec::new(), None);
+        match &mut app.modal {
+            Modal::ChooseDir(st) => {
+                st.focus = DirFocus::Input;
+                st.input = dir.display().to_string();
+            }
+            _ => panic!("폴더 고르기 창이 열려야 한다"),
+        }
+        app.choose_dir_accept();
+        let pump = |app: &mut App, done: fn(&App) -> bool| {
+            for _ in 0..500 {
+                app.poll_task();
+                if done(app) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("작업이 끝나지 않는다: {}", app.status);
+        };
+        pump(&mut app, |a| matches!(a.modal, Modal::Conflict(_)));
+        if let Modal::Conflict(st) = &app.modal {
+            st.reply.send(crate::task::ConflictChoice::Skip).unwrap();
+        }
+        app.modal = Modal::None;
+        pump(&mut app, |a| a.task.is_none());
+        assert_eq!(std::fs::read(dir.join("one.txt")).unwrap(), b"mine");
+        assert!(app.status.starts_with("Extract"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ctrl_e_on_a_zip_picks_a_folder_and_esc_returns_to_the_list() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -3335,5 +3398,35 @@ mod tests {
         assert!(app.should_quit, "진행 중인 작업이 없으면 바로 종료");
         assert!(matches!(app.modal, Modal::None));
         let _ = std::fs::remove_dir_all(app.cwd);
+    }
+
+    /// 실행 비트가 붙은 글 파일은 Enter 로 실행되지 않고 내용이 보인다. 스크립트는 실행된다.
+    #[test]
+    #[cfg(unix)]
+    fn enter_shows_text_files_with_the_execute_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ndir_enterexec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, content, runs) in [
+            ("notes.txt", "touch INJECTED", false),
+            ("noext", "touch INJECTED", false),
+            ("tool", "#!/bin/sh\n", true),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut app = App::new(Config::default(), Some(dir.clone()));
+            app.sel = (0..app.view.len())
+                .find(|i| {
+                    app.sel = *i;
+                    app.current_entry().is_some_and(|e| e.name == name)
+                })
+                .unwrap();
+            app.open_current();
+            assert_eq!(app.run_request.is_some(), runs, "{name}");
+            assert_eq!(matches!(app.modal, Modal::View(_)), !runs, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

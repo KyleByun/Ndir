@@ -5025,6 +5025,7 @@ fn folder_compare_arrow_copies_a_file_both_directions_after_confirm() {
         crossterm::event::KeyCode::Char('y'),
         crossterm::event::KeyModifiers::NONE,
     );
+    wait_task(&mut app);
     assert_eq!(
         std::fs::read(right.join("a.txt")).unwrap(),
         b"from left\n",
@@ -5080,6 +5081,7 @@ fn folder_compare_arrow_copies_a_file_both_directions_after_confirm() {
         crossterm::event::KeyCode::Char('y'),
         crossterm::event::KeyModifiers::NONE,
     );
+    wait_task(&mut app);
     assert_eq!(
         std::fs::read(left.join("b.txt")).unwrap(),
         b"from right\n",
@@ -5595,4 +5597,116 @@ fn remote_list_refresh_during_compare_keeps_the_lock_and_esc_cancels_compare() {
     assert!(app.net.is_some(), "네트워크 창 유지");
     assert!(!app.net.as_ref().unwrap().busy);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 오른쪽 폴더가 왼쪽 폴더를 가리키는 링크여도 비교 복사가 원본을 비우지 않는다.
+#[test]
+#[cfg(unix)]
+fn folder_compare_copy_through_a_link_keeps_the_source() {
+    let base = std::env::temp_dir().join(format!("ndir_cmplink_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (left, right) = (base.join("left"), base.join("right"));
+    std::fs::create_dir_all(left.join("sub")).unwrap();
+    std::fs::create_dir_all(&right).unwrap();
+    std::fs::write(left.join("sub/x"), b"contents").unwrap();
+    std::os::unix::fs::symlink(left.join("sub"), right.join("sub")).unwrap();
+
+    let mut app = App::new(Config::load(), Some(left.clone()));
+    app.local_compare_folders(left.clone(), right.clone());
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::ALT,
+    );
+    assert!(matches!(app.modal, Modal::Confirm(_)), "복사 확인창");
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    wait_task(&mut app);
+    assert_eq!(std::fs::read(left.join("sub/x")).unwrap(), b"contents");
+    assert!(app.status.contains("failed"), "{}", app.status);
+    match &app.modal {
+        Modal::Message(st) => assert!(
+            st.lines.iter().any(|l| l.contains("into itself")),
+            "이유를 알린다: {:?}",
+            st.lines
+        ),
+        other => panic!("결과 창이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(matches!(app.modal, Modal::Compare(_)), "닫으면 비교 화면");
+    drop(app);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 서버의 파일 이름에 든 명령은 실행되지 않고, 고친 내용은 원래 이름으로 되올라간다.
+#[test]
+#[cfg(unix)]
+fn remote_edit_does_not_run_commands_in_the_file_name() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_editinj_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    let name = "a';touch INJECTED;'%f $(touch INJECTED).txt";
+    std::fs::write(sshd.dir.join(name), b"original").unwrap();
+
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    for (i, template) in [
+        "echo 0 > %f",
+        "echo 1 > %F",
+        "echo 2 > \"%f\"",
+        "sh -c 'echo 3 > %f'",
+    ]
+    .iter()
+    .enumerate()
+    {
+        app.cfg.hotkeys[2] = template.to_string();
+        select_remote(&mut app, name);
+        press(
+            &mut app,
+            crossterm::event::KeyCode::F(3),
+            crossterm::event::KeyModifiers::NONE,
+        );
+        wait_for(&mut app, |a| a.run_request.is_some(), "edit request");
+        let req = app.run_request.take().unwrap();
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&req.cmd)
+            .current_dir(&local)
+            .status()
+            .unwrap();
+        assert!(ok.success(), "{}", req.cmd);
+        let temp_root = app.edit_after.as_ref().unwrap().temp_root.clone();
+        app.finish_remote_edit();
+        // 원격 이름은 로컬에서 쓸 수 없는 이름일 수 있으므로 그 이름의 로컬 파일을 만들지 않는다.
+        assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 1);
+        wait_task(&mut app);
+        assert_eq!(
+            std::fs::read_to_string(sshd.dir.join(name)).unwrap(),
+            format!("{i}\n"),
+            "원래 이름으로 되올린다: {} / {}",
+            req.cmd,
+            app.status
+        );
+        wait_for(&mut app, net_ready, "refreshed listing");
+    }
+    assert_eq!(
+        std::fs::read_dir(&local).unwrap().count(),
+        0,
+        "이름에 든 명령이 실행됐다"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&local).ok();
 }

@@ -111,6 +111,14 @@ struct ConflictRules {
 }
 
 impl ConflictRules {
+    /// 남은 충돌을 모두 건너뛰기로 했는지.
+    fn skips(&self) -> bool {
+        matches!(
+            self.decide(),
+            Some(ConflictChoice::Skip | ConflictChoice::SkipAll)
+        )
+    }
+
     fn decide(&self) -> Option<ConflictChoice> {
         if self.skip_all {
             Some(ConflictChoice::Skip)
@@ -225,7 +233,7 @@ fn summarize(
     );
     if !warnings.is_empty() {
         summary.push_str(&format!(
-            ", {} folder(s) could not be compared",
+            ", {} item(s) could not be read or followed",
             warnings.len()
         ));
     }
@@ -242,7 +250,7 @@ fn summarize(
         lines.extend(errors.iter().cloned());
     }
     if !warnings.is_empty() {
-        lines.push(format!("Not compared ({} unreadable):", warnings.len()));
+        lines.push(format!("Not included ({}):", warnings.len()));
         lines.extend(warnings.iter().cloned());
     }
     if !stats.kept_sources.is_empty() {
@@ -310,7 +318,7 @@ async fn upload_all(
         // 이동 — 올리기 전 원본의 정체성(장치·아이노드). 올리는 동안 목적지가 원본과 같은
         // 파일을 덮어쓰면(같은 장비에서 양쪽에 같은 폴더를 연 경우·마운트 별칭) 정체성이
         // 바뀌므로 그때는 원본을 지우지 않는다.
-        let src = local_path_of(&plan.local_root, &file.rel);
+        let src = upload_source(plan, file);
         let src_id = if plan.move_source {
             path_identity(&src)
         } else {
@@ -385,6 +393,9 @@ async fn upload_all(
     Ok((stats, errors, cancelled))
 }
 
+/// 파일을 놓을 자리에 폴더가 있을 때의 오류.
+const FOLDER_IN_THE_WAY: &str = "a folder with that name already exists";
+
 /// 이동 뒤 비어 버린 로컬 폴더를 지운다 — 목적지(원격)에 같은 폴더가 있을 때만.
 async fn prune_local_dirs_after_move(
     sftp: &SftpSession,
@@ -392,6 +403,10 @@ async fn prune_local_dirs_after_move(
     remote_root: &str,
     rel: &str,
 ) {
+    // 고른 항목이 폴더 링크면 옮기지 않았으므로 링크 너머를 정리하지 않는다.
+    if crate::fsutil::is_symlink(local_dir) {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(local_dir) else {
         return;
     };
@@ -478,17 +493,18 @@ async fn upload_file(
     total_bytes: u64,
     last_report: &mut Instant,
 ) -> Result<FileOutcome, UploadErr> {
-    let local_path = local_path_of(&plan.local_root, &file.rel);
-    let remote_path = remote_join(&plan.remote_root, &file.rel);
-    let dir = remote_parent(&remote_path);
-    let name = remote_name(&remote_path);
+    let local_path = upload_source(plan, file);
+    let mut remote_path = remote_join(&plan.remote_root, &file.rel);
 
     // 1) 충돌 확인 — 원격에 이미 있으면 묻는다(또는 모두 결정을 따른다).
-    if sftp::metadata(sftp, &remote_path)
+    let existing = sftp::metadata(sftp, &remote_path)
         .await
-        .map_err(|e| e.to_string())?
-        .is_some()
-    {
+        .map_err(|e| e.to_string())?;
+    // 파일이 폴더를 밀어낼 수는 없다 — 묻거나 보내기 전에 멈춘다.
+    if existing.as_ref().is_some_and(|m| m.is_dir) && !rules.skips() {
+        return Err(UploadErr::Failed(FOLDER_IN_THE_WAY.to_string()));
+    }
+    if existing.is_some() {
         let choice = match rules.decide() {
             Some(c) => c,
             None if plan.overwrite_existing => ConflictChoice::Overwrite,
@@ -504,6 +520,19 @@ async fn upload_file(
             _ => {}
         }
     }
+
+    // 덮어쓸 대상이 링크면 링크는 두고 가리키는 파일을 교체한다. 권한도 그대로 옮긴다.
+    let mut keep_mode = None;
+    if let Some(old) = &existing {
+        if old.is_symlink {
+            remote_path = link_target(sftp, &remote_path).await?;
+        }
+        if !old.is_dir {
+            keep_mode = old.permissions.map(|p| p & 0o777);
+        }
+    }
+    let dir = remote_parent(&remote_path);
+    let name = remote_name(&remote_path);
 
     // 2) 이어받기 — meta(size·mtime)가 맞고, **part 내용이 원본 앞부분과 같을 때만** 이어 쓴다.
     //    다르면(다른 원본·변조된 part) 버리고 처음부터 보낸다.
@@ -540,6 +569,16 @@ async fn upload_file(
         .await
         .map_err(|e| e.to_string())?;
 
+    // 기존 파일이 비공개일 수 있으므로 내용을 쓰기 전에 part 를 본인만 읽게 한다.
+    if let Some(mode) = keep_mode {
+        if let Err(e) = protect_part(sftp, &part, mode, offset == 0).await {
+            // 다른 사용자에게 열린 part 를 남기지 않는다(기존 원격 파일은 그대로다).
+            let _ = sftp.remove_file(&part).await;
+            let _ = sftp.remove_file(&meta_path).await;
+            return Err(UploadErr::Failed(e));
+        }
+    }
+
     // 3) part 파일에 쓴다.
     if offset < file.size {
         write_part(
@@ -563,7 +602,7 @@ async fn upload_file(
         .is_none()
     {
         // 0바이트 원본 — 쓸 내용이 없어도 part 를 실제로 만들어 둬야 교체할 수 있다.
-        create_empty_part(sftp, &part).await?;
+        create_empty_part(sftp, &part, None).await?;
     }
 
     // 4) 크기 확인 — 다 쓴 뒤에만 교체한다.
@@ -584,6 +623,9 @@ async fn upload_file(
     if cancel.load(Ordering::Relaxed) {
         return Err(UploadErr::Cancelled);
     }
+    if let Some(mode) = keep_mode {
+        keep_permissions(sftp, &part, mode).await?;
+    }
     replace_remote(sftp, &part, &remote_path, &dir, &name).await?;
     let _ = sftp.remove_file(&meta_path).await;
     if let Some(mtime) = file.mtime {
@@ -594,6 +636,90 @@ async fn upload_file(
     }
     stats.uploaded_bytes += file.size;
     Ok(FileOutcome::Uploaded)
+}
+
+/// 원격 링크가 실제로 가리키는 파일의 경로.
+async fn link_target(sftp: &SftpSession, link: &str) -> Result<String, String> {
+    // stat 은 링크를 따라간다 — 가리키는 곳이 없으면 링크를 파일로 바꾸지 않고 멈춘다.
+    sftp.metadata(link)
+        .await
+        .map_err(|e| format!("the remote link leads nowhere: {e}"))?;
+    let real = sftp
+        .canonicalize(link)
+        .await
+        .map_err(|e| format!("cannot follow the remote link: {e}"))?;
+    let real = super::normalize_windows_root(&real);
+    // 링크를 풀지 않는 서버면 그대로 교체할 때 링크가 사라지므로 멈춘다.
+    match sftp::metadata(sftp, &real).await {
+        Ok(Some(meta)) if !meta.is_symlink => Ok(real),
+        _ => Err("the server does not resolve the remote link".to_string()),
+    }
+}
+
+/// 원격 파일의 권한을 바꾼다.
+async fn set_mode(sftp: &SftpSession, path: &str, mode: u32) -> Result<(), String> {
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = Some(mode);
+    sftp.set_metadata(path, attrs)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 원격 파일의 권한 비트. 서버가 알려 주지 않으면 None. (2026-12-23)
+async fn remote_mode(sftp: &SftpSession, path: &str) -> Option<u32> {
+    let meta = sftp::metadata(sftp, path).await.ok().flatten()?;
+    meta.permissions.map(|p| p & 0o777)
+}
+
+/// 내용을 쓰기 전에 part 를 본인만 읽게 하고 실제로 그런지 확인한다. 권한을 바꿀 수 없으면
+/// `mode`(기존 파일의 권한)와 같아야 한다. `fresh` 면 part 를 새로 만든다. (2026-12-23)
+async fn protect_part(
+    sftp: &SftpSession,
+    part: &str,
+    mode: u32,
+    fresh: bool,
+) -> Result<(), String> {
+    if fresh {
+        // 남아 있던 빈 part 는 예전 권한을 그대로 가지므로 지우고 새로 만든다.
+        if sftp::metadata(sftp, part)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            sftp.remove_file(part).await.map_err(|e| e.to_string())?;
+        }
+        // 권한 변경을 막은 서버도 만들 때 준 권한은 따르므로 기존 권한으로 만든다.
+        create_empty_part(sftp, part, Some(mode | 0o600)).await?;
+    }
+    let changed = set_mode(sftp, part, 0o600).await;
+    // Windows 서버에는 유닉스 권한이 없다.
+    if super::windows_drive(part).is_some() {
+        return Ok(());
+    }
+    // 성공했다는 응답만 믿지 않고 실제 권한을 본다. 권한을 바꿀 수 없는 서버면 이미 기존 권한과
+    // 같을 때만 쓴다. 아니면 다 올린 뒤에도 권한을 맞추지 못해 내용이 든 part 만 남는다.
+    match remote_mode(sftp, part).await {
+        Some(0o600) if changed.is_ok() => Ok(()),
+        Some(now) if now == mode => Ok(()),
+        _ => Err(format!(
+            "not uploaded: the server cannot keep the file permissions ({mode:o}){}",
+            changed.err().map(|e| format!(": {e}")).unwrap_or_default()
+        )),
+    }
+}
+
+/// 교체할 part 에 기존 파일의 권한을 준다. 맞추지 못하면 교체하지 않는다
+/// (비밀 파일이 다른 사용자에게 열리거나 스크립트가 실행되지 않게 되는 것을 막는다).
+async fn keep_permissions(sftp: &SftpSession, part: &str, mode: u32) -> Result<(), String> {
+    let changed = set_mode(sftp, part, mode).await;
+    // Windows 서버에는 유닉스 권한이 없으므로 실패해도 잃는 것이 없다.
+    if super::windows_drive(part).is_some() || remote_mode(sftp, part).await == Some(mode) {
+        return Ok(());
+    }
+    Err(format!(
+        "cannot keep the file permissions ({mode:o}){}",
+        changed.err().map(|e| format!(": {e}")).unwrap_or_default()
+    ))
 }
 
 /// part 앞 `len` 바이트가 로컬 원본의 같은 구간과 같은지 스트리밍 비교한다.
@@ -657,11 +783,17 @@ async fn part_matches_source_with(
     Ok(same)
 }
 
-/// 0바이트 원본용 — 빈 part 파일을 실제로 만든다.
-async fn create_empty_part(sftp: &SftpSession, part: &str) -> Result<(), UploadErr> {
+/// 빈 part 파일을 실제로 만든다. `mode` 가 있으면 처음부터 그 권한으로 만든다.
+async fn create_empty_part(
+    sftp: &SftpSession,
+    part: &str,
+    mode: Option<u32>,
+) -> Result<(), String> {
     let flags = OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE;
+    let mut attrs = FileAttributes::empty();
+    attrs.permissions = mode;
     let file = sftp
-        .open_with_flags(part, flags)
+        .open_with_flags_and_attributes(part, flags, attrs)
         .await
         .map_err(|e| e.to_string())?;
     file.close().await.map_err(|e| e.to_string())?;
@@ -823,6 +955,13 @@ async fn ask_conflict(
     }
 }
 
+/// 올릴 로컬 파일의 경로. (2026-12-23)
+fn upload_source(plan: &UploadPlan, file: &UploadFile) -> PathBuf {
+    file.local
+        .clone()
+        .unwrap_or_else(|| local_path_of(&plan.local_root, &file.rel))
+}
+
 /// 로컬 기준 폴더 + 상대 경로(플랫폼 구분자로 변환).
 fn local_path_of(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
@@ -866,6 +1005,7 @@ pub fn spawn_upload_selection(
                     rel: e.rel.clone(),
                     size: e.size,
                     mtime: e.mtime,
+                    local: None,
                 });
             }
         }
@@ -1025,6 +1165,7 @@ fn run_download(
                 rel: e.rel.clone(),
                 size: e.size,
                 mtime: e.mtime,
+                local: None,
             });
         }
     }
@@ -1197,6 +1338,10 @@ async fn prune_remote_dirs_after_move(sftp: &SftpSession, remote_dir: &str, loca
     if !local_dir.is_dir() {
         return;
     }
+    // 고른 항목이 폴더 링크면 옮기지 않았으므로 링크 너머를 정리하지 않는다.
+    if !matches!(sftp::metadata(sftp, remote_dir).await, Ok(Some(m)) if !m.is_symlink) {
+        return;
+    }
     let Ok(entries) = sftp::list_dir(sftp, remote_dir, true).await else {
         return;
     };
@@ -1294,6 +1439,11 @@ async fn download_file(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| plan.local_root.clone());
 
+    // 파일이 폴더를 밀어낼 수는 없다 — 묻거나 받기 전에 멈춘다.
+    if local_path.is_dir() && !rules.skips() {
+        return Err(UploadErr::Failed(FOLDER_IN_THE_WAY.to_string()));
+    }
+
     // 1) 충돌 확인 — 로컬에 이미 있으면 묻는다(또는 모두 결정을 따른다).
     if local_path.exists() {
         let choice = match rules.decide() {
@@ -1339,7 +1489,7 @@ async fn download_file(
 
     // 3) part 파일에 쓴다.
     if offset < file.size {
-        write_local_part(
+        let result = write_local_part(
             sftp,
             &remote_path,
             &part,
@@ -1353,7 +1503,13 @@ async fn download_file(
             stats,
             last_report,
         )
-        .await?;
+        .await;
+        if result.is_err() && std::fs::metadata(&part).map_or(true, |m| m.len() == 0) {
+            // 받은 내용이 없으면 이어받을 것도 없으므로 임시 파일을 남기지 않는다.
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&meta_path);
+        }
+        result?;
     } else if !part.exists() {
         std::fs::File::create(&part).map_err(|e| format!("create part: {e}"))?;
     }
@@ -1497,6 +1653,10 @@ async fn write_local_part(
 
 /// 로컬 part 를 실제 이름으로 바꾼다 — 기존 파일이 있으면 백업으로 옮겼다 되돌린다.
 fn replace_local(part: &Path, dest: &Path, name: &str) -> Result<(), UploadErr> {
+    // 받는 동안 같은 이름의 폴더가 생겼을 수도 있다.
+    if dest.is_dir() {
+        return Err(UploadErr::Failed(FOLDER_IN_THE_WAY.to_string()));
+    }
     let existed = dest.exists();
     let mut backup: Option<PathBuf> = None;
     if existed {
@@ -1803,6 +1963,7 @@ mod tests {
                 rel: "a.txt".to_string(),
                 size: 7,
                 mtime: None,
+                local: None,
             }],
             dirs: Vec::new(),
             warnings: Vec::new(),
@@ -2043,6 +2204,7 @@ mod tests {
                 rel: "a.bin".to_string(),
                 size: 10,
                 mtime: None,
+                local: None,
             }],
             dirs: Vec::new(),
             warnings: Vec::new(),

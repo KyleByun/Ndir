@@ -27,6 +27,11 @@ pub struct TestSshd {
 impl TestSshd {
     /// sshd 를 띄운다. 도구가 없으면 None.
     pub fn start() -> Option<TestSshd> {
+        Self::start_with("")
+    }
+
+    /// sftp-server 에 옵션을 더해 띄운다(예: `-P setstat` 은 권한 변경 거부). (2026-12-23)
+    pub fn start_with(sftp_options: &str) -> Option<TestSshd> {
         let guard = SSH_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -58,7 +63,7 @@ impl TestSshd {
         let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
         let cfg_path = dir.join("sshd_config");
         let cfg = format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {h}\nPidFile {p}\nAuthorizedKeysFile {a}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nSubsystem sftp {s}\n",
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {h}\nPidFile {p}\nAuthorizedKeysFile {a}\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nSubsystem sftp {s} {sftp_options}\n",
             h = host_key.display(),
             p = dir.join("sshd.pid").display(),
             a = dir.join("authorized_keys").display(),

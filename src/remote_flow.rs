@@ -203,7 +203,7 @@ impl App {
                         let path = def
                             .remote_dir
                             .as_deref()
-                            .map(normalize_remote)
+                            .map(|d| normalize_remote(d.trim()))
                             .unwrap_or_else(|| info.home.clone());
                         (def.display_name(), path)
                     }
@@ -370,11 +370,20 @@ impl App {
                     match result {
                         Ok(bytes) => match write_edit_temp(&edit, &bytes) {
                             Ok((temp_root, temp_file, digest)) => {
-                                let cmd = expand_remote_command(
+                                let cmd = match expand_remote_command(
                                     &edit.template,
                                     &temp_file.to_string_lossy(),
                                     &edit.remote_dir,
-                                );
+                                ) {
+                                    Ok(cmd) => cmd,
+                                    Err(e) => {
+                                        let _ = std::fs::remove_dir_all(&temp_root);
+                                        if let Some(st) = self.net.as_mut() {
+                                            st.status = e;
+                                        }
+                                        return;
+                                    }
+                                };
                                 self.edit_after = Some(EditAfter {
                                     remote_dir: edit.remote_dir,
                                     name: edit.name,
@@ -539,11 +548,7 @@ impl App {
                 Some(e) => {
                     // 폴더는 임시로 받을 수 없으므로 원격 경로 문자열로 확장해 실행한다.
                     let target = remote_join(&dir, &e.name);
-                    let cmd = expand_remote_command(&cmd, &target, &dir);
-                    self.run_request = Some(crate::app::RunRequest {
-                        cmd,
-                        capture: false,
-                    });
+                    self.run_remote_hotkey(&cmd, &target, &dir);
                     return;
                 }
                 None => {
@@ -554,11 +559,24 @@ impl App {
                 }
             }
         }
-        let cmd = expand_remote_command(&cmd, &dir, &dir);
-        self.run_request = Some(crate::app::RunRequest {
-            cmd,
-            capture: false,
-        });
+        self.run_remote_hotkey(&cmd, &dir, &dir);
+    }
+
+    /// 서버 창 hotkey 의 변수를 바꿔 실행을 요청한다. 안전하게 넣을 수 없으면 이유를 알린다.
+    fn run_remote_hotkey(&mut self, cmd: &str, file: &str, dir: &str) {
+        match expand_remote_command(cmd, file, dir) {
+            Ok(cmd) => {
+                self.run_request = Some(crate::app::RunRequest {
+                    cmd,
+                    capture: false,
+                });
+            }
+            Err(e) => {
+                if let Some(pane) = self.net.as_mut() {
+                    pane.status = e;
+                }
+            }
+        }
     }
 
     /// 명령 실행이 끝난 뒤 — 편집용 임시 파일이 바뀌었으면 서버의 원래 경로로 되올린다.
@@ -597,6 +615,8 @@ impl App {
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
+        // 임시 파일은 안전한 이름으로 열었을 수 있다. 원격 이름은 로컬에서 쓸 수 없는 이름일 수
+        // 있으므로(Windows 의 `?`·`:` 등) 로컬 경로를 따로 넘긴다.
         let plan = UploadPlan {
             local_root: after.temp_root.clone(),
             remote_root: after.remote_dir.clone(),
@@ -604,6 +624,7 @@ impl App {
                 rel: after.name.clone(),
                 size,
                 mtime,
+                local: Some(after.temp_file.clone()),
             }],
             dirs: Vec::new(),
             warnings: Vec::new(),
@@ -1545,10 +1566,11 @@ impl App {
             } else {
                 rel.clone()
             },
-            if is_dir {
-                "\n\nThe whole folder is copied."
-            } else {
-                ""
+            match (is_dir, has_left && has_right) {
+                (true, true) => "\n\nThe whole folder is copied. Existing files are overwritten.",
+                (true, false) => "\n\nThe whole folder is copied.",
+                (false, true) => "\n\nThe existing file is overwritten.",
+                (false, false) => "",
             }
         );
         self.compare_copy = Some(CompareCopy {
@@ -1572,7 +1594,7 @@ impl App {
 
     /// 폴더 비교 복사 확인(yes) — 실제로 복사한다(로컬끼리는 바로, 원격은 전송 작업으로).
     pub fn start_compare_copy(&mut self, req: CompareCopy) {
-        // 로컬끼리 비교 — 동기 복사 후 비교를 다시 돌린다(화면 상태는 그대로).
+        // 로컬끼리 비교 — 복사 작업이 끝나면 비교를 다시 돌린다(화면 상태는 그대로).
         if let Some(right) = req.right_local.clone() {
             let src_root = if req.dir == CompareCopyDir::Right {
                 &req.left_root
@@ -1586,23 +1608,23 @@ impl App {
             };
             let src = join_rel_path(src_root, &req.rel);
             let dst = join_rel_path(dst_root, &req.rel);
-            let res = if req.is_dir {
-                copy_tree_local(&src, &dst)
-            } else {
-                copy_file_local(&src, &dst)
-            };
-            match res {
-                Ok(()) => self.status = format!("Copied {}", req.rel),
-                Err(e) => self.status = format!("Copy failed: {e}"),
+            // 한쪽은 파일, 다른 쪽은 폴더면 통째로 바뀌므로 복사하지 않는다.
+            if dst.exists() && dst.is_dir() != req.is_dir {
+                self.status = format!("Copy failed: {}: file and folder differ", req.rel);
+                return;
             }
             let ui = match &self.modal {
-                Modal::Compare(st) => Some(st.ui_state()),
-                _ => None,
+                Modal::Compare(st) => st.ui_state(),
+                _ => Default::default(),
             };
-            self.local_compare_folders(req.left_root.clone(), right);
-            if let (Some(ui), Modal::Compare(st)) = (ui, &mut self.modal) {
-                st.apply_ui_state(&ui);
-            }
+            self.compare_after_task = Some(CompareAfterTask {
+                local_root: req.left_root.clone(),
+                remote_root: String::new(),
+                right_local: Some(right),
+                ui,
+            });
+            self.status = format!("Copying {}", req.rel);
+            self.task = Some(crate::task::spawn_copy_over(src, dst));
             return;
         }
         // 원격 비교 — 올리기(→) 또는 내려받기(←).
@@ -1619,6 +1641,7 @@ impl App {
         self.compare_after_task = Some(CompareAfterTask {
             local_root: req.left_root.clone(),
             remote_root: upload.remote_root.clone(),
+            right_local: None,
             ui,
         });
         self.net_refresh = true;
@@ -1774,7 +1797,8 @@ impl App {
                         .map(|d| d.as_nanos())
                         .unwrap_or(0)
                 ));
-                let temp_file = temp_root.join(file);
+                // 원격 이름은 로컬에서 쓸 수 없는 이름일 수 있으므로 안전한 이름으로 바꾼다.
+                let temp_file = temp_root.join(edit_temp_name(file));
                 let wrote = std::fs::create_dir_all(&temp_root)
                     .and_then(|_| std::fs::write(&temp_file, bytes));
                 if let Err(e) = wrote {
@@ -1788,6 +1812,7 @@ impl App {
                         rel: file.clone(),
                         size: bytes.len() as u64,
                         mtime: None,
+                        local: Some(temp_file),
                     }],
                     dirs: Vec::new(),
                     warnings: Vec::new(),
@@ -2216,6 +2241,8 @@ pub struct DiffSaveFlow {
 pub struct CompareAfterTask {
     pub local_root: PathBuf,
     pub remote_root: String,
+    /// 로컬끼리 비교하던 중이면 오른쪽 폴더(이때 `remote_root` 는 쓰지 않는다).
+    pub right_local: Option<PathBuf>,
     pub ui: crate::remote_ui::CompareUiState,
 }
 
@@ -2271,8 +2298,54 @@ pub struct EditAfter {
     pub command: String,
 }
 
-/// 편집용 임시 파일을 만든다 — 편집마다 **따로** 만든 임시 폴더에 원래 이름으로 쓴다.
+/// 셸이 특별하게 다루지 않는 글자인지(따옴표 없이 넣어도 명령이 되지 않는다).
+fn shell_plain(c: char) -> bool {
+    c.is_alphanumeric() || (!c.is_ascii() && !c.is_control()) || "/._-+=@,:~".contains(c)
+}
+
+/// Windows 가 장치로 다루는 이름인지(`AUX.txt` 처럼 확장자가 있어도 파일로 열 수 없다).
+/// (2026-12-23)
+fn windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.trim_end().to_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    let mut rest = port.unwrap_or_default().chars();
+    matches!((rest.next(), rest.next()), (Some(c), None) if "0123456789¹²³".contains(c))
+}
+
+/// 편집용 임시 파일 이름 — 서버가 준 이름에서 셸이 특별하게 다루는 글자를 `_` 로 바꾸고,
+/// Windows 가 파일로 열 수 없는 이름을 피한다.
+fn edit_temp_name(name: &str) -> String {
+    // Windows 는 이름 끝의 공백과 점을 버리므로 공백을 바꾸기 전 이름으로 확인한다.
+    let reserved = windows_reserved(name);
+    let mut safe: String = name
+        .chars()
+        .map(|c| {
+            if shell_plain(c) && !"/:".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.ends_with('.') {
+        safe.pop();
+        safe.push('_');
+    }
+    if reserved {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+/// 편집용 임시 파일을 만든다 — 편집마다 **따로** 만든 임시 폴더에 쓴다.
 ///
+/// 파일 이름은 서버가 정한 것이라 명령에 넣어도 안전한 이름(`edit_temp_name`)으로 바꾼다.
 /// 폴더를 편집마다 새로 만들어, 실패해 보존한 수정본이 다음 편집이나 다른 파일의 정리에
 /// 덮이거나 지워지지 않게 한다.
 fn write_edit_temp(edit: &PendingEdit, bytes: &[u8]) -> std::io::Result<(PathBuf, PathBuf, u64)> {
@@ -2282,7 +2355,7 @@ fn write_edit_temp(edit: &PendingEdit, bytes: &[u8]) -> std::io::Result<(PathBuf
         .unwrap_or(0);
     let root = std::env::temp_dir().join(format!("ndir-edit-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&root)?;
-    let file = root.join(&edit.name);
+    let file = root.join(edit_temp_name(&edit.name));
     std::fs::write(&file, bytes)?;
     Ok((root, file, content_digest(bytes)))
 }
@@ -2297,25 +2370,57 @@ fn content_digest(bytes: &[u8]) -> u64 {
     h
 }
 
-/// 서버 창 hotkey 명령의 `%f`/`%F`/`%d`/`%D` 를 원격 경로로 바꾼다.
+/// 서버 창 hotkey 명령의 `%f`/`%F`/`%d`/`%D` 를 바꾼다.
 ///
 /// `file` 은 `%f`/`%F` 에 넣을 경로(원격 파일이면 임시 파일 경로, 폴더면 원격 경로),
-/// `dir` 은 `%d`/`%D` 에 넣을 원격 폴더다.
-fn expand_remote_command(cmd: &str, file: &str, dir: &str) -> String {
-    let quoted = |s: &str| -> String {
-        #[cfg(windows)]
-        {
-            format!("\"{}\"", s.replace('"', "\\\""))
+/// `dir` 은 `%d`/`%D` 에 넣을 원격 폴더다. 이름은 서버가 정하므로 소문자 변수도 인용한다.
+///
+/// 사용자가 따옴표 안에 변수를 적었으면(`"%f"`) 따옴표를 더하지 않고 그대로 넣는다. 그 값에
+/// 셸이 특별하게 다루는 글자가 있으면 안전하게 넣을 방법이 없으므로 실행하지 않는다.
+fn expand_remote_command(cmd: &str, file: &str, dir: &str) -> Result<String, String> {
+    expand_remote_for(cfg!(windows), cmd, file, dir)
+}
+
+/// `expand_remote_command` 의 본체 — `windows` 면 `cmd.exe`, 아니면 `sh` 규칙으로 인용한다.
+fn expand_remote_for(windows: bool, cmd: &str, file: &str, dir: &str) -> Result<String, String> {
+    crate::fsutil::expand_vars(cmd, |var, before| {
+        let value = if matches!(var, 'F' | 'f') { file } else { dir };
+        let quoted = inside_quotes(windows, before);
+        let safe = if windows {
+            // 큰따옴표 안에서도 특별한 글자는 이것뿐이다(`\\` 는 경로 구분자).
+            !value.contains(['"', '%', '\n', '\r'])
+        } else {
+            !quoted || value.chars().all(|c| c == ' ' || shell_plain(c))
+        };
+        if !safe {
+            return Err(format!(
+                "Not run: special characters in {value} — use %{var} without quotes"
+            ));
         }
-        #[cfg(not(windows))]
-        {
-            format!("'{}'", s.replace('\'', "'\\''"))
+        Ok(match (quoted, windows) {
+            (true, _) => value.to_string(),
+            (false, true) => format!("\"{value}\""),
+            (false, false) => format!("'{}'", value.replace('\'', "'\\''")),
+        })
+    })
+}
+
+/// 명령의 이 지점이 따옴표(또는 백틱) 안인지.
+fn inside_quotes(windows: bool, before: &str) -> bool {
+    let mut open: Option<char> = None;
+    let mut chars = before.chars();
+    while let Some(c) = chars.next() {
+        match (open, c) {
+            (None | Some('"') | Some('`'), '\\') if !windows => {
+                chars.next();
+            }
+            (None, '"') => open = Some(c),
+            (None, '\'' | '`') if !windows => open = Some(c),
+            (Some(q), _) if q == c => open = None,
+            _ => {}
         }
-    };
-    cmd.replace("%F", &quoted(file))
-        .replace("%f", file)
-        .replace("%D", &quoted(dir))
-        .replace("%d", dir)
+    }
+    open.is_some()
 }
 
 /// 한 항목(파일 또는 그 아래 전체)을 올릴 파일·폴더 목록으로 뽑는다(폴더 비교의 `→`).
@@ -2342,39 +2447,11 @@ fn upload_plan_for_rel(
                 rel: row.rel.clone(),
                 size: local.size,
                 mtime: local.mtime,
+                local: None,
             });
         }
     }
     (files, dirs)
-}
-
-/// 로컬 파일 하나를 목적지로 복사한다(부모 폴더가 없으면 만든다).
-fn copy_file_local(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    std::fs::copy(src, dst)
-        .map(|_| ())
-        .map_err(|e| format!("{}: {e}", src.display()))
-}
-
-/// 로컬 폴더 하나를 목적지로 통째로 복사한다(하위 폴더·파일 모두).
-fn copy_tree_local(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-    let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("{}: {e}", src.display()))?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let md =
-            std::fs::symlink_metadata(&from).map_err(|e| format!("{}: {e}", from.display()))?;
-        if md.is_dir() {
-            copy_tree_local(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to).map_err(|e| format!("{}: {e}", from.display()))?;
-        }
-    }
-    Ok(())
 }
 
 /// 기준 폴더에 상대 경로(`/` 구분)를 이어 로컬 경로를 만든다.
@@ -2438,4 +2515,72 @@ pub fn compare_owns_busy(pane: &RemotePaneState) -> bool {
         && pane.refresh_path.is_none()
         && pane.read_pending.is_none()
         && !pane.deleting
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 임시 파일 이름은 Windows 의 장치 이름을 피하고, 나머지 이름은 바꾸지 않는다.
+    #[test]
+    fn edit_temp_name_avoids_windows_device_names() {
+        for (name, expected) in [
+            ("AUX.txt", "_AUX.txt"),
+            ("con", "_con"),
+            ("NUL.tar.gz", "_NUL.tar.gz"),
+            ("lpt9.log", "_lpt9.log"),
+            ("COM¹", "_COM¹"),
+            ("aux .txt", "_aux_.txt"),
+            ("report.", "report_"),
+            ("a?b:c*.txt", "a_b_c_.txt"),
+        ] {
+            assert_eq!(edit_temp_name(name), expected);
+        }
+        for name in [
+            "notes.txt",
+            "Makefile",
+            "console.txt",
+            "COM10",
+            "com",
+            "보고서.md",
+            ".bashrc",
+        ] {
+            assert_eq!(edit_temp_name(name), name);
+        }
+    }
+
+    /// 원격 폴더 이름(`%d`, 폴더의 `%f`)은 바꿀 수 없으므로 인용만으로 막아야 한다.
+    #[test]
+    fn remote_folder_names_are_always_quoted() {
+        let bad = "/srv/a';touch X;'%f $(touch X)";
+        let sh = |cmd: &str| expand_remote_for(false, cmd, bad, bad);
+        let quoted = r"'/srv/a'\'';touch X;'\''%f $(touch X)'";
+        for var in ["%f", "%F", "%d", "%D"] {
+            assert_eq!(sh(&format!("ls {var}")).unwrap(), format!("ls {quoted}"));
+            assert_eq!(
+                sh(&format!("ls \\\"{var}")).unwrap(),
+                format!("ls \\\"{quoted}"),
+                "이스케이프한 따옴표는 따옴표가 아니다"
+            );
+            for cmd in [
+                format!("ls \"{var}\""),
+                format!("sh -c 'ls {var}'"),
+                format!("ls `echo {var}`"),
+            ] {
+                assert!(sh(&cmd).is_err(), "{cmd}");
+            }
+        }
+        let plain = expand_remote_for(false, "ls \"%d\" %d", "", "/srv/my dir").unwrap();
+        assert_eq!(plain, "ls \"/srv/my dir\" '/srv/my dir'");
+    }
+
+    #[test]
+    fn windows_paths_work_inside_and_outside_quotes() {
+        let path = r"C:\Temp\ndir-edit\a b.txt";
+        let win = |cmd: &str, v: &str| expand_remote_for(true, cmd, v, "/srv");
+        let want = format!("notepad \"{path}\"");
+        assert_eq!(win("notepad %f", path).unwrap(), want);
+        assert_eq!(win("notepad \"%f\"", path).unwrap(), want);
+        assert!(win("notepad %f", "/srv/a\"&calc&\"").is_err());
+    }
 }

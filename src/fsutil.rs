@@ -584,6 +584,86 @@ pub fn resolve_path(base: &Path, input: &str) -> PathBuf {
     }
 }
 
+/// 명령의 `%F`·`%f`·`%D`·`%d` 를 **한 번만** 훑어 바꾼다.
+///
+/// `replace` 를 이어 부르면 방금 넣은 파일 이름 속의 `%f` 까지 다시 바뀌어 인용이 깨진다.
+/// `value` 는 변수 글자와 그 앞까지의 명령 원문을 받는다.
+pub fn expand_vars<E>(
+    cmd: &str,
+    mut value: impl FnMut(char, &str) -> Result<String, E>,
+) -> Result<String, E> {
+    let mut out = String::with_capacity(cmd.len());
+    let mut rest = cmd;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 1..];
+        match tail.chars().next() {
+            Some(c @ ('F' | 'f' | 'D' | 'd')) => {
+                let before = &cmd[..cmd.len() - rest.len() + i];
+                out.push_str(&value(c, before)?);
+                rest = &tail[1..];
+            }
+            _ => {
+                out.push('%');
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// 링크와 `..` 를 푼 실제 경로. 아직 없는 경로는 있는 상위 폴더까지만 풀고 나머지를 잇는다.
+pub fn real_path(path: &Path) -> Option<PathBuf> {
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(mut real) = std::fs::canonicalize(&cur) {
+            real.extend(rest.iter().rev());
+            return Some(real);
+        }
+        rest.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?.to_path_buf();
+    }
+}
+
+/// `path` 가 실제로 `dir` 자신이거나 그 아래인지(링크·`..` 를 풀어서 견준다).
+pub fn is_within(path: &Path, dir: &Path) -> bool {
+    match (real_path(path), real_path(dir)) {
+        (Some(p), Some(d)) => p.starts_with(d),
+        _ => path.starts_with(dir),
+    }
+}
+
+/// 심볼릭 링크 자체인지(대상은 보지 않는다).
+pub fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `target` 을 지우면 `cwd` 도 사라지는지. 링크를 지우는 것은 대상 폴더를 건드리지 않는다.
+pub fn removes_cwd(target: &Path, cwd: &Path) -> bool {
+    cwd.starts_with(target) || (!is_symlink(target) && is_within(cwd, target))
+}
+
+/// 두 경로가 같은 실제 파일·폴더인지(링크·하드 링크·다른 마운트 경로 포함).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
 pub fn quote_arg(p: &Path) -> String {
     let s = p.display().to_string();
     #[cfg(windows)]
@@ -609,6 +689,54 @@ const VIEWER_EXTS: &[&str] = &[
 
 pub fn opens_with_viewer(ext: &str) -> bool {
     VIEWER_EXTS.contains(&ext)
+}
+
+/// 실행 비트가 있어도 항상 내용을 보여 주는 글 파일 확장자.
+#[cfg(unix)]
+const TEXT_EXTS: &[&str] = &[
+    "txt", "text", "md", "markdown", "csv", "tsv", "json", "log", "xml", "yaml", "yml", "toml",
+    "ini", "conf", "cfg", "html", "htm", "css",
+];
+
+/// Enter 로 실행해도 되는 파일인지(실행 비트가 있는 파일에만 묻는다). (2026-12-23)
+///
+/// USB·NTFS 드라이브에서는 모든 파일에 실행 비트가 있다. 셸은 머리말이 없는 파일을 스크립트로
+/// 읽어 실행하므로, 셸 스크립트 확장자가 아니면 프로그램 머리말이 있을 때만 실행한다.
+pub fn is_program(path: &Path, ext: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if TEXT_EXTS.contains(&ext) {
+            return false;
+        }
+        if matches!(ext, "sh" | "bash" | "zsh" | "fish" | "ksh" | "command") {
+            return true;
+        }
+        let mut head = Vec::new();
+        let read = fs::File::open(path).and_then(|f| f.take(4).read_to_end(&mut head));
+        // 읽을 수 없는 파일은 셸도 스크립트로 읽지 못한다(실행만 허용된 프로그램).
+        read.is_err() || has_program_header(&head)
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows 의 실행 여부는 이미 확장자로 정해진다.
+        let _ = (path, ext);
+        true
+    }
+}
+
+/// 파일 앞부분이 프로그램인지 — `#!` 스크립트, ELF, macOS(Mach-O), Windows(MZ). (2026-12-23)
+#[cfg(unix)]
+fn has_program_header(head: &[u8]) -> bool {
+    head.starts_with(b"#!")
+        || head.starts_with(b"MZ")
+        || head.starts_with(b"\x7fELF")
+        || matches!(
+            head,
+            [0xfe, 0xed, 0xfa, 0xce | 0xcf]
+                | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe | 0xbf]
+        )
 }
 
 pub fn open_command(p: &Path) -> String {
@@ -1043,6 +1171,28 @@ pub fn total_space(path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// 링크와 `..` 를 거친 경로도 실제 위치로 견준다.
+    #[test]
+    #[cfg(unix)]
+    fn folder_checks_follow_links_and_dotdot() {
+        let dir = std::env::temp_dir().join(format!("ndir_within_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::create_dir_all(dir.join("ab")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a/b"), dir.join("link")).unwrap();
+        let (a, link) = (dir.join("a"), dir.join("link"));
+        assert!(is_within(&link, &a));
+        assert!(is_within(&dir.join("ab/../a/b/new"), &a));
+        assert!(!is_within(&dir.join("ab"), &a));
+        assert!(!is_within(&dir.join("a/../ab"), &a));
+
+        assert!(removes_cwd(&a, &link), "링크로 들어온 폴더의 실제 상위");
+        assert!(removes_cwd(&dir.join("ab/../a"), &a.join("b")));
+        assert!(removes_cwd(&link, &link), "지금 서 있는 링크");
+        assert!(!removes_cwd(&link, &a.join("b")), "링크만 지운다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn date_order_is_read_from_the_os_format() {
         // en_US 12/14/2026, ko_KR 2026. 12. 14., de_DE 14.12.2026
@@ -1204,6 +1354,37 @@ mod tests {
     fn human_bytes_is_compact() {
         assert_eq!(human_bytes(1024), "1.00K");
         assert_eq!(human_bytes(1024 * 1024), "1.00M");
+    }
+
+    /// 머리말이 없는 파일은 실행 비트가 있어도 프로그램으로 보지 않는다.
+    #[test]
+    #[cfg(unix)]
+    fn only_real_programs_run_on_enter() {
+        let dir = std::env::temp_dir().join(format!("ndir_isprog_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let macho = [0xcf, 0xfa, 0xed, 0xfe, 7];
+        let universal = [0xca, 0xfe, 0xba, 0xbe, 0];
+        for (name, content, runs) in [
+            ("notes.txt", &b"rm x"[..], false),
+            ("a.md", b"#!/bin/sh\n", false),
+            ("d.json", b"{}", false),
+            ("noext", b"rm x", false),
+            ("tool.py", b"import os", false),
+            ("empty", b"", false),
+            ("tool2.py", b"#!/usr/bin/env python3\n", true),
+            ("run", b"#!/bin/sh\n", true),
+            ("build.sh", b"echo hi", true),
+            ("elf", b"\x7fELF\x02", true),
+            ("macho", &macho, true),
+            ("universal", &universal, true),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, content).unwrap();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            assert_eq!(is_program(&path, ext), runs, "{name}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

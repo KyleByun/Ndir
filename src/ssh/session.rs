@@ -185,7 +185,7 @@ fn worker(
                 let _ = etx.send(RemoteEvent::Op(result));
             }
             RemoteCmd::Rename { from, to } => {
-                let result = conn.block_on(sftp::rename(&sftp, &from, &to)).map(|_| {
+                let result = conn.block_on(sftp::rename_new(&sftp, &from, &to)).map(|_| {
                     format!(
                         "Renamed {} -> {}",
                         super::remote_name(&from),

@@ -80,6 +80,7 @@ fn file(rel: &str, size: u64, mtime: Option<u64>) -> UploadFile {
         rel: rel.to_string(),
         size,
         mtime,
+        local: None,
     }
 }
 
@@ -566,7 +567,7 @@ fn upload_summary_reports_unreadable_compare_warnings() {
     let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
     assert!(summary.contains("1 uploaded"), "요약: {summary}");
     assert!(
-        summary.contains("could not be compared"),
+        summary.contains("1 item(s) could not be read or followed"),
         "경고 수를 요약에 알린다: {summary}"
     );
     assert!(
@@ -1282,4 +1283,425 @@ fn move_download_keeps_a_source_through_a_symlink_alias() {
         b"alias content",
         "별칭으로 가리킨 같은 파일은 지우지 않는다"
     );
+}
+
+/// 덮어써도 원격 파일의 권한과 링크가 그대로 남는다.
+#[test]
+#[cfg(unix)]
+fn upload_over_a_file_keeps_its_permissions_and_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("mode");
+    let remote = sshd.remote_dir("dest");
+    let real = sshd.remote_dir("real");
+    let set = |p: &Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    for name in ["run.sh", "sec", "ro", "conf", "dead", "empty"] {
+        std::fs::write(local.path().join(name), b"new").unwrap();
+    }
+    std::fs::write(local.path().join("empty"), b"").unwrap();
+    for (name, m) in [
+        ("run.sh", 0o755),
+        ("sec", 0o600),
+        ("ro", 0o400),
+        ("empty", 0o640),
+    ] {
+        std::fs::write(remote.join(name), b"old").unwrap();
+        set(&remote.join(name), m);
+    }
+    std::fs::write(real.join("tgt"), b"old").unwrap();
+    set(&real.join("tgt"), 0o640);
+    std::os::unix::fs::symlink("../real/tgt", remote.join("conf")).unwrap();
+    std::os::unix::fs::symlink("nowhere", remote.join("dead")).unwrap();
+
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: ["run.sh", "sec", "ro", "conf", "dead"]
+            .iter()
+            .map(|n| file(n, 3, None))
+            .chain([file("empty", 0, None)])
+            .collect(),
+        dirs: Vec::new(),
+        warnings: Vec::new(),
+        missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
+        overwrite_existing: true,
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("5 uploaded"), "{summary} {infos:?}");
+    for (name, m) in [("run.sh", 0o755), ("sec", 0o600), ("ro", 0o400)] {
+        assert_eq!(std::fs::read(remote.join(name)).unwrap(), b"new", "{name}");
+        assert_eq!(mode(&remote.join(name)), m, "{name}");
+    }
+    assert_eq!(mode(&remote.join("empty")), 0o640);
+    assert!(crate::fsutil::is_symlink(&remote.join("conf")), "링크 유지");
+    assert_eq!(std::fs::read(real.join("tgt")).unwrap(), b"new");
+    assert_eq!(mode(&real.join("tgt")), 0o640);
+    assert!(
+        crate::fsutil::is_symlink(&remote.join("dead")),
+        "깨진 링크를 파일로 바꾸지 않는다"
+    );
+    assert!(infos.iter().any(|i| i.contains("dead")), "{infos:?}");
+    let left: Vec<_> = [&remote, &real]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).unwrap().flatten())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".ndir-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// 덮어쓸 원격 파일 `sec` 하나를 올리는 계획.
+#[cfg(unix)]
+fn overwrite_plan(local: &Path, remote: &Path, size: u64) -> UploadPlan {
+    UploadPlan {
+        local_root: local.to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![file("sec", size, None)],
+        dirs: Vec::new(),
+        warnings: Vec::new(),
+        missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
+        overwrite_existing: true,
+    }
+}
+
+/// 서버가 권한 변경을 거부해도 비공개 파일의 내용이 다른 사용자에게 열린 파일로 남지 않는다.
+#[test]
+#[cfg(unix)]
+fn upload_stays_private_when_the_server_denies_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let set = |p: &Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    // (서버 옵션, 기존 권한, 올라가는지). 664·400 은 그대로 만들 수 없어 멈춘다.
+    for (options, old_mode, works) in [
+        ("-u 022 -P setstat,fsetstat", 0o600, true),
+        ("-u 022 -P setstat,fsetstat", 0o644, true),
+        ("-u 022 -P setstat,fsetstat", 0o755, true),
+        ("-u 022 -P setstat,fsetstat", 0o664, false),
+        ("-u 022 -P setstat,fsetstat", 0o400, false),
+    ] {
+        let Some(sshd) = TestSshd::start_with(options) else {
+            return;
+        };
+        let local = TempDir::new("denied");
+        let remote = sshd.remote_dir("dest");
+        std::fs::write(local.path().join("sec"), b"new").unwrap();
+        std::fs::write(remote.join("sec"), b"old").unwrap();
+        set(&remote.join("sec"), old_mode);
+        // 예전에 남은, 모두에게 열린 빈 part 도 그대로 쓰지 않는다.
+        let part = remote.join(crate::ssh::sftp::part_name("sec"));
+        std::fs::write(&part, b"").unwrap();
+        set(&part, 0o666);
+
+        let mut handle = spawn_upload(auth(&sshd), overwrite_plan(local.path(), &remote, 3));
+        let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+        let expected: &[u8] = if works { b"new" } else { b"old" };
+        let now = std::fs::read(remote.join("sec")).unwrap();
+        assert_eq!(now, expected, "{old_mode:o} {summary} {infos:?}");
+        assert_eq!(mode(&remote.join("sec")), old_mode, "{infos:?}");
+        let left = std::fs::read_dir(&remote).unwrap().count();
+        assert_eq!(left, 1, "{old_mode:o}: 임시 파일이 남았다");
+    }
+}
+
+/// 이미 넓게 열린 part 를 이어 써야 하는데 권한을 못 바꾸면, 쓰지 않고 그 part 를 지운다.
+#[test]
+#[cfg(unix)]
+fn upload_removes_an_open_part_it_cannot_make_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sshd) = TestSshd::start_with("-u 022 -P setstat,fsetstat") else {
+        return;
+    };
+    let local = TempDir::new("openpart");
+    let remote = sshd.remote_dir("dest");
+    std::fs::write(local.path().join("sec"), b"newer").unwrap();
+    std::fs::write(remote.join("sec"), b"old").unwrap();
+    let set = |p: &Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    set(&remote.join("sec"), 0o600);
+    let part = remote.join(crate::ssh::sftp::part_name("sec"));
+    std::fs::write(&part, b"new").unwrap();
+    set(&part, 0o644);
+    let meta = remote.join(crate::ssh::sftp::part_meta_name("sec"));
+    std::fs::write(&meta, br#"{"size":5,"mtime":null}"#).unwrap();
+
+    let mut handle = spawn_upload(auth(&sshd), overwrite_plan(local.path(), &remote, 5));
+    let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 failed"), "{summary}");
+    assert!(
+        infos
+            .iter()
+            .any(|i| i.contains("cannot keep the file permissions")),
+        "{infos:?}"
+    );
+    assert_eq!(std::fs::read(remote.join("sec")).unwrap(), b"old");
+    assert!(!part.exists() && !meta.exists(), "열린 part 가 남았다");
+}
+
+/// 원격 이름을 로컬에서 쓸 수 없어도(Windows 의 `?`) 다른 이름의 로컬 파일을 그 이름으로 올린다.
+#[test]
+fn upload_can_take_the_content_from_a_differently_named_file() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("othername");
+    let remote = sshd.remote_dir("dest");
+    std::fs::write(local.path().join("report_2026.txt"), b"new").unwrap();
+    std::fs::write(remote.join("report?:*2026.txt"), b"old").unwrap();
+    let mut upload = file("report?:*2026.txt", 3, None);
+    upload.local = Some(local.path().join("report_2026.txt"));
+    let plan = UploadPlan {
+        local_root: local.path().to_path_buf(),
+        remote_root: remote.to_string_lossy().to_string(),
+        files: vec![upload],
+        dirs: Vec::new(),
+        warnings: Vec::new(),
+        missing: Vec::new(),
+        move_source: false,
+        move_top: Vec::new(),
+        overwrite_existing: true,
+    };
+    let mut handle = spawn_upload(auth(&sshd), plan);
+    let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 uploaded"), "{summary} {infos:?}");
+    let now = std::fs::read(remote.join("report?:*2026.txt")).unwrap();
+    assert_eq!(now, b"new");
+    assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 1);
+}
+
+/// 비공개 파일을 덮어쓰다 취소하면 남는 part 도 본인만 읽을 수 있고 기존 파일은 그대로다.
+#[test]
+#[cfg(unix)]
+fn cancelled_upload_over_a_private_file_leaves_a_private_part() {
+    use std::os::unix::fs::PermissionsExt;
+    const SIZE: usize = 32 * 1024 * 1024;
+    let Some(sshd) = TestSshd::start_with("-u 022") else {
+        return;
+    };
+    let local = TempDir::new("cancelmode");
+    let remote = sshd.remote_dir("dest");
+    std::fs::write(local.path().join("sec"), vec![7u8; SIZE]).unwrap();
+    std::fs::write(remote.join("sec"), b"old").unwrap();
+    let private = std::fs::Permissions::from_mode(0o600);
+    std::fs::set_permissions(remote.join("sec"), private).unwrap();
+
+    let plan = overwrite_plan(local.path(), &remote, SIZE as u64);
+    let handle = spawn_upload(auth(&sshd), plan);
+    let part = remote.join(crate::ssh::sftp::part_name("sec"));
+    let deadline = Instant::now() + WAIT;
+    // 내용이 part 에 쓰이기 시작한 뒤에 취소한다.
+    while std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) == 0 {
+        assert!(Instant::now() < deadline, "part 가 생기지 않았다");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    handle
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let summary = loop {
+        match handle.rx.recv_timeout(WAIT).expect("작업이 끝나지 않았다") {
+            TaskMsg::Done { summary } => break summary,
+            _ => continue,
+        }
+    };
+    assert!(summary.contains("cancelled"), "{summary}");
+    assert_eq!(std::fs::read(remote.join("sec")).unwrap(), b"old");
+    let mode = std::fs::metadata(&part).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// 폴더 안의 이름 목록(정렬).
+#[cfg(unix)]
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+/// 같은 이름의 폴더가 있으면 받지도 올리지도 않고 알린다. 폴더를 숨김 이름으로 바꾸지 않는다.
+#[test]
+#[cfg(unix)]
+fn a_file_does_not_push_away_a_folder_with_the_same_name() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("folderway");
+    let remote = sshd.remote_dir("dest");
+    for download in [true, false] {
+        let (from, to) = if download {
+            (remote.as_path(), local.path())
+        } else {
+            (local.path(), remote.as_path())
+        };
+        for dir in [from, to] {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(from.join("real.txt"), b"file").unwrap();
+        std::fs::create_dir(to.join("real.txt")).unwrap();
+        std::fs::write(to.join("real.txt/keep"), b"keep").unwrap();
+        let names = Some(vec!["real.txt".to_string()]);
+        let remote_root = remote.to_string_lossy().to_string();
+        let local_root = local.path().to_path_buf();
+        // 이동이어도 원본을 지우지 않는다.
+        let mut handle = if download {
+            spawn_download(auth(&sshd), remote_root, names, local_root, true)
+        } else {
+            spawn_upload_selection(auth(&sshd), local_root, names, remote_root, true)
+        };
+        let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+        assert!(summary.contains("1 failed"), "{summary}");
+        assert!(infos[0].contains("a folder with that name"), "{infos:?}");
+        assert_eq!(names_in(to), ["real.txt"], "download={download}");
+        assert_eq!(std::fs::read(to.join("real.txt/keep")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(from.join("real.txt")).unwrap(), b"file");
+    }
+}
+
+/// 링크가 든 폴더를 받거나 올리면 파일 링크는 내용이 가고, 따라가지 않은 링크는 결과에 적힌다.
+#[test]
+#[cfg(unix)]
+fn links_are_copied_as_files_or_reported() {
+    use std::os::unix::fs::symlink;
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("links");
+    let remote = sshd.remote_dir("dest");
+    let outside = sshd.remote_dir("outside");
+    std::fs::create_dir(outside.join("empty")).unwrap();
+    let content = b"longer than the link text itself, so the sizes differ".to_vec();
+    std::fs::write(outside.join("real"), &content).unwrap();
+    for download in [true, false] {
+        for by_name in [true, false] {
+            let what = format!("download={download} by_name={by_name}");
+            let (from, to) = if download {
+                (remote.as_path(), local.path())
+            } else {
+                (local.path(), remote.as_path())
+            };
+            for dir in [from, to] {
+                let _ = std::fs::remove_dir_all(dir);
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::create_dir(from.join("d")).unwrap();
+            for dir in [from.to_path_buf(), from.join("d")] {
+                symlink(outside.join("real"), dir.join("file")).unwrap();
+                symlink(&outside, dir.join("folder")).unwrap();
+                symlink("nowhere", dir.join("dead")).unwrap();
+                symlink("/dev/zero", dir.join("special")).unwrap();
+            }
+            let all = ["d", "dead", "file", "folder", "special"];
+            let names = by_name.then(|| all.map(String::from).to_vec());
+            let remote_root = remote.to_string_lossy().to_string();
+            let local_root = local.path().to_path_buf();
+            let mut handle = if download {
+                spawn_download(auth(&sshd), remote_root, names, local_root, false)
+            } else {
+                spawn_upload_selection(auth(&sshd), local_root, names, remote_root, false)
+            };
+            let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+            assert!(summary.contains("done: 2 "), "{what}: {summary} {infos:?}");
+            assert!(summary.contains("0 failed, 6 item(s)"), "{what}: {summary}");
+            for (rel, why) in [("folder", "not followed"), ("dead", "broken link")] {
+                for rel in [rel.to_string(), format!("d/{rel}")] {
+                    let found = infos[0]
+                        .lines()
+                        .any(|l| l.contains(&format!(" {rel}:")) && l.contains(why));
+                    assert!(found, "{what} {rel}: {infos:?}");
+                }
+            }
+            assert_eq!(names_in(to), ["d", "file"], "{what}");
+            assert_eq!(names_in(&to.join("d")), ["file"], "{what}");
+            for file in [to.join("file"), to.join("d/file")] {
+                assert_eq!(std::fs::read(file).unwrap(), content, "{what}");
+            }
+        }
+    }
+}
+
+/// 이동에서 파일 링크는 링크만 지우고, 폴더 링크는 그 너머의 빈 폴더까지 그대로 둔다.
+#[test]
+#[cfg(unix)]
+fn moving_links_keeps_what_they_point_to() {
+    use std::os::unix::fs::symlink;
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("movelinks");
+    let remote = sshd.remote_dir("dest");
+    let outside = sshd.remote_dir("outside");
+    std::fs::create_dir(outside.join("empty")).unwrap();
+    std::fs::write(outside.join("real"), b"content").unwrap();
+    for download in [true, false] {
+        let (from, to) = if download {
+            (remote.as_path(), local.path())
+        } else {
+            (local.path(), remote.as_path())
+        };
+        for dir in [from, to] {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        symlink(outside.join("real"), from.join("file")).unwrap();
+        symlink(&outside, from.join("folder")).unwrap();
+        // 목적지에 같은 폴더가 이미 있으면 정리 단계가 원본 쪽 빈 폴더를 지우려 한다.
+        std::fs::create_dir_all(to.join("folder/empty")).unwrap();
+        let names = Some(vec!["file".to_string(), "folder".to_string()]);
+        let remote_root = remote.to_string_lossy().to_string();
+        let local_root = local.path().to_path_buf();
+        let mut handle = if download {
+            spawn_download(auth(&sshd), remote_root, names, local_root, true)
+        } else {
+            spawn_upload_selection(auth(&sshd), local_root, names, remote_root, true)
+        };
+        let (summary, infos) = wait_done(&mut handle, ConflictChoice::Overwrite);
+        assert!(summary.contains("done: 1 "), "{summary} {infos:?}");
+        assert_eq!(std::fs::read(to.join("file")).unwrap(), b"content");
+        assert_eq!(names_in(from), ["folder"], "download={download}");
+        assert_eq!(names_in(&outside), ["empty", "real"], "download={download}");
+    }
+}
+
+/// 열 수 없는 원격 파일은 실패로 알리고 임시 파일을 남기지 않는다.
+#[test]
+#[cfg(unix)]
+fn a_download_that_cannot_start_leaves_nothing_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = TempDir::new("noopen");
+    let remote = sshd.remote_dir("dest");
+    std::fs::write(remote.join("sec"), b"secret").unwrap();
+    let locked = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(remote.join("sec"), locked).unwrap();
+    if std::fs::read(remote.join("sec")).is_ok() {
+        return; // root 는 막을 수 없다.
+    }
+    let mut handle = spawn_download(
+        auth(&sshd),
+        remote.to_string_lossy().to_string(),
+        None,
+        local.path().to_path_buf(),
+        false,
+    );
+    let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
+    assert!(summary.contains("1 failed"), "{summary}");
+    assert!(names_in(local.path()).is_empty());
 }

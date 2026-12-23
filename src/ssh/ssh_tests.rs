@@ -227,3 +227,53 @@ fn walk_remote_names_collects_only_the_selected_items() {
 
     conn.close();
 }
+
+/// 이름 끝에 공백이 있는 폴더를 지워도 공백 없는 폴더는 그대로다.
+#[test]
+fn deleting_a_folder_with_a_trailing_space_leaves_its_neighbour() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let plain = sshd.remote_dir("foo");
+    let spaced = sshd.remote_dir("foo ");
+    std::fs::write(plain.join("x"), b"keep").unwrap();
+    std::fs::write(spaced.join("x"), b"delete").unwrap();
+    let (conn, sftp) = connect_sftp(&sshd);
+    conn.block_on(super::session::delete_tree(
+        &sftp,
+        &spaced.to_string_lossy(),
+    ))
+    .expect("삭제");
+    assert_eq!(std::fs::read(plain.join("x")).unwrap(), b"keep");
+    assert!(!spaced.exists(), "고른 폴더만 지운다");
+    conn.close();
+}
+
+/// 사용자의 이름 변경은 이미 있는 파일·폴더를 덮어쓰지 않는다.
+#[test]
+fn renaming_onto_an_existing_name_is_refused() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let dir = sshd.remote_dir("ren");
+    let at = |n: &str| dir.join(n).to_string_lossy().to_string();
+    for n in ["a", "b", "B"] {
+        std::fs::write(dir.join(n), n).unwrap();
+    }
+    std::fs::create_dir(dir.join("empty")).unwrap();
+    std::fs::create_dir(dir.join("folder")).unwrap();
+    let (conn, sftp) = connect_sftp(&sshd);
+    for (from, to) in [("a", "b"), ("b", "B"), ("folder", "empty")] {
+        let err = conn
+            .block_on(sftp::rename_new(&sftp, &at(from), &at(to)))
+            .expect_err("거부해야 한다");
+        assert!(err.to_string().contains("already exists"), "{err}");
+    }
+    for n in ["a", "b", "B"] {
+        assert_eq!(std::fs::read_to_string(dir.join(n)).unwrap(), n);
+    }
+    conn.block_on(sftp::rename_new(&sftp, &at("a"), &at("c")))
+        .expect("빈 이름으로는 바뀐다");
+    assert_eq!(std::fs::read_to_string(dir.join("c")).unwrap(), "a");
+    conn.close();
+}
