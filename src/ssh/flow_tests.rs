@@ -490,6 +490,7 @@ fn compare_w_opens_the_full_warning_list_without_uploading() {
     st.choose_scope = true;
     st.left_root = Some(dir.clone());
     st.upload = Some(crate::remote_ui::CompareUpload {
+        names: None,
         local_root: dir.clone(),
         remote_root: "/dest".to_string(),
     });
@@ -1531,6 +1532,7 @@ fn starting_a_copy_cancels_the_running_compare() {
         progress: Default::default(),
     });
     app.compare_ctx = Some(crate::remote_ui::CompareCtx {
+        names: None,
         local_root: dir.join("A"),
         remote_root: "/data/dest".to_string(),
         title: "Compare".to_string(),
@@ -1696,6 +1698,7 @@ fn new_file_compare_cancels_a_running_folder_compare() {
         progress: Default::default(),
     });
     app.compare_ctx = Some(CompareCtx {
+        names: None,
         local_root: dir.clone(),
         remote_root: "/data".to_string(),
         title: "Compare folder".to_string(),
@@ -1796,6 +1799,7 @@ fn ctrl_p_pick_cancels_the_running_compare_immediately() {
         progress: Default::default(),
     });
     app.compare_ctx = Some(CompareCtx {
+        names: None,
         local_root: dir.clone(),
         remote_root: "/data".to_string(),
         title: "Compare folder".to_string(),
@@ -5454,6 +5458,7 @@ fn compare_status_shows_file_progress() {
         progress: progress.clone(),
     });
     app.compare_ctx = Some(crate::remote_ui::CompareCtx {
+        names: None,
         local_root: dir.clone(),
         remote_root: "/data".to_string(),
         title: "Compare".to_string(),
@@ -5909,4 +5914,412 @@ fn esc_cancels_a_copy_but_keeps_the_remote_compare_open() {
     assert!(app.status.contains("cancelled"), "{}", app.status);
     assert_eq!(std::fs::read(remote.join("a.txt")).unwrap(), b"old");
     let _ = std::fs::remove_dir_all(&local);
+}
+
+/// 표시한 항목이 있으면 Alt-P 는 어느 창에서든 짝을 묻지 않고 그 항목들만 비교한다.
+/// 복사한 뒤 새로 고쳐도 같은 범위다.
+#[test]
+fn alt_p_compares_only_the_items_marked_on_either_side() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_cmpmark_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    let remote = sshd.dir.clone();
+    for (root, text) in [(&local, "local side"), (&remote, "remote")] {
+        std::fs::create_dir_all(root.join("A")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("A/in.txt"), text).unwrap();
+        std::fs::write(root.join("other/skip.txt"), text).unwrap();
+        std::fs::write(root.join("skip.txt"), text).unwrap();
+    }
+    std::fs::write(remote.join("B.txt"), b"only remote").unwrap();
+    std::fs::write(remote.join(".conf"), b"hidden").unwrap();
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    let alt_p = |app: &mut App| press(app, KeyCode::Char('p'), KeyModifiers::ALT);
+    let rels = |app: &mut App| -> Vec<String> {
+        let rows = &compare_state(app).result.rows;
+        rows.iter().map(|r| r.rel.clone()).collect()
+    };
+
+    // 표시가 없으면(다른 폴더의 옛 표시도) 예전처럼 짝을 고른다.
+    app.net_focus = true;
+    app.marked.insert(local.join("other/skip.txt"));
+    app.net.as_mut().unwrap().sel = 1; // `..` 다음 줄
+    alt_p(&mut app);
+    assert!(app.compare_pick.is_some() && app.compare_job.is_none());
+    app.cancel_compare_pick(false);
+
+    // 숨김 파일을 표시한 뒤 숨겨도 비교 대상에서 빠지지 않는다(다른 표시가 있든 없든).
+    std::fs::write(local.join(".conf"), b"local hidden").unwrap();
+    app.net_focus = false;
+    for other in [None, Some("A")] {
+        app.toggle_hidden();
+        app.marked.clear();
+        app.marked.insert(local.join(".conf"));
+        app.marked.extend(other.map(|n| local.join(n)));
+        app.toggle_hidden();
+        assert!(!app.all.iter().any(|e| e.name == ".conf"));
+        alt_p(&mut app);
+        assert!(app.compare_pick.is_none());
+        wait_for(
+            &mut app,
+            |a| matches!(a.modal, Modal::Compare(_)),
+            "compare",
+        );
+        let want: &[&str] = if other.is_some() {
+            &[".conf", "A", "A/in.txt"]
+        } else {
+            &[".conf"]
+        };
+        assert_eq!(rels(&mut app), want);
+        press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    }
+    app.marked.clear();
+    std::fs::remove_file(local.join(".conf")).unwrap();
+
+    // 로컬에서만 여러 개를 표시해도 원격 쪽을 고르지 않고 바로 비교한다.
+    app.net_focus = false;
+    app.marked.insert(local.join("A"));
+    app.marked.insert(local.join("skip.txt"));
+    alt_p(&mut app);
+    assert!(app.compare_pick.is_none(), "짝을 묻지 않는다");
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::Compare(_)),
+        "compare",
+    );
+    assert_eq!(rels(&mut app), ["A", "A/in.txt", "skip.txt"]);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.marked.clear();
+
+    // 로컬 폴더 A + 원격 파일 B — 두 창 모두에서 같은 결과.
+    app.marked.insert(local.join("A"));
+    app.net.as_mut().unwrap().marked.insert("B.txt".to_string());
+    for net_focus in [true, false] {
+        app.net_focus = net_focus;
+        alt_p(&mut app);
+        assert!(app.compare_pick.is_none(), "짝을 묻지 않는다");
+        wait_for(
+            &mut app,
+            |a| matches!(a.modal, Modal::Compare(_)),
+            "compare",
+        );
+        assert_eq!(rels(&mut app), ["A", "A/in.txt", "B.txt"]);
+        assert!(compare_state(&mut app).title.contains("(2 selected)"));
+        if net_focus {
+            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        }
+    }
+
+    // 바뀐 것을 올린 뒤에도 고른 항목만 남고, 고르지 않은 파일은 그대로다.
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+    assert!(app.task.is_some(), "{}", app.status);
+    wait_inside_compare(&mut app);
+    assert_eq!(rels(&mut app), ["A", "A/in.txt", "B.txt"]);
+    let read = |rel: &str| std::fs::read_to_string(remote.join(rel)).unwrap();
+    assert_eq!(read("A/in.txt"), "local side");
+    assert_eq!(read("skip.txt"), "remote");
+    assert_eq!(read("other/skip.txt"), "remote");
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    // 숨김 파일만 골라도 목록에 보인다.
+    wait_for(&mut app, net_ready, "listing after copy");
+    app.marked.clear();
+    let pane = app.net.as_mut().unwrap();
+    pane.marked.clear();
+    pane.marked.insert(".conf".to_string());
+    alt_p(&mut app);
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::Compare(_)),
+        "compare",
+    );
+    assert_eq!(compare_state(&mut app).visible_rows().len(), 1);
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// 정렬은 어느 창에서 바꾸든 두 목록에 함께 적용되고, 글자 키는 두 목록에서 똑같이 찾는다.
+#[test]
+fn sort_and_letter_jump_work_the_same_in_both_lists() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_sortsync_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    let remote = sshd.remote_dir("sorted");
+    for root in [&local, &remote] {
+        for (name, size) in [("a.txt", 1), ("Qa.md", 30), ("qb.txt", 20), ("tt.zip", 10)] {
+            std::fs::write(root.join(name), vec![b'x'; size]).unwrap();
+        }
+    }
+    let mut app = setup(&sshd, &local);
+    app.sort_quick(crate::fsutil::SortKey::Size);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    app.remote_list(&remote.to_string_lossy());
+    wait_for(&mut app, net_ready, "sorted listing");
+
+    let lists = |app: &App| -> [Vec<String>; 2] {
+        let here = app.view.iter().map(|i| &app.all[*i]);
+        [
+            here.filter(|e| !e.is_parent)
+                .map(|e| e.name.clone())
+                .collect(),
+            app.net
+                .as_ref()
+                .unwrap()
+                .visible()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect(),
+        ]
+    };
+    let check = |app: &App, want: [&str; 4], what: &str| {
+        for list in lists(app) {
+            assert_eq!(list, want, "{what}");
+        }
+    };
+    check(
+        &app,
+        ["Qa.md", "qb.txt", "tt.zip", "a.txt"],
+        "접속 전에 고른 정렬",
+    );
+    let by_name = ["a.txt", "Qa.md", "qb.txt", "tt.zip"];
+    let reversed = ["tt.zip", "qb.txt", "Qa.md", "a.txt"];
+    for remote_focus in [false, true] {
+        app.net_focus = remote_focus;
+        press(&mut app, KeyCode::Char('N'), KeyModifiers::SHIFT);
+        check(&app, by_name, "Shift-N");
+        press(&mut app, KeyCode::Char('_'), KeyModifiers::SHIFT);
+        check(&app, reversed, "Shift--");
+        press(&mut app, KeyCode::Char('_'), KeyModifiers::SHIFT);
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::SHIFT);
+        check(&app, ["Qa.md", "qb.txt", "tt.zip", "a.txt"], "Shift-S");
+        press(&mut app, KeyCode::Char('E'), KeyModifiers::NONE);
+        check(&app, ["Qa.md", "a.txt", "qb.txt", "tt.zip"], "Shift-E");
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        check(&app, ["Qa.md", "qb.txt", "tt.zip", "a.txt"], "Ctrl-S");
+        press(&mut app, KeyCode::Char('T'), KeyModifiers::SHIFT);
+        assert_eq!(app.net.as_ref().unwrap().sort, app.cfg.sort, "Shift-T");
+
+        // 글자 찾기 — 같은 글자를 또 누르면 다음, 끝이면 처음으로 돈다.
+        press(&mut app, KeyCode::Char('N'), KeyModifiers::SHIFT);
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        for (key, want) in [
+            ('q', "Qa.md"),
+            ('q', "qb.txt"),
+            ('q', "Qa.md"),
+            ('t', "tt.zip"),
+        ] {
+            press(&mut app, KeyCode::Char(key), KeyModifiers::NONE);
+            let at = if remote_focus {
+                app.net.as_ref().unwrap().selected().unwrap().name.clone()
+            } else {
+                app.current_entry().unwrap().name.clone()
+            };
+            assert_eq!(at, want, "{key} (remote: {remote_focus})");
+        }
+    }
+    press(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+    let pane = app.net.as_ref().unwrap();
+    assert!(pane.status.contains("No file starts with 'z'"));
+    assert_eq!(pane.selected().unwrap().name, "tt.zip");
+    // 경로 입력은 `/` 로 연다.
+    press(&mut app, KeyCode::Char('/'), KeyModifiers::NONE);
+    assert!(app.net.as_ref().unwrap().prompt.is_some());
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// 같은 폴더를 로컬과 서버로 함께 열면 모든 정렬·숨김 표시에서 두 목록이 똑같다.
+#[cfg(unix)]
+#[test]
+fn the_same_folder_looks_the_same_in_both_lists() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let dir = sshd.remote_dir("same");
+    for (name, size) in [
+        (".zshrc", 5),
+        ("a.txt", 30),
+        ("README", 7),
+        ("readme", 7),
+        ("b.tar.gz", 2),
+        ("C.TXT", 30),
+        (".x.md", 1),
+        ("end.", 9),
+        ("m1", 4),
+        ("k9.rs", 4),
+    ] {
+        std::fs::write(dir.join(name), vec![b'x'; size]).unwrap();
+    }
+    for name in ["zdir", "Adir", ".hdir", "big"] {
+        std::fs::create_dir(dir.join(name)).unwrap();
+    }
+    // 폴더 자체의 크기를 키운다 — 크기 정렬에 영향을 주면 안 된다.
+    for i in 0..300 {
+        std::fs::write(dir.join("big").join(format!("{i}-{}", "n".repeat(60))), b"").unwrap();
+    }
+    std::os::unix::fs::symlink(dir.join("zdir"), dir.join("link-dir")).unwrap();
+    std::os::unix::fs::symlink(dir.join("a.txt"), dir.join("link-file")).unwrap();
+    std::os::unix::fs::symlink("nowhere", dir.join("link-broken")).unwrap();
+
+    let mut app = setup(&sshd, &dir);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    app.remote_list(&dir.to_string_lossy());
+    wait_for(&mut app, net_ready, "same folder");
+    type Row = (String, bool, u64);
+    let lists = |app: &App| -> [Vec<Row>; 2] {
+        let size = |is_dir: bool, n: u64| if is_dir { 0 } else { n };
+        let here = app
+            .view
+            .iter()
+            .map(|i| &app.all[*i])
+            .filter(|e| !e.is_parent);
+        let there = app.net.as_ref().unwrap().visible();
+        [
+            here.map(|e| (e.name.clone(), e.is_dir, size(e.is_dir, e.size)))
+                .collect(),
+            there
+                .iter()
+                .map(|e| (e.name.clone(), e.is_dir, size(e.is_dir, e.size)))
+                .collect(),
+        ]
+    };
+    use crate::fsutil::SortKey;
+    for key in [
+        SortKey::Name,
+        SortKey::Ext,
+        SortKey::Size,
+        SortKey::Time,
+        SortKey::None,
+    ] {
+        for (dirs_first, desc, hidden) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            app.cfg.dirs_first = dirs_first;
+            app.cfg.descending = desc;
+            app.cfg.show_hidden = hidden;
+            app.sort_quick(key);
+            let [here, there] = lists(&app);
+            assert_eq!(here, there, "{} {dirs_first} {desc} {hidden}", key.label());
+            assert_eq!(here.len(), if hidden { 17 } else { 14 });
+        }
+    }
+    // `.` 은 어느 창에서 눌러도 두 목록에 함께 적용된다.
+    for net_focus in [false, true] {
+        app.net_focus = net_focus;
+        for _ in 0..2 {
+            let before = app.cfg.show_hidden;
+            press(&mut app, KeyCode::Char('.'), KeyModifiers::NONE);
+            assert_eq!(app.cfg.show_hidden, !before);
+            assert_eq!(app.net.as_ref().unwrap().show_hidden, !before);
+        }
+    }
+}
+
+/// 폴더 링크를 복사·이동해도 링크가 가리키는 폴더는 그대로다(올리기·내려받기, 하나·여럿).
+#[cfg(unix)]
+#[test]
+fn copying_or_moving_a_folder_link_never_touches_its_target() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let base = std::env::temp_dir().join(format!("ndir_linkmove_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut failed = Vec::new();
+    for (n, (download, moving, many)) in [
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+        (false, true, false),
+        (false, false, false),
+        (false, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("download {download}, move {moving}, many {many}");
+        let local = base.join(format!("local{n}"));
+        let real = base.join(format!("real{n}"));
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(real.join("a.txt"), b"keep").unwrap();
+        std::fs::write(real.join("sub/b.txt"), b"keep").unwrap();
+        let remote = sshd.remote_dir(&format!("data{n}"));
+        let (from, to) = if download {
+            (&remote, &local)
+        } else {
+            (&local, &remote)
+        };
+        std::os::unix::fs::symlink(&real, from.join("link")).unwrap();
+        std::fs::write(from.join("plain.txt"), b"plain").unwrap();
+
+        let mut app = setup(&sshd, &local);
+        app.open_net_window();
+        app.server_pick_accept();
+        wait_for(&mut app, |a| a.net.is_some(), "network window");
+        wait_for(&mut app, net_ready, "root listing");
+        app.remote_list(&remote.to_string_lossy());
+        wait_for(&mut app, net_ready, "data listing");
+        app.net_focus = download;
+        let names: &[&str] = if many {
+            &["link", "plain.txt"]
+        } else {
+            &["link"]
+        };
+        for name in names {
+            if download {
+                app.net.as_mut().unwrap().marked.insert(name.to_string());
+            } else {
+                app.marked.insert(local.join(name));
+            }
+        }
+        let key = if moving { 'w' } else { 'c' };
+        press(&mut app, KeyCode::Char(key), KeyModifiers::CONTROL);
+        if !download {
+            press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+        }
+        assert!(app.task.is_some(), "{what}: {}", app.status);
+        let mut report = String::new();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while app.task.is_some() {
+            assert!(Instant::now() < deadline, "{what}: timeout");
+            app.poll_task();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        report.push_str(&app.status);
+        if let Modal::Message(m) = &app.modal {
+            report.push_str(&m.lines.join("\n"));
+        }
+        let kept = real.join("a.txt").is_file() && real.join("sub/b.txt").is_file();
+        let link = crate::fsutil::is_symlink(&from.join("link"));
+        let skipped = !to.join("link").join("a.txt").exists();
+        let told = report.contains("not followed");
+        let plain = !many || (to.join("plain.txt").is_file() && !from.join("plain.txt").exists());
+        if !(kept && link && skipped && told && plain) {
+            failed.push(format!(
+                "{what}: kept {kept}, link {link}, skipped {skipped}, told {told}, plain {plain}: {report}"
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    let _ = std::fs::remove_dir_all(&base);
 }

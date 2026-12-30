@@ -779,7 +779,7 @@ fn compare_reports_unreadable_remote_folders() {
     );
 }
 
-/// 선택 항목(`names`) 비교에서 기준 폴더 자체를 못 읽으면 경고가 버려지지 않는다.
+/// 선택 항목(`names`) 비교에서 고른 파일을 못 읽으면 서버에만 있는 것처럼 두지 않고 경고한다.
 #[cfg(unix)]
 #[test]
 fn compare_keeps_base_folder_errors_for_a_selected_name() {
@@ -814,8 +814,8 @@ fn compare_keeps_base_folder_errors_for_a_selected_name() {
         result
             .warnings
             .iter()
-            .any(|w| w.side == super::compare::WalkSide::Local && w.rel.is_empty()),
-        "기준 폴더 읽기 오류는 선택 범위 필터에서 살아남는다: {:?}",
+            .any(|w| w.side == super::compare::WalkSide::Local && w.rel == "a.txt"),
+        "읽지 못한 선택 항목이 경고에 남는다: {:?}",
         result.warnings
     );
 }
@@ -1704,4 +1704,41 @@ fn a_download_that_cannot_start_leaves_nothing_behind() {
     let (summary, _) = wait_done(&mut handle, ConflictChoice::Overwrite);
     assert!(summary.contains("1 failed"), "{summary}");
     assert!(names_in(local.path()).is_empty());
+}
+
+/// 폴더 하나를 통째로 옮기라고 받아도 그 폴더가 링크면 시작하지 않는다(화면 검사를 지나친 경우).
+#[cfg(unix)]
+#[test]
+fn a_linked_root_folder_is_refused_in_both_directions() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let base = TempDir::new("linkroot");
+    let real = base.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("a.txt"), b"keep").unwrap();
+    let link = base.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let to_remote = sshd.remote_dir("up");
+    let to_local = base.path().join("down");
+    let mut up = spawn_upload_selection(
+        auth(&sshd),
+        link.clone(),
+        None,
+        to_remote.to_string_lossy().to_string(),
+        true,
+    );
+    let mut down = spawn_download(
+        auth(&sshd),
+        link.to_string_lossy().to_string(),
+        None,
+        to_local.clone(),
+        true,
+    );
+    for handle in [&mut up, &mut down] {
+        let (summary, _) = wait_done(handle, ConflictChoice::Overwrite);
+        assert!(summary.contains("not followed"), "{summary}");
+    }
+    assert!(real.join("a.txt").is_file());
+    assert!(!to_remote.join("a.txt").exists() && !to_local.join("a.txt").exists());
 }

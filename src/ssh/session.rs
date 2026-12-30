@@ -175,7 +175,7 @@ fn worker(
         match cmd {
             RemoteCmd::Close => break,
             RemoteCmd::List { id, path } => {
-                let result = conn.block_on(sftp::list_dir(&sftp, &path, true));
+                let result = conn.block_on(sftp::list_dir_resolved(&sftp, &path, LINK_LIMIT));
                 let _ = etx.send(RemoteEvent::Listed { id, result });
             }
             RemoteCmd::Mkdir { path } => {
@@ -215,6 +215,9 @@ fn worker(
     let _ = conn.block_on(sftp.close());
     conn.close();
 }
+
+/// 목록 하나에서 링크가 가리키는 대상을 확인하는 데 쓰는 최대 시간.
+const LINK_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 폴더면 하위까지 지우고, 파일이면 지운다(되돌릴 수 없다).
 pub async fn delete_tree(

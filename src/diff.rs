@@ -1,7 +1,7 @@
 //! 파일 두 개의 줄 단위 차이 — 나란히 보기(compare 화면)용 계산과 상태.
 //!
 //! `FileDiff::build_bytes` 가 두 파일의 **바이트**를 받아 줄 단위로 맞춘 행 목록을 만든다.
-//! 줄은 줄 끝(`\n`/`\r\n`)과 파일 끝의 개행 유무까지 **그대로** 비교하고, 잘못된 UTF-8
+//! 줄 끝의 CR 은 무시하고(CRLF 와 LF 는 같은 줄) 파일 끝의 개행 유무는 견주며, 잘못된 UTF-8
 //! 바이트도 잃지 않고 `\xNN` 으로 보여 준다. 같은 줄은 양쪽에 나란히, 다른 부분은 바뀐
 //! 묶음(hunk)으로 잇고 F3/F4 로 묶음 사이를 옮겨 다닌다.
 //!
@@ -52,12 +52,14 @@ pub struct FileDiff {
     pub hunks: Vec<usize>,
     /// 계산을 끝까지 하지 못한 구간이 있으면 true.
     pub limited: bool,
+    /// 모든 줄이 같고 줄 끝의 CR 만 다르면 true.
+    pub cr_only: bool,
 }
 
 impl FileDiff {
     /// 두 바이트를 줄 단위로 비교해 나란히 보기 행을 만든다.
     ///
-    /// 줄 끝(`\n`/`\r\n`)과 마지막 개행 유무, 잘못된 UTF-8 바이트까지 원본 그대로 견준다.
+    /// 줄 끝의 CR 만 무시하고, 마지막 개행 유무와 잘못된 UTF-8 바이트는 원본 그대로 견준다.
     pub fn build_bytes(left: &[u8], right: &[u8]) -> FileDiff {
         Self::build_bytes_with_budget(left, right, MATCH_BUDGET)
     }
@@ -66,7 +68,9 @@ impl FileDiff {
     fn build_bytes_with_budget(left: &[u8], right: &[u8], budget: i64) -> FileDiff {
         let a: Vec<&[u8]> = split_lines(left);
         let b: Vec<&[u8]> = split_lines(right);
-        let (ops, limited) = line_ops(&a, &b, budget);
+        let akeys: Vec<LineKey> = a.iter().map(|l| line_key(l)).collect();
+        let bkeys: Vec<LineKey> = b.iter().map(|l| line_key(l)).collect();
+        let (ops, limited) = line_ops(&akeys, &bkeys, budget);
         let mut rows: Vec<DiffRow> = Vec::new();
         let mut i = 0usize;
         while i < ops.len() {
@@ -123,6 +127,7 @@ impl FileDiff {
             prev_diff = row.kind.is_diff();
         }
         FileDiff {
+            cr_only: hunks.is_empty() && left != right,
             rows,
             hunks,
             limited,
@@ -179,6 +184,42 @@ fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
         out.push(&bytes[start..]);
     }
     out
+}
+
+/// 줄을 견줄 때 보는 값 — (줄 끝의 CR·개행을 뺀 내용, 개행이 있는지).
+type LineKey<'a> = (&'a [u8], bool);
+
+/// 줄의 비교 값. 줄 끝의 CR 은 내용이 아니므로 뺀다(줄 가운데의 CR 은 남는다). (26-12-30)
+fn line_key(line: &[u8]) -> LineKey<'_> {
+    let (mut body, newline) = match line.strip_suffix(b"\n") {
+        Some(body) => (body, true),
+        None => (line, false),
+    };
+    while let Some(rest) = body.strip_suffix(b"\r") {
+        body = rest;
+    }
+    (body, newline)
+}
+
+/// 복사할 줄의 줄 끝을 받는 파일에 맞춘다 — 덮는 줄(`old`)의 줄 끝, 없으면 그 파일 첫 줄의
+/// 줄 끝을 따른다. CR 차이는 화면에 안 보이므로 줄 끝이 몰래 섞이지 않게 한다. (26-12-30)
+fn fit_line_end(line: &[u8], old: Option<&[u8]>, target: &[Vec<u8>]) -> Vec<u8> {
+    let (body, newline) = line_key(line);
+    let model = old
+        .filter(|l| l.ends_with(b"\n"))
+        .or_else(|| target.first().map(|l| l.as_slice()))
+        .filter(|l| l.ends_with(b"\n"));
+    match model {
+        Some(model) if newline => {
+            let end: &[u8] = if model.ends_with(b"\r\n") {
+                b"\r\n"
+            } else {
+                b"\n"
+            };
+            [body, end].concat()
+        }
+        _ => line.to_vec(),
+    }
 }
 
 /// 바이트를 줄 단위로 나눠 소유하는 목록으로 만든다(줄 끝 포함 — `split_lines` 와 같은 규칙).
@@ -278,8 +319,8 @@ enum Task {
 }
 
 /// 줄 차이를 계산한다 — 같은 줄은 최대한 찾아내고, 예산을 넘은 구간만 표시한다.
-fn line_ops(a: &[&[u8]], b: &[&[u8]], budget: i64) -> (Vec<Op>, bool) {
-    let akeys: Vec<u64> = a.iter().map(|l| hash_line(l)).collect();
+fn line_ops(a: &[LineKey], b: &[LineKey], budget: i64) -> (Vec<Op>, bool) {
+    let akeys: Vec<u64> = a.iter().map(hash_line).collect();
     let mut bmap: HashMap<u64, Vec<usize>> = HashMap::new();
     for (j, l) in b.iter().enumerate() {
         bmap.entry(hash_line(l)).or_default().push(j);
@@ -365,11 +406,11 @@ fn line_ops(a: &[&[u8]], b: &[&[u8]], budget: i64) -> (Vec<Op>, bool) {
 /// 돌려주고 예산을 0 이하로 만든다(호출자가 Uncertain 으로 처리).
 #[allow(clippy::too_many_arguments)]
 fn longest_match(
-    a: &[&[u8]],
+    a: &[LineKey],
     akeys: &[u64],
     a0: usize,
     a1: usize,
-    b: &[&[u8]],
+    b: &[LineKey],
     bmap: &HashMap<u64, Vec<usize>>,
     b0: usize,
     b1: usize,
@@ -392,7 +433,7 @@ fn longest_match(
                     break;
                 }
                 if a[i] != b[j] {
-                    continue; // 해시가 같아도 바이트가 다르면 다른 줄
+                    continue; // 해시가 같아도 내용이 다르면 다른 줄
                 }
                 *budget -= 1;
                 if *budget <= 0 {
@@ -417,9 +458,9 @@ fn longest_match(
 }
 
 /// 줄의 해시(FNV-1a 64bit) — 줄 표를 빨리 찾기 위한 값(같은 해시라도 바이트를 다시 본다).
-fn hash_line(line: &[u8]) -> u64 {
+fn hash_line(line: &LineKey) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in line {
+    for &b in line.0.iter().chain(&[u8::from(line.1)]) {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x1000_0000_01b3);
     }
@@ -506,8 +547,8 @@ impl DiffState {
 
     /// 커서가 놓인 줄의 문자열을 반대쪽으로 복사한다(→: 왼쪽 → 오른쪽, ←: 오른쪽 → 왼쪽).
     ///
-    /// 한쪽에만 있는 줄(왼쪽만/오른쪽만)이면 반대쪽에 그 줄을 끼워 넣는다. 줄 끝까지
-    /// 바이트 그대로 옮긴 뒤 차이를 다시 계산한다. 복사할 줄이 없으면 false.
+    /// 한쪽에만 있는 줄(왼쪽만/오른쪽만)이면 반대쪽에 그 줄을 끼워 넣는다. 줄 끝은
+    /// 받는 파일에 맞추고(`fit_line_end`) 차이를 다시 계산한다. 복사할 줄이 없으면 false.
     pub fn copy_row(&mut self, to_right: bool, page: usize) -> bool {
         let Some(row) = self.diff.rows.get(self.sel).cloned() else {
             return false;
@@ -519,7 +560,11 @@ impl DiffState {
             let Some((li, _)) = row.left else {
                 return false;
             };
-            let line = self.left_lines[li].clone();
+            let old = row
+                .right
+                .as_ref()
+                .map(|(ri, _)| self.right_lines[*ri].as_slice());
+            let line = fit_line_end(&self.left_lines[li], old, &self.right_lines);
             match row.right {
                 Some((ri, _)) => self.right_lines[ri] = line,
                 None => {
@@ -531,7 +576,11 @@ impl DiffState {
             let Some((ri, _)) = row.right else {
                 return false;
             };
-            let line = self.right_lines[ri].clone();
+            let old = row
+                .left
+                .as_ref()
+                .map(|(li, _)| self.left_lines[*li].as_slice());
+            let line = fit_line_end(&self.right_lines[ri], old, &self.left_lines);
             match row.left {
                 Some((li, _)) => self.left_lines[li] = line,
                 None => {
@@ -776,18 +825,47 @@ mod tests {
         assert_eq!(d.diff_count(), 1);
     }
 
-    /// CRLF 와 LF 는 다른 줄이다.
+    /// 줄 끝의 CR 만 다르면 같은 줄이다. 내용이 다른 줄만 차이로 나온다.
     #[test]
-    fn crlf_and_lf_are_different() {
-        let d = FileDiff::build_bytes(b"a\r\nb\r\n", b"a\nb\n");
-        assert_eq!(d.diff_count(), 1, "두 줄 다 줄 끝이 다르다");
-        assert_eq!(d.rows.len(), 2);
-        assert!(d.rows.iter().all(|r| r.kind == RowKind::Changed));
-        assert_eq!(d.rows[0].left.as_ref().unwrap().1, "a␍");
-        assert_eq!(d.rows[0].right.as_ref().unwrap().1, "a");
-        // 같은 CRLF 끼리는 같다.
-        let d = FileDiff::build_bytes(b"a\r\nb\r\n", b"a\r\nb\r\n");
+    fn a_cr_before_the_line_end_is_not_a_difference() {
+        let d = FileDiff::build_bytes(b"a\r\nb\r\nc\r", b"a\nb\nc");
         assert_eq!(d.diff_count(), 0);
+        assert!(d.rows.iter().all(|r| r.kind == RowKind::Same));
+        assert!(d.cr_only, "바이트까지 같은 것과는 구분한다");
+        assert!(!FileDiff::build_bytes(b"a\r\n", b"a\r\n").cr_only);
+
+        let d = FileDiff::build_bytes(b"a\r\nold\r\nc\r\n\r\n", b"a\nnew\nc\n\nadded\n");
+        let kinds: Vec<RowKind> = d.rows.iter().map(|r| r.kind).collect();
+        use RowKind::{Changed, RightOnly, Same};
+        assert_eq!(kinds, [Same, Changed, Same, Same, RightOnly]);
+        assert!(!d.cr_only);
+
+        // 줄 가운데의 CR 과 마지막 개행 유무는 여전히 차이다.
+        assert_eq!(FileDiff::build_bytes(b"a\rb\n", b"ab\n").diff_count(), 1);
+        assert_eq!(FileDiff::build_bytes(b"a\r\n", b"a").diff_count(), 1);
+    }
+
+    /// 줄을 복사해도 받는 파일의 줄 끝(CRLF/LF)은 바뀌지 않는다.
+    #[test]
+    fn copied_lines_take_the_line_end_of_the_target_file() {
+        let (crlf, lf): (&[u8], &[u8]) = (b"a\r\nold\r\nx\r\n", b"a\nnew\n");
+        let mut st = DiffState::new("l", "r", crlf, lf);
+        st.sel = 1;
+        assert!(st.copy_row(true, 10));
+        assert_eq!(st.right_bytes(), b"a\nold\n");
+        st.sel = 2;
+        assert!(st.copy_row(true, 10), "한쪽에만 있는 줄");
+        assert_eq!(st.right_bytes(), b"a\nold\nx\n");
+        assert!(st.diff.cr_only);
+
+        let mut st = DiffState::new("l", "r", crlf, lf);
+        st.sel = 1;
+        assert!(st.copy_row(false, 10));
+        assert_eq!(st.left_bytes(), b"a\r\nnew\r\nx\r\n");
+        // 빈 파일에는 맞출 줄 끝이 없으므로 그대로 옮긴다.
+        let mut st = DiffState::new("l", "r", b"a\r\n", b"");
+        assert!(st.copy_row(true, 10));
+        assert_eq!(st.right_bytes(), b"a\r\n");
     }
 
     /// NUL 이 없는 잘못된 UTF-8 도 잃지 않고 비교·표시한다(0x80 과 0x81 은 다르다).

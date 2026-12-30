@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::sync::mpsc::Receiver;
 
-use crate::fsutil::SortKey;
+use crate::fsutil::{SortFields, SortKey};
 use crate::servers::{AuthKind, ServerDef};
 
 /// 서버 편집 팝업의 입력 필드.
@@ -747,7 +747,7 @@ mod tests {
         assert!(st.marked.is_empty());
 
         // 숨김 토글 — `.hidden` 이 보인다.
-        st.toggle_hidden();
+        st.set_view(SortKey::Name, false, true, true);
         assert!(st.visible().iter().any(|e| e.name == ".hidden"));
         // 표시한 이름 중 지금 폴더에 없는 것은 복사 대상에서 빠진다.
         st.marked.clear();
@@ -967,10 +967,11 @@ pub struct RemotePaneState {
     pub home: String,
     /// 지금 보고 있는 원격 폴더.
     pub path: String,
-    /// 폴더 내용(숨김 포함, 폴더 먼저 이름 순 — `list_dir` 정렬 그대로).
+    /// 폴더 내용(숨김 포함, 서버가 준 순서 그대로).
     pub entries: Vec<RemoteEntry>,
     /// 화면 행 위치(0 = `..` 행, `..` 가 없으면 첫 항목).
     pub sel: usize,
+    /// 숨김 항목 표시 — 로컬 목록의 설정을 따른다.
     pub show_hidden: bool,
     /// Space 로 표시한 이름들(복사·비교 대상).
     pub marked: HashSet<String>,
@@ -997,10 +998,14 @@ pub struct RemotePaneState {
     pub refresh_path: Option<String>,
     /// F2/Ctrl-V 로 원격 파일을 읽어 오는 중이면 그 경로.
     pub read_pending: Option<String>,
-    /// 정렬 기준(Ctrl-S 로 순환). 기본은 이름 오름차순 — 서버가 준 순서와 같다.
+    /// 정렬 기준 — 로컬 목록의 설정을 따른다(`App::sync_net_view`).
     pub sort: SortKey,
     /// 내림차순이면 true.
     pub desc: bool,
+    /// 폴더를 파일보다 먼저 두면 true.
+    pub dirs_first: bool,
+    /// 글자로 찾아간 마지막 (글자, 항목 위치) — 같은 글자를 또 누르면 그다음부터 찾는다.
+    pub last_jump: Option<(char, usize)>,
     /// 연결·목록·작업 중이면 키 입력을 잠근다.
     pub busy: bool,
 }
@@ -1032,6 +1037,8 @@ impl RemotePaneState {
             read_pending: None,
             sort: SortKey::Name,
             desc: false,
+            dirs_first: true,
+            last_jump: None,
             busy: true,
         }
     }
@@ -1041,60 +1048,64 @@ impl RemotePaneState {
         crate::ssh::remote_parent(&self.path) != self.path
     }
 
-    /// 보이는 항목(숨김 설정·정렬에 따라). 폴더가 먼저이고, 기본(이름 오름차순)은
-    /// 서버가 준 순서와 같다.
+    /// 보이는 항목(숨김 설정·정렬에 따라). 로컬 목록과 같은 규칙(`SortFields`)으로 정렬한다.
     pub fn visible(&self) -> Vec<&RemoteEntry> {
-        let mut list: Vec<&RemoteEntry> = self
+        let list: Vec<&RemoteEntry> = self
             .entries
             .iter()
             .filter(|e| self.show_hidden || !e.name.starts_with('.'))
             .collect();
-        if self.sort == SortKey::None {
-            return list;
-        }
-        let desc = self.desc;
-        list.sort_by(|a, b| {
-            if a.is_dir != b.is_dir {
-                return if a.is_dir {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Greater
-                };
-            }
-            let lower_a = a.name.to_lowercase();
-            let lower_b = b.name.to_lowercase();
-            let ext = |n: &str| {
-                n.rsplit_once('.')
-                    .map(|(_, e)| e.to_lowercase())
-                    .unwrap_or_default()
-            };
-            let ord = match self.sort {
-                SortKey::Name => lower_a.cmp(&lower_b),
-                SortKey::Ext => ext(&a.name)
-                    .cmp(&ext(&b.name))
-                    .then_with(|| lower_a.cmp(&lower_b)),
-                SortKey::Size => b.size.cmp(&a.size).then_with(|| lower_a.cmp(&lower_b)),
-                SortKey::Time => b.mtime.cmp(&a.mtime).then_with(|| lower_a.cmp(&lower_b)),
-                SortKey::None => std::cmp::Ordering::Equal,
-            };
-            if desc {
-                ord.reverse()
-            } else {
-                ord
-            }
-        });
-        list
+        let mut keyed: Vec<(SortFields, &RemoteEntry)> = list
+            .into_iter()
+            .map(|e| (SortFields::new(&e.name, e.is_dir, e.size, e.mtime), e))
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| a.order(b, self.sort, self.dirs_first, self.desc));
+        keyed.into_iter().map(|(_, e)| e).collect()
     }
 
-    /// Ctrl-S — 정렬 기준을 이름 > 확장자 > 크기 > 시각 순으로 돌린다.
-    pub fn cycle_sort(&mut self) {
-        self.sort = match self.sort {
-            SortKey::Name => SortKey::Ext,
-            SortKey::Ext => SortKey::Size,
-            SortKey::Size => SortKey::Time,
-            _ => SortKey::Name,
-        };
+    /// 정렬과 숨김 표시를 바꾼다. 커서는 보던 항목에 그대로 둔다. (26-12-30)
+    pub fn set_view(&mut self, sort: SortKey, desc: bool, dirs_first: bool, show_hidden: bool) {
+        let old = (self.sort, self.desc, self.dirs_first, self.show_hidden);
+        if old == (sort, desc, dirs_first, show_hidden) {
+            return;
+        }
+        let keep = self.selected().map(|e| e.name.clone());
+        (self.sort, self.desc, self.dirs_first) = (sort, desc, dirs_first);
+        self.show_hidden = show_hidden;
+        self.last_jump = None;
+        if let Some(pos) = keep.and_then(|n| self.visible().iter().position(|e| e.name == n)) {
+            self.sel = usize::from(self.has_parent()) + pos;
+        }
         self.clamp_sel();
+    }
+
+    /// 글자로 시작하는 항목으로 간다. 같은 글자를 또 누르면 다음 항목(로컬 목록과 같다). (26-12-30)
+    pub fn jump_letter(&mut self, ch: char) {
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        let off = usize::from(self.has_parent());
+        let names: Vec<String> = self
+            .visible()
+            .iter()
+            .map(|e| e.name.to_lowercase())
+            .collect();
+        let n = names.len();
+        if n == 0 {
+            return;
+        }
+        let (start, same) = match self.last_jump {
+            Some((c, idx)) if c == lower => (idx + 1, true),
+            _ => (self.sel.saturating_sub(off), false),
+        };
+        let found = (0..n)
+            .map(|k| (start + k) % n)
+            .find(|&i| names[i].starts_with(lower));
+        if let Some(i) = found {
+            self.sel = off + i;
+            self.last_jump = Some((lower, i));
+            self.status.clear();
+        } else if !same {
+            self.status = format!("No file starts with '{ch}'");
+        }
     }
 
     /// 지금 정렬 기준 표시(상태줄용).
@@ -1168,12 +1179,7 @@ impl RemotePaneState {
         }
         let next = self.sel as i32 + delta;
         self.sel = next.clamp(0, n as i32 - 1) as usize;
-    }
-
-    /// 숨김 항목 표시를 뒤집는다(선택은 범위 안으로).
-    pub fn toggle_hidden(&mut self) {
-        self.show_hidden = !self.show_hidden;
-        self.clamp_sel();
+        self.last_jump = None;
     }
 
     /// 선택 항목을 표시/해제(Space).
@@ -1216,7 +1222,17 @@ impl RemotePaneState {
             .unwrap_or_default()
     }
 
+    /// 표시한 항목 이름만(지금 목록에 있는 것). 표시가 없으면 비어 있다. (26-12-30)
+    pub fn marked_names(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| self.marked.contains(&e.name))
+            .map(|e| e.name.clone())
+            .collect()
+    }
+
     /// 복사·비교 대상 (이름, 폴더 여부). 표시가 있으면 표시한 것, 없으면 선택 항목.
+    /// 폴더 링크는 폴더로 치지 않는다 — 통째로 옮기면 링크 너머의 실제 파일이 지워진다.
     pub fn selected_items(&self) -> Vec<(String, bool)> {
         let names = self.copy_names();
         names
@@ -1226,7 +1242,7 @@ impl RemotePaneState {
                     .entries
                     .iter()
                     .find(|e| e.name == n)
-                    .map(|e| e.is_dir)
+                    .map(|e| e.is_dir && !e.is_symlink)
                     .unwrap_or(false);
                 (n, is_dir)
             })
@@ -1282,6 +1298,7 @@ impl RemotePaneState {
                 };
                 self.path = new_path;
                 self.entries = entries;
+                self.last_jump = None;
                 self.sel = 0;
                 self.marked.clear();
                 for name in keep_marked {
@@ -1620,6 +1637,8 @@ impl RemoteTree {
         let depth = self.nodes[node_id].depth + 1;
         let old_children = self.nodes[node_id].children.clone();
         let mut children: Vec<usize> = Vec::new();
+        let mut entries: Vec<&RemoteEntry> = entries.iter().collect();
+        entries.sort_by_key(|e| e.name.to_lowercase());
         for entry in entries {
             if !entry.is_dir || entry.is_symlink {
                 continue;
@@ -1980,6 +1999,8 @@ pub fn rel_is_hidden(rel: &str) -> bool {
 pub struct CompareUpload {
     pub local_root: std::path::PathBuf,
     pub remote_root: String,
+    /// 골라서 비교한 이름들(None = 폴더 전체) — 새로 고칠 때도 같은 범위로 비교한다.
+    pub names: Option<Vec<String>>,
 }
 
 /// Alt-P — 반대쪽 창에서 짝을 고르는 중인 상태.
@@ -2007,6 +2028,8 @@ impl ComparePick {
 pub struct CompareCtx {
     pub local_root: std::path::PathBuf,
     pub remote_root: String,
+    /// 골라서 비교하는 이름들(None = 폴더 전체).
+    pub names: Option<Vec<String>>,
     pub title: String,
     /// 이미 열린 비교 창을 새로 고치는 중이면 끝난 뒤 보여 줄 작업 결과.
     pub refresh: Option<String>,

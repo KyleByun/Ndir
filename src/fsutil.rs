@@ -340,10 +340,7 @@ pub fn scan_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
             link_md
         };
         let is_dir = md.is_dir();
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        let ext = name_ext(&name);
         let is_exec = !is_dir && is_executable(&md, &ext);
         list.push(Entry {
             lower: name.to_lowercase(),
@@ -376,34 +373,79 @@ fn is_executable(md: &fs::Metadata, ext: &str) -> bool {
     }
 }
 
-/// 정렬은 부모(..) 항목을 항상 맨 앞에 두고 나머지만 대상으로 한다.
-pub fn sort_entries(list: &mut [Entry], key: SortKey, dirs_first: bool, descending: bool) {
-    let start = usize::from(list.first().is_some_and(|e| e.is_parent));
-    let slice = &mut list[start..];
-    slice.sort_by(|a, b| {
-        if dirs_first && a.is_dir != b.is_dir {
-            return if a.is_dir {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            };
+/// 목록 정렬에 쓰는 값 — 로컬 목록과 서버 목록이 같은 규칙으로 정렬되게 함께 쓴다. (26-12-30)
+pub struct SortFields {
+    pub is_dir: bool,
+    pub name: String,
+    pub lower: String,
+    pub ext: String,
+    /// 폴더는 0 으로 본다(폴더 자체의 크기는 서버마다 다르다).
+    pub size: u64,
+    /// 수정 시각(초) — 서버는 초 단위까지만 알려 준다.
+    pub secs: Option<u64>,
+}
+
+impl SortFields {
+    pub fn new(name: &str, is_dir: bool, size: u64, secs: Option<u64>) -> SortFields {
+        SortFields {
+            is_dir,
+            name: name.to_string(),
+            lower: name.to_lowercase(),
+            ext: name_ext(name),
+            size: if is_dir { 0 } else { size },
+            secs,
         }
-        let ord = match key {
-            SortKey::Name => a.lower.cmp(&b.lower),
-            SortKey::Ext => a.ext.cmp(&b.ext).then_with(|| a.lower.cmp(&b.lower)),
-            SortKey::Size => b.size.cmp(&a.size).then_with(|| a.lower.cmp(&b.lower)),
-            SortKey::Time => b
-                .modified
-                .cmp(&a.modified)
-                .then_with(|| a.lower.cmp(&b.lower)),
-            SortKey::None => Ordering::Equal,
+    }
+
+    /// 두 항목의 순서. `None`(정렬 안 함)은 받은 순서를 지키고 폴더 먼저 설정만 따른다.
+    pub fn order(&self, b: &Self, key: SortKey, dirs_first: bool, descending: bool) -> Ordering {
+        if dirs_first && self.is_dir != b.is_dir {
+            return b.is_dir.cmp(&self.is_dir);
+        }
+        let first = match key {
+            SortKey::None => return Ordering::Equal,
+            SortKey::Name => Ordering::Equal,
+            SortKey::Ext => self.ext.cmp(&b.ext),
+            SortKey::Size => b.size.cmp(&self.size),
+            SortKey::Time => b.secs.cmp(&self.secs),
         };
-        if descending && key != SortKey::None {
+        let ord = first
+            .then_with(|| self.lower.cmp(&b.lower))
+            .then_with(|| self.name.cmp(&b.name));
+        if descending {
             ord.reverse()
         } else {
             ord
         }
-    });
+    }
+}
+
+/// 이름의 확장자(소문자). `.zshrc` 처럼 점으로 시작하기만 하는 이름은 확장자가 없다. (26-12-30)
+pub fn name_ext(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// 정렬은 부모(..) 항목을 항상 맨 앞에 두고 나머지만 대상으로 한다.
+pub fn sort_entries(list: &mut [Entry], key: SortKey, dirs_first: bool, descending: bool) {
+    let start = usize::from(list.first().is_some_and(|e| e.is_parent));
+    let fields = |e: &Entry| {
+        let secs = e
+            .modified
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        SortFields::new(&e.name, e.is_dir, e.size, secs)
+    };
+    let mut keyed: Vec<(SortFields, Entry)> = list[start..]
+        .iter()
+        .map(|e| (fields(e), e.clone()))
+        .collect();
+    keyed.sort_by(|(a, _), (b, _)| a.order(b, key, dirs_first, descending));
+    for (slot, (_, entry)) in list[start..].iter_mut().zip(keyed) {
+        *slot = entry;
+    }
 }
 
 fn wildcard_match(pat: &[char], text: &[char]) -> bool {

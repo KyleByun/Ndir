@@ -1958,9 +1958,15 @@ impl App {
                 self.remote_shift_char(c);
                 return;
             }
-            KeyCode::Char('.') if !ctrl => st.toggle_hidden(),
+            // 숨김 표시는 로컬 목록과 함께 바뀐다.
+            KeyCode::Char('.') if !ctrl => {
+                self.net = Some(st);
+                self.toggle_hidden();
+                return;
+            }
             KeyCode::Char(' ') if !ctrl => st.toggle_mark(),
-            KeyCode::Char('t') if !ctrl => {
+            // `t` 는 로컬처럼 이름 찾기에 쓰므로 경로 입력은 `/` 로 연다.
+            KeyCode::Char('/') if !ctrl && !shift => {
                 st.prompt = Some(RemotePrompt::Go {
                     text: String::new(),
                 });
@@ -1979,11 +1985,19 @@ impl App {
                     });
                 }
                 's' => {
-                    st.cycle_sort();
-                    st.status = st.sort_label();
+                    self.net = Some(st);
+                    self.remote_sort(|app| app.cycle_sort());
+                    return;
                 }
                 _ => {}
             },
+            // Shift-- 는 `_` 로 오거나 `-` + Shift 로 온다(로컬 목록과 같다).
+            KeyCode::Char(c) if c == '_' || (c == '-' && shift) => {
+                self.net = Some(st);
+                self.remote_sort(|app| app.toggle_desc());
+                return;
+            }
+            KeyCode::Char(c) if !alt => st.jump_letter(c),
             _ => {}
         }
         self.net = Some(st);

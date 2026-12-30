@@ -189,6 +189,7 @@ fn walk_remote_names_collects_only_the_selected_items() {
             &root,
             &["a.txt".to_string()],
             &cancel,
+            &mut |_: u64| {},
         ))
         .unwrap();
     let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
@@ -203,6 +204,7 @@ fn walk_remote_names_collects_only_the_selected_items() {
             &root,
             &["sub".to_string()],
             &cancel,
+            &mut |_: u64| {},
         ))
         .unwrap();
     let mut rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
@@ -220,6 +222,7 @@ fn walk_remote_names_collects_only_the_selected_items() {
             &root,
             &["gone.txt".to_string()],
             &cancel,
+            &mut |_: u64| {},
         ))
         .unwrap();
     assert_eq!(missing.len(), 1);

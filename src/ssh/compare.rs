@@ -142,15 +142,6 @@ impl WalkWarning {
         let shown = if self.rel.is_empty() { "." } else { &self.rel };
         format!("{}: {}: {}", self.side.label(), shown, self.message)
     }
-
-    /// 선택한 최상위 이름 범위 안의 경고인지. 기준 폴더 오류(`rel == ""`)는 항상 포함한다.
-    pub fn in_scope(&self, names: &[String]) -> bool {
-        if self.rel.is_empty() {
-            return true;
-        }
-        let top = self.rel.split('/').next().unwrap_or("");
-        names.iter().any(|n| n == top)
-    }
 }
 
 impl std::fmt::Display for WalkWarning {
@@ -379,7 +370,7 @@ fn walk_local_dirs(
 }
 
 /// 폴더 링크는 순환을 막기 위해 따라가지 않는다. 결과에 적는 이유.
-const FOLDER_LINK: &str = "link to a folder, not followed";
+pub const FOLDER_LINK: &str = "link to a folder, not followed";
 
 /// 로컬 항목 하나의 정보. 링크면 가리키는 파일의 크기와 시각을 쓴다. (2026-12-23)
 ///
@@ -475,6 +466,67 @@ fn file_count(entries: &[TreeEntry]) -> u64 {
     entries.iter().filter(|e| !e.is_dir).count() as u64
 }
 
+/// 비교용 로컬 수집 — 고른 이름만. 한쪽에 없는 이름은 정상이고, 다른 이유로 못 읽은 이름은
+/// 경고로 남긴다(반대쪽에만 있는 것으로 보이지 않게). (26-12-30)
+pub fn compare_local_names(
+    root: &Path,
+    names: &[String],
+    cancel: &AtomicBool,
+) -> (Vec<TreeEntry>, Vec<WalkWarning>) {
+    use std::path::Component;
+    // 서버에서 온 이름이 로컬에서 경로로 풀리면(Windows 의 `C:\x` 등) 로컬에는 없는 것으로 본다.
+    let names: Vec<String> = names
+        .iter()
+        .filter(|n| {
+            let mut parts = Path::new(n).components();
+            matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none()
+        })
+        .cloned()
+        .collect();
+    let (entries, mut warnings, missing) = walk_local_names(root, &names, cancel);
+    if !missing.is_empty() {
+        for name in &names {
+            match std::fs::symlink_metadata(root.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => warnings.push(WalkWarning {
+                    side: WalkSide::Local,
+                    rel: name.clone(),
+                    message: e.to_string(),
+                }),
+                _ => {}
+            }
+        }
+    }
+    (entries, warnings)
+}
+
+/// 비교용 원격 수집 — 고른 이름만. 규칙은 `compare_local_names` 와 같고, 기준 폴더를
+/// 확인하지 못하면 오류로 끝낸다. (26-12-30)
+pub async fn compare_remote_names(
+    sftp: &SftpSession,
+    root: &str,
+    names: &[String],
+    cancel: &AtomicBool,
+    on_files: &mut dyn FnMut(u64),
+) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>), SshError> {
+    if sftp::metadata(sftp, root).await?.is_none() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let (entries, mut warnings, missing) =
+        walk_remote_names(sftp, root, names, cancel, on_files).await?;
+    if !missing.is_empty() {
+        for name in names {
+            if let Err(e) = sftp::metadata(sftp, &super::remote_join(root, name)).await {
+                warnings.push(WalkWarning {
+                    side: WalkSide::Remote,
+                    rel: name.clone(),
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+    Ok((entries, warnings))
+}
+
 /// 원격에서 **고른 최상위 이름들만** 수집한다(선택 항목만 내려받을 때의 계획용).
 ///
 /// 고른 파일은 메타데이터만 보고 끝낸다 — 같은 폴더의 다른 폴더는 읽지 않는다. 고른 폴더는
@@ -484,6 +536,7 @@ pub async fn walk_remote_names(
     root: &str,
     names: &[String],
     cancel: &AtomicBool,
+    on_files: &mut dyn FnMut(u64),
 ) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>, Vec<String>), SshError> {
     let mut out = Vec::new();
     let mut warnings: Vec<WalkWarning> = Vec::new();
@@ -522,6 +575,7 @@ pub async fn walk_remote_names(
         }
     }
     let mut files = file_count(&out);
+    on_files(files);
     walk_remote_dirs(
         sftp,
         root,
@@ -530,7 +584,7 @@ pub async fn walk_remote_names(
         &mut out,
         &mut warnings,
         &mut files,
-        &mut |_: u64| {},
+        on_files,
     )
     .await;
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -635,17 +689,6 @@ async fn walk_remote_dirs(
         *files += file_count(&out[before..]);
         on_files(*files);
     }
-}
-
-/// 선택한 최상위 이름들만 남긴다(Alt-N 으로 일부 항목만 고른 경우).
-pub fn filter_top_names(entries: Vec<TreeEntry>, names: &[String]) -> Vec<TreeEntry> {
-    entries
-        .into_iter()
-        .filter(|e| {
-            let top = e.rel.split('/').next().unwrap_or("");
-            names.iter().any(|n| n == top)
-        })
-        .collect()
 }
 
 /// 긴 문장을 폭에 맞춰 줄바꿈한다(공백에서 자르고, 폭보다 긴 단어는 글자 단위로 자른다).
@@ -1041,32 +1084,17 @@ mod tests {
     }
 
     #[test]
-    fn scope_filter_keeps_base_folder_warnings() {
-        let base = WalkWarning {
-            side: WalkSide::Local,
-            rel: String::new(),
-            message: "Permission denied".to_string(),
+    fn warning_lines_name_the_side_and_the_path() {
+        let line = |rel: &str| {
+            WalkWarning {
+                side: WalkSide::Local,
+                rel: rel.to_string(),
+                message: "Permission denied".to_string(),
+            }
+            .display_line()
         };
-        let inside = WalkWarning {
-            side: WalkSide::Local,
-            rel: "chosen/sub".to_string(),
-            message: "Permission denied".to_string(),
-        };
-        let outside = WalkWarning {
-            side: WalkSide::Local,
-            rel: "other/file".to_string(),
-            message: "Permission denied".to_string(),
-        };
-        let names = vec!["chosen".to_string()];
-        assert!(base.in_scope(&names), "기준 폴더 오류는 항상 남는다");
-        assert!(inside.in_scope(&names));
-        assert!(!outside.in_scope(&names));
-        assert!(base.in_scope(&[]), "빈 선택은 필터하지 않는다");
-        assert_eq!(base.display_line(), "local: .: Permission denied");
-        assert_eq!(
-            inside.display_line(),
-            "local: chosen/sub: Permission denied"
-        );
+        assert_eq!(line(""), "local: .: Permission denied");
+        assert_eq!(line("chosen/sub"), "local: chosen/sub: Permission denied");
     }
 }
 

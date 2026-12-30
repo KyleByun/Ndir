@@ -144,7 +144,7 @@ pub async fn follow_link(sftp: &SftpSession, path: &str) -> Result<RemoteMeta, S
     Ok(RemoteMeta::from_attrs(&md, true))
 }
 
-/// 폴더 내용(이름 순 정렬). `show_hidden=false` 면 `.` 로 시작하는 이름을 뺀다.
+/// 폴더 내용(서버가 준 순서 그대로). `show_hidden=false` 면 `.` 로 시작하는 이름을 뺀다.
 pub async fn list_dir(
     sftp: &SftpSession,
     path: &str,
@@ -170,11 +170,29 @@ pub async fn list_dir(
             mtime: md.mtime.map(u64::from),
         });
     }
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    Ok(out)
+}
+
+/// 창에 보여 줄 폴더 내용. 링크는 로컬 목록처럼 가리키는 대상의 종류·크기·시각으로 바꾼다.
+/// 링크마다 서버에 물어야 하므로 `limit` 을 넘기면 나머지는 링크 정보 그대로 둔다. (26-12-30)
+pub async fn list_dir_resolved(
+    sftp: &SftpSession,
+    path: &str,
+    limit: std::time::Duration,
+) -> Result<Vec<RemoteEntry>, SshError> {
+    let mut out = list_dir(sftp, path, true).await?;
+    let resolve = async {
+        for entry in out.iter_mut().filter(|e| e.is_symlink) {
+            let target = super::remote_join(path, &entry.name);
+            // 깨진 링크는 링크 정보로 남긴다.
+            if let Ok(md) = sftp.metadata(target).await {
+                entry.is_dir = md.file_type().is_dir();
+                entry.size = md.size.unwrap_or(0);
+                entry.mtime = md.mtime.map(u64::from);
+            }
+        }
+    };
+    let _ = tokio::time::timeout(limit, resolve).await;
     Ok(out)
 }
 

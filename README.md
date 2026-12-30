@@ -536,6 +536,11 @@ copy, move, rename, delete and compare. In short:
 **Comparing with the server**: select a local file or folder, press `Alt-P`, select its
 counterpart in the server pane and press `Enter`.
 
+**Comparing only selected items**: mark files or folders with `Space` in the local list, in the
+server pane, or in both, and press `Alt-P`. There is no counterpart to pick: everything marked is
+put in one list and compared by name between the two open folders. For example, folder `A` marked
+locally and file `B` marked on the server gives a list with `A` and `B` only.
+
 ![Picking the server folder to compare with](docs/network-pick.png)
 
 Folder compare, local on the left and server on the right. `Right` uploads an item, `Left`
@@ -583,8 +588,8 @@ The details:
   applied to the remote folder: `Enter` on a folder opens it (on a file it views it),
   `Backspace` or the `..` row goes up (the cursor lands on the folder you just left, both
   in the local and the remote list), `Left`/`Right` move by column, `Home`/`End`/`PgUp`/
-  `PgDn` move, `.` toggles hidden files, `Space` marks an item, `Ctrl-A` marks/unmarks all,
-  `t` types a path to jump to, `F2`/`Ctrl-V` views the selected file, `F1`–`F9` (also with
+  `PgDn` move, `.` toggles hidden files (in both lists at once), `Space` marks an item, `Ctrl-A` marks/unmarks all,
+  a letter jumps to the next name starting with it, `/` types a path to jump to, `F2`/`Ctrl-V` views the selected file, `F1`–`F9` (also with
   Shift/Ctrl) run the configured hotkeys — with the server pane focused a hotkey that uses
   `%f`/`%F` on a remote file downloads it to a temp file, runs the command (e.g.
   `nano %F`) and uploads it back when the content changed — `Shift-D` opens the server's
@@ -599,7 +604,8 @@ The details:
   of an open window without replacing it; closing it with Esc or a right-click restores
   that window),
   `Ctrl-T` makes an empty
-  file, `Ctrl-S` cycles the sort (Name > Ext > Size > Date), `Ctrl-O`/`F10`/`F11`/`F12` open
+  file, `Ctrl-S` cycles the sort (Name > Ext > Size > Date) and `Shift-N`/`E`/`S`/`T`/`-` set it —
+  the local list and the server list always share one sort order, whichever pane you change it in —, `Ctrl-O`/`F10`/`F11`/`F12` open
   the menu/NCD/QCD (local panes), `Ctrl-Q` opens QCD, `Ctrl-X` quits, and `Esc` closes the
   window (it is disconnected). The home folder cannot be renamed or deleted. Commands the
   server cannot do — Compress (`Ctrl-Z`), Extract (`Ctrl-E`), Find (`Ctrl-F`) — show a
@@ -635,7 +641,8 @@ The details:
   window open it compares the selected file or folder with one you pick on the **other
   side**: press `Alt-P` in the focused pane, the focus moves to the other pane (its title
   turns into `Pick counterpart`), select a file for a file (or a folder for a folder) and
-  press `Enter` — a mismatched kind is refused with a message, `Esc` cancels. With the
+  press `Enter` — a mismatched kind is refused with a message, `Esc` cancels. If anything
+  is marked with `Space` on either side, only the marked items are compared, at once. With the
   network window closed it compares the selected local item with another local item, and
   **both cases start with the NCD folder picker**: on a folder, pick the folder to compare
   with and press `Enter` (`Compare Folder`) — the two folders are compared; on a file, the
@@ -670,10 +677,12 @@ The details:
   sides were edited you are asked once for the left and then once for the right (a local
   file is written in place, a remote one is uploaded). No edits: `Esc` closes at once
   (and returns to the folder compare if that is where the file was opened). `F3` jumps to
-  the next difference, `F4` to the previous one). Lines are compared
-  byte-for-byte including the line ending — a
-  missing final newline shows `∎` and a CRLF line shows `␍`, and invalid UTF-8 bytes are
-  shown as `\xNN` instead of being lost — so `hello\n` vs `hello`, CRLF vs LF and 0x80 vs
+  the next difference, `F4` to the previous one). A CR at the end
+  of a line is ignored: a CRLF line and an LF line with the same text are the **same line**
+  (the CRLF one still shows `␍`, and the footer says so when only CRs differ). A copied line
+  takes the line ending of the file it goes into. Everything else is compared byte-for-byte —
+  a missing final newline shows `∎` and invalid UTF-8 bytes are
+  shown as `\xNN` instead of being lost — so `hello\n` vs `hello` and 0x80 vs
   0x81 are reported as differences. The text is escaped so different bytes never look the
   same: a tab shows `\t` (not spaces), `\` shows `\\` (so a literal `\x80` is `\\x80`
   while the byte 0x80 is `\x80`), and a real `␍`/`∎` character shows `\u{240d}`/`\u{220e}`
@@ -1350,6 +1359,11 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
 **서버와 비교하기**: 로컬 파일이나 폴더를 고르고 `Alt-P` 를 누른 뒤, 서버 창에서 상대를 골라
 `Enter` 를 누릅니다.
 
+**선택한 항목만 비교하기**: 로컬 목록이나 서버 창, 또는 양쪽에서 `Space` 로 파일·폴더를 표시하고
+`Alt-P` 를 누릅니다. 짝을 고르는 단계 없이, 표시한 항목을 모두 한 목록에 담아 지금 열려 있는 두
+폴더에서 같은 이름끼리 비교합니다. 예를 들어 로컬에서 `A` 폴더, 서버에서 `B` 파일을 표시했으면
+`A` 와 `B` 만 목록에 나옵니다.
+
 ![비교할 서버 폴더 고르기](docs/network-pick.png)
 
 폴더 비교 — 왼쪽이 로컬, 오른쪽이 서버입니다. `Right` 는 올리기, `Left` 는 내려받기, `c` 는
@@ -1394,8 +1408,8 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   함께 바뀝니다). **로컬 목록과 같은 키**를 원격 폴더에 대해 씁니다: 폴더에서 `Enter`
   로 들어가고(파일에서는 보기), `Backspace` 또는 `..` 행으로 올라가면 방금 나온 폴더에
   커서가 머무릅니다(로컬·원격 목록 모두), `Left`/`Right` 는
-  열 이동, `Home`/`End`/`PgUp`/`PgDn` 이동, `.` 숨김, `Space` 표시, `Ctrl-A` 전체
-  표시/해제, `t` 경로 직접 입력, `F2`/`Ctrl-V` 선택한 파일 보기, `F1`~`F9`(Shift·Ctrl 조합도)
+  열 이동, `Home`/`End`/`PgUp`/`PgDn` 이동, `.` 숨김(두 목록에 함께 적용), `Space` 표시, `Ctrl-A` 전체
+  표시/해제, 글자 키는 그 글자로 시작하는 다음 항목으로 이동, `/` 경로 직접 입력, `F2`/`Ctrl-V` 선택한 파일 보기, `F1`~`F9`(Shift·Ctrl 조합도)
   는 설정된 hotkey 실행 — 서버 창에서 `%f`/`%F` 를 쓰는 hotkey(예: `nano %F`)는 원격 파일을
   임시로 받아 명령을 돌리고 내용이 바뀌면 서버로 되올립니다 — `Shift-D` 서버 드라이브/볼륨
   목록, `Shift-F` 서버 폴더 트리 고르기, `Ctrl-R` 이름 변경, `Ctrl-N`/`Ctrl-K` 폴더 생성,
@@ -1406,7 +1420,8 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   항목이 있으면 목록을 다시 읽은 뒤 `Delete failed` 창에 경로와 이유를 모두 보여 줌 — 열려
   있던 창을 덮지 않고 위에 띄우며 Esc·오른쪽 클릭으로 닫으면 원래 창으로 돌아옴),
   `Ctrl-T` 빈 파일 생성, `Ctrl-S` 정렬 순환
-  (이름 > 확장자 > 크기 > 시각), `Ctrl-O`/`F10`/`F11`/`F12` 메뉴·NCD·QCD(로컬),
+  (이름 > 확장자 > 크기 > 시각), `Shift-N`/`E`/`S`/`T`/`-` 정렬 바꾸기 — 어느 창에서 바꾸든 로컬과
+  서버 목록에 같은 정렬이 함께 적용됩니다 —, `Ctrl-O`/`F10`/`F11`/`F12` 메뉴·NCD·QCD(로컬),
   `Ctrl-Q` QCD, `Ctrl-X` 종료, `Esc` 창 닫기(연결 해제)입니다. 홈 폴더는 이름 변경·삭제할
   수 없습니다. 서버에서 할 수 없는 명령 — 압축(`Ctrl-Z`), 풀기(`Ctrl-E`), 찾기(`Ctrl-F`) — 은
   창 상태줄에 `… — local list only (Tab to local)` 안내를 띄웁니다. 내장 뷰어(`F2`/`Ctrl-V`)는
@@ -1437,7 +1452,8 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   있으면 선택한 파일·폴더를 **반대쪽에서 고른** 항목과 비교합니다: 포커스가 있는 창에서
   `Alt-P` 를 누르면 포커스가 반대쪽 창으로 가고(제목이 `Pick counterpart` 로 바뀜) 파일이면
   파일, 폴더면 폴더를 골라 `Enter` 를 누릅니다 — 종류가 다르면 안내를 띄우고 다시 고르게
-  하며, `Esc` 로 취소합니다. 네트워크 창이 닫혀 있으면 고른 로컬 항목을 다른 로컬 항목과
+  하며, `Esc` 로 취소합니다. 어느 쪽이든 `Space` 로 표시한 항목이 있으면 고르는 단계 없이 표시한
+  항목만 바로 비교합니다. 네트워크 창이 닫혀 있으면 고른 로컬 항목을 다른 로컬 항목과
   비교하며, **두 경우 모두 NCD(폴더 고르기)가 먼저 열립니다** — 폴더면 비교할 폴더를 골라
   `Enter` 를 누르면(`Compare Folder`) 두 폴더를 바로 비교하고, 파일이면 `Compare <이름> —
   pick folder` 창에서 폴더로 들어가 `Enter` 로 열면 그 폴더의 파일 목록(`Compare <이름>
@@ -1463,9 +1479,11 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   `Save changes to <파일>?` 로 묻습니다 — 예면 저장, 아니오면 그대로 둡니다. **양쪽을 모두
   고쳤으면 왼쪽 → 오른쪽 순서로 따로 묻습니다**(로컬 파일은 그 자리에 쓰고, 원격 파일은 올립니다).
   고친 것이 없으면 `Esc` 로 바로 닫히고(폴더 비교에서 열었으면 그 화면으로 돌아옵니다);
-  `F3` 다음 차이, `F4` 이전 차이). 줄은 줄 끝까지 바이트 그대로 견줍니다 — 마지막
-  개행이 없으면 `∎`, CRLF 줄은 `␍`, 잘못된 UTF-8 바이트는 `\xNN` 으로 보여 주므로
-  `hello\n` 과 `hello`, CRLF 와 LF, 0x80 과 0x81 이 모두 차이로 드러납니다. 표시는 서로
+  `F3` 다음 차이, `F4` 이전 차이). 줄 끝의 CR 은 무시합니다 — 글이 같으면 CRLF 줄과 LF
+  줄은 **같은 줄**입니다(CRLF 줄에는 `␍` 가 보이고, CR 만 다르면 아래 줄에 알려 줍니다). 줄을
+  복사하면 받는 파일의 줄 끝을 따릅니다. 나머지는 바이트 그대로 견줍니다 — 마지막 개행이 없으면
+  `∎`, 잘못된 UTF-8 바이트는 `\xNN` 으로 보여 주므로 `hello\n` 과 `hello`, 0x80 과 0x81 은
+  차이로 드러납니다. 표시는 서로
   다른 바이트가 같은 글로 보이지 않게 이스케이프합니다 — 탭은 `\t`(공백 아님), `\` 는 `\\`
   (글자 `\x80` 은 `\\x80`, 바이트 0x80 은 `\x80`), 실제 `␍`·`∎` 글자는 `\u{240d}`·`\u{220e}`.
   NUL 이 있는 파일은 같음/다름만 알립니다. 차이가 너무 많아 계산 예산을 넘긴 구간은 같은

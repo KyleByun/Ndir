@@ -2050,7 +2050,12 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
         ""
     };
     let foot = if diffs == 0 {
-        format!(" identical — no differences   Up/Down PgUp/PgDn  →/← copy line  Esc close{dirty}")
+        let same = if st.diff.cr_only {
+            "same text — only CR line ends differ"
+        } else {
+            "identical — no differences"
+        };
+        format!(" {same}   Up/Down PgUp/PgDn  →/← copy line  Esc close{dirty}")
     } else {
         format!(
             " {diffs} difference(s)   hunk {}/{}   row {}/{total}   → copy right  ← copy left  F3 next  F4 prev  Esc close{dirty}",
@@ -2809,9 +2814,10 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-P compare (bottom bar: C-P Compare), same as Alt-P: net window open -> pick the other side;".to_string(),
         #[cfg(not(target_os = "macos"))]
         "  Alt-P compare (bottom bar: Alt-P Compare): net window open -> pick the other side;".to_string(),
+        "  items marked with Space on either side -> only those are compared, by name, at once".to_string(),
         "  net window closed -> NCD opens: pick a folder (folder: compare it; file: open it)".to_string(),
         "  File pick: one-side tall window (opposite half), name order, first letter jumps, . hidden".to_string(),
-        "  File compare: side-by-side diff (line endings/bytes exact; tab=\\t, backslash=\\\\), F3/F4".to_string(),
+        "  File compare: side-by-side diff (CRLF = LF, other bytes exact; tab=\\t, backslash=\\\\), F3/F4".to_string(),
         "  Folder compare: Space selects files, Ctrl-C copies them from the focused side (Tab) to the other"
             .to_string(),
         "  Limited compare: grey ? rows are uncertain, yellow \"comparison limited\" line above the footer".to_string(),
@@ -2872,7 +2878,9 @@ fn help_lines() -> Vec<String> {
         "  Tab switches local list <-> remote file list (same look; Enter opens a folder)"
             .to_string(),
         "  Remote list: same keys as the local list, applied to the remote folder".to_string(),
-        "  Enter open (file: view)  Backspace parent  Left/Right column  t path  . hidden"
+        "  Enter open (file: view)  Backspace parent  Left/Right column  / path  . hidden"
+            .to_string(),
+        "  Letter: jump to the next name starting with it  Shift-N/E/S/T, Shift--: sort both lists"
             .to_string(),
         "  F2/Ctrl-V view (inside its pane)  F1-F9 hotkeys (remote %f: temp download, upload back)"
             .to_string(),
@@ -6282,6 +6290,7 @@ mod c26_ui_tests {
             kind,
         };
         let diff = FileDiff {
+            cr_only: false,
             rows: vec![
                 row(RowKind::Same, ("a", "same"), ("a", "same")),
                 row(RowKind::Uncertain, ("a", "alpha-one"), ("a", "alpha-two")),
@@ -7045,7 +7054,7 @@ mod c26_ui_tests {
     /// 복사하는 동안 비교 창 위에 몇 번째 파일인지와 그 파일의 진행률이 보인다.
     #[test]
     fn copy_progress_is_drawn_over_the_folder_compare() {
-        let base = std::env::temp_dir().join(format!("ndir_cmpprog_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("ndir_cmpprog_over_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (left, right) = (base.join("left"), base.join("right"));
         std::fs::create_dir_all(&left).unwrap();

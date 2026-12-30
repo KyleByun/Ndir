@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use crate::app::{App, ConfirmAction, ConfirmState, Modal};
+use crate::fsutil::SortKey;
 use crate::remote_ui::{
     CompareCtx, ComparePick, CompareState, CompareUpload, NetConn, RemotePaneState, RemotePrompt,
     ServerAuthState, ServerPickState,
@@ -213,6 +214,7 @@ impl App {
                 // 네트워크 창을 띄운다 — 로컬 목록은 그대로 보이고 키 포커스는 창으로 간다.
                 let st = RemotePaneState::new(&name, &info.home, &path, &info.drives);
                 self.net = Some(st);
+                self.sync_net_view();
                 self.net_focus = true;
                 self.compare_pick = None;
                 self.modal = Modal::None;
@@ -681,7 +683,25 @@ impl App {
                 };
                 self.remote_list(&cur);
             }
-            _ => {}
+            'z' | 'h' => self.toggle_hidden(),
+            'n' => self.remote_sort(|app| app.sort_quick(SortKey::Name)),
+            'e' => self.remote_sort(|app| app.sort_quick(SortKey::Ext)),
+            's' => self.remote_sort(|app| app.sort_quick(SortKey::Size)),
+            't' => self.remote_sort(|app| app.sort_quick(SortKey::Time)),
+            _ => {
+                // 로컬 목록처럼 맡은 기능이 없는 글자는 이름 찾기로 쓴다.
+                if let (true, Some(st)) = (c.is_ascii_uppercase(), self.net.as_mut()) {
+                    st.jump_letter(c);
+                }
+            }
+        }
+    }
+
+    /// 서버 창에서 누른 정렬 키 — 로컬과 함께 쓰는 정렬을 바꾸고 상태 줄에 알린다. (26-12-30)
+    pub fn remote_sort(&mut self, change: impl FnOnce(&mut App)) {
+        change(self);
+        if let Some(st) = self.net.as_mut() {
+            st.status = st.sort_label();
         }
     }
 
@@ -913,7 +933,9 @@ impl App {
             return;
         }
         // 폴더 하나만 골랐으면 그 폴더를 원격 cwd 아래 같은 이름으로 만든다.
-        let single_dir = sources.len() == 1 && sources[0].is_dir();
+        // 폴더 링크는 이름으로 넘겨 건너뛰고 알리게 한다(링크 너머의 파일을 옮기지 않는다).
+        let single_dir =
+            sources.len() == 1 && sources[0].is_dir() && !crate::fsutil::is_symlink(&sources[0]);
         let (local_root, names, remote_root) = if single_dir {
             let p = sources[0].clone();
             let name = p
@@ -1011,6 +1033,12 @@ impl App {
             self.status = "Open the network window with Alt-N first".to_string();
             return;
         }
+        // 어느 쪽이든 Space 로 표시한 항목이 있으면 짝을 고르지 않고 그 항목들만 바로 비교한다.
+        let names = self.marked_compare_names();
+        if !names.is_empty() {
+            self.compare_marked(names);
+            return;
+        }
         let (pick, picker_is_local) = if self.net_focus {
             // 원격 창의 선택 → 로컬 목록에서 고르게 한다.
             let Some(pane) = self.net.as_ref() else {
@@ -1065,6 +1093,39 @@ impl App {
                 pane.status = msg;
             }
         }
+    }
+
+    /// 로컬 목록과 서버 창에서 표시한 이름을 합친 목록(지금 두 폴더에 있는 것만). (26-12-30)
+    fn marked_compare_names(&self) -> Vec<String> {
+        // 표시한 뒤 숨긴 항목도 빠지지 않게 화면 목록이 아니라 표시 자체를 본다.
+        let mut names: Vec<String> = self
+            .marked
+            .iter()
+            .filter(|p| p.parent() == Some(self.cwd.as_path()))
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .collect();
+        if let Some(pane) = self.net.as_ref() {
+            names.extend(pane.marked_names());
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// 표시한 이름들만 지금 로컬 폴더와 서버 폴더 사이에서 비교한다. (26-12-30)
+    fn compare_marked(&mut self, names: Vec<String>) {
+        let Some(pane) = self.net.as_mut() else {
+            return;
+        };
+        // 목록을 읽는 중이면 표시와 폴더가 어긋날 수 있다.
+        if pane.pending.is_some() || pane.refresh_path.is_some() {
+            pane.status = "Wait for the listing, then press Alt-P again".to_string();
+            return;
+        }
+        let remote_dir = pane.path.clone();
+        self.compare_pick = None;
+        self.begin_compare_names(self.cwd.clone(), remote_dir, Some(names));
     }
 
     /// 비교 짝 고르기 취소(Esc).
@@ -1150,13 +1211,27 @@ impl App {
 
     /// 폴더와 폴더를 비교한다(로컬 폴더 ↔ 원격 폴더). 결과 창에서 c/a 로 올릴 수도 있다.
     pub fn begin_compare_folders(&mut self, local_dir: PathBuf, remote_dir: String) {
+        self.begin_compare_names(local_dir, remote_dir, None);
+    }
+
+    /// 두 폴더를 비교한다. `names` 가 있으면 그 이름의 파일·폴더만 비교한다. (26-12-30)
+    fn begin_compare_names(
+        &mut self,
+        local_dir: PathBuf,
+        remote_dir: String,
+        names: Option<Vec<String>>,
+    ) {
         let Some(auth) = self.remote_auth() else {
             return;
         };
         self.cancel_compare_job();
         let remote_dir = normalize_remote(&remote_dir);
         let title = format!(
-            "Compare {} ↔ remote:{}",
+            "Compare {}{} ↔ remote:{}",
+            match &names {
+                Some(n) => format!("({} selected) ", n.len()),
+                None => String::new(),
+            },
             crate::fsutil::short_path(&local_dir),
             remote_dir
         );
@@ -1174,10 +1249,11 @@ impl App {
         self.compare_ctx = Some(CompareCtx {
             local_root: local_dir.clone(),
             remote_root: remote_dir.clone(),
+            names: names.clone(),
             title,
             refresh: None,
         });
-        self.compare_job = Some(spawn_compare(auth, local_dir, remote_dir, None));
+        self.compare_job = Some(spawn_compare(auth, local_dir, remote_dir, names));
     }
 
     /// 파일과 파일을 비교한다 — 좌우 분할 차이 화면으로 연다.
@@ -1447,7 +1523,10 @@ impl App {
                 let mut st = CompareState::new(result, ctx.title);
                 st.choose_scope = true;
                 st.left_root = Some(ctx.local_root.clone());
+                // 고른 항목이 숨김 파일이면 처음부터 보이게 한다.
+                st.hidden = ctx.names.iter().flatten().any(|n| n.starts_with('.'));
                 st.upload = Some(CompareUpload {
+                    names: ctx.names,
                     local_root: ctx.local_root,
                     remote_root: ctx.remote_root,
                 });
@@ -1529,7 +1608,7 @@ impl App {
             // 비교 창을 닫았을 때 원격 목록에도 새 파일이 보이게 함께 다시 읽는다.
             if let Some(path) = self.net.as_ref().map(|p| p.path.clone()) {
                 self.remote_list(&path);
-                self.begin_compare_folders(upload.local_root, upload.remote_root);
+                self.begin_compare_names(upload.local_root, upload.remote_root, upload.names);
             }
             match self.compare_ctx.as_mut() {
                 Some(ctx) => ctx.refresh = Some(summary),

@@ -1002,6 +1002,17 @@ pub fn spawn_upload_selection(
         // 고른 이름이 있으면 그 항목만 수집한다 — 고른 파일 옆의 다른 폴더는 읽지 않는다.
         let (entries, warnings, missing) = match &names {
             Some(names) => super::compare::walk_local_names(&local_root, names, &worker_cancel),
+            // 통째로 옮길 폴더가 링크면 링크 너머의 실제 파일을 건드리므로 시작하지 않는다.
+            None if crate::fsutil::is_symlink(&local_root) => {
+                let _ = tx.send(TaskMsg::Done {
+                    summary: format!(
+                        "{title2} failed: {}: {}",
+                        local_root.display(),
+                        super::compare::FOLDER_LINK
+                    ),
+                });
+                return;
+            }
             None => {
                 let (entries, warnings) = super::compare::walk_local(&local_root, &worker_cancel);
                 (entries, warnings, Vec::new())
@@ -1183,10 +1194,20 @@ fn run_download(
             remote_root,
             names,
             &cancel,
+            &mut |_: u64| {},
         )),
-        None => conn
-            .block_on(super::compare::walk_remote(&session, remote_root, &cancel))
-            .map(|(entries, warnings)| (entries, warnings, Vec::new())),
+        // 통째로 옮길 폴더가 링크면 링크 너머의 실제 파일을 건드리므로 시작하지 않는다.
+        None => conn.block_on(async {
+            match sftp::metadata(&session, remote_root).await? {
+                Some(m) if m.is_symlink => Err(SshError::Io(format!(
+                    "{remote_root}: {}",
+                    super::compare::FOLDER_LINK
+                ))),
+                _ => super::compare::walk_remote(&session, remote_root, &cancel)
+                    .await
+                    .map(|(entries, warnings)| (entries, warnings, Vec::new())),
+            }
+        }),
     };
     let (entries, warnings, missing) = match walked {
         Ok(v) => v,
@@ -1802,12 +1823,13 @@ fn run_compare(
     }
     set_phase("Scanning local", 0, 0);
     let local_cancel = Arc::clone(&cancel);
-    let (mut local, mut warnings) = super::compare::walk_local(&local_root, &local_cancel);
+    // 고른 이름이 있으면 그 항목만 읽는다 — 나머지 폴더는 훑지 않는다.
+    let (local, mut warnings) = match &names {
+        Some(names) => super::compare::compare_local_names(&local_root, names, &local_cancel),
+        None => super::compare::walk_local(&local_root, &local_cancel),
+    };
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled());
-    }
-    if let Some(names) = &names {
-        local = super::compare::filter_top_names(local, names);
     }
     // 전체 파일 수 추정 — 로컬 파일 수를 기준으로 원격 순회 진행을 잰다.
     let local_files = local.iter().filter(|e| !e.is_dir).count() as u64;
@@ -1831,21 +1853,24 @@ fn run_compare(
             p.done = found;
         }
     };
-    let remote = conn.block_on(super::compare::walk_remote_with_progress(
-        &session,
-        &remote_root,
-        &cancel,
-        &mut on_files,
-    ));
+    let remote = match &names {
+        Some(names) => conn.block_on(super::compare::compare_remote_names(
+            &session,
+            &remote_root,
+            names,
+            &cancel,
+            &mut on_files,
+        )),
+        None => conn.block_on(super::compare::walk_remote_with_progress(
+            &session,
+            &remote_root,
+            &cancel,
+            &mut on_files,
+        )),
+    };
     conn.close();
-    let (mut remote, remote_warnings) = remote?;
+    let (remote, remote_warnings) = remote?;
     warnings.extend(remote_warnings);
-    if let Some(names) = &names {
-        remote = super::compare::filter_top_names(remote, names);
-        // 고르지 않은 최상위 항목의 경고는 버린다(비교 범위 밖).
-        // 단 기준 폴더 자체의 오류(`rel == ""`)는 모든 선택 항목에 영향을 주므로 남긴다.
-        warnings.retain(|w| w.in_scope(names));
-    }
     // 분류 단계 — 원격에서 실제로 찾은 파일 수는 그대로 두고, 전체 추정은 지운다(불확정 막대).
     if let Ok(mut p) = progress.lock() {
         p.phase = "Comparing";

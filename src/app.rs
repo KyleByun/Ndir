@@ -729,6 +729,7 @@ impl App {
     }
 
     pub fn refresh(&mut self) {
+        self.sync_net_view();
         match fsutil::scan_dir(&self.cwd, self.cfg.show_hidden) {
             Ok(mut list) => {
                 fsutil::sort_entries(
@@ -898,6 +899,14 @@ impl App {
 
     pub fn select_last(&mut self) {
         self.sel = self.view.len().saturating_sub(1);
+    }
+
+    /// 로컬 목록의 정렬·숨김 표시 설정을 서버 창에도 똑같이 적용한다. (26-12-30)
+    pub fn sync_net_view(&mut self) {
+        let cfg = &self.cfg;
+        if let Some(pane) = self.net.as_mut() {
+            pane.set_view(cfg.sort, cfg.descending, cfg.dirs_first, cfg.show_hidden);
+        }
     }
 
     pub fn jump_letter(&mut self, ch: char) {
