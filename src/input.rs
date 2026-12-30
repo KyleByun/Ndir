@@ -881,6 +881,7 @@ impl App {
                 if let Some(t) = &self.task {
                     t.request_cancel();
                 }
+                self.restore_conflict_back();
                 None
             }
             KeyCode::Up | KeyCode::Left => {
@@ -905,6 +906,7 @@ impl App {
                     }
                 }
                 let _ = st.reply.send(choice);
+                self.restore_conflict_back();
                 None
             }
             _ => Some(Modal::Conflict(st)),
@@ -1999,21 +2001,58 @@ impl App {
         st.sel = sel;
         let selected_row = visible.get(sel).map(|v| &st.result.rows[v.row]);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let on_folder =
+            visible.get(sel).is_some_and(|v| v.has_children) || selected_row_is_dir(selected_row);
+        if self.compare_job.is_some() {
+            // 복사 뒤 새로 고치는 중 — 둘러보기와 닫기만 된다(결과가 곧 바뀐다).
+            let browse = match key.code {
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => true,
+                KeyCode::Home | KeyCode::End | KeyCode::Esc => true,
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('.') => true,
+                KeyCode::F(3) | KeyCode::F(4) => true,
+                KeyCode::Enter | KeyCode::Left | KeyCode::Right => on_folder && !alt,
+                _ => false,
+            };
+            if !browse || ctrl {
+                return Some(Modal::Compare(st));
+            }
+        } else {
+            self.status.clear();
+        }
+        if ctrl {
+            // Ctrl-C — 포커스가 있는 쪽에서 반대쪽으로 복사한다. 다른 Ctrl 조합은 쓰지 않는다
+            // (Ctrl 을 뺀 `c`·`a` 로 받으면 묻지 않고 전체를 올리게 된다).
+            if matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+                let dir = if st.focus_right {
+                    crate::remote_flow::CompareCopyDir::Left
+                } else {
+                    crate::remote_flow::CompareCopyDir::Right
+                };
+                if self.compare_copy_selected(&st, dir, true) {
+                    return None;
+                }
+            }
+            return Some(Modal::Compare(st));
+        }
         // 이 줄에 복사 화살표가 뜨는지 — 실제로 다른 줄이거나 스페이스로 표시한 줄만 복사한다.
         let can_copy = selected_row.is_some_and(|row| {
-            row.state.is_different()
-                || st.folder_has_changes(&row.rel)
-                || st.marked.contains(&row.rel)
+            row.state.is_different() || st.folder_has_changes(&row.rel) || !st.marked.is_empty()
         });
         // 화살표 복사 — 파일 줄에서 → 는 오른쪽으로, ← 는 왼쪽으로(Alt+→/← 는 폴더 줄 포함).
         if alt && key.code == KeyCode::Right {
-            if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Right) {
+            if self.compare_copy_selected(
+                &st,
+                crate::remote_flow::CompareCopyDir::Right,
+                !on_folder,
+            ) {
                 return None;
             }
             return Some(Modal::Compare(st));
         }
         if alt && key.code == KeyCode::Left {
-            if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Left) {
+            if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Left, !on_folder)
+            {
                 return None;
             }
             return Some(Modal::Compare(st));
@@ -2024,6 +2063,9 @@ impl App {
                 if let Some(net) = self.net.as_mut() {
                     net.status.clear();
                 }
+                // 새로 고치는 중이면 멈춘다 — 늦게 온 결과를 기다리지 않게.
+                self.cancel_compare_job();
+                self.status.clear();
                 return None;
             }
             // 커서 이동은 화면 안이면 스크롤하지 않는다 — 끝에 닿으면 그때부터 화면이 따라간다.
@@ -2062,15 +2104,16 @@ impl App {
             }
             // Left — 폴더면 펼친 것을 접고 아니면 부모로, 파일이면 왼쪽으로 복사(←).
             KeyCode::Left => {
-                let is_dir = visible
-                    .get(sel)
-                    .is_some_and(|v| v.has_children || selected_row_is_dir(selected_row));
-                if !is_dir {
+                if !on_folder {
                     if !can_copy {
                         self.status = "Same file — press Space to select it, then copy".to_string();
                         return Some(Modal::Compare(st));
                     }
-                    if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Left) {
+                    if self.compare_copy_selected(
+                        &st,
+                        crate::remote_flow::CompareCopyDir::Left,
+                        true,
+                    ) {
                         return None;
                     }
                     return Some(Modal::Compare(st));
@@ -2091,15 +2134,16 @@ impl App {
             }
             // Right — 폴더면 펼치고, 파일이면 오른쪽으로 복사(→).
             KeyCode::Right => {
-                let is_dir = visible
-                    .get(sel)
-                    .is_some_and(|v| v.has_children || selected_row_is_dir(selected_row));
-                if !is_dir {
+                if !on_folder {
                     if !can_copy {
                         self.status = "Same file — press Space to select it, then copy".to_string();
                         return Some(Modal::Compare(st));
                     }
-                    if self.compare_copy_selected(&st, crate::remote_flow::CompareCopyDir::Right) {
+                    if self.compare_copy_selected(
+                        &st,
+                        crate::remote_flow::CompareCopyDir::Right,
+                        true,
+                    ) {
                         return None;
                     }
                     return Some(Modal::Compare(st));
@@ -2115,8 +2159,7 @@ impl App {
             KeyCode::Enter => {
                 if let Some(v) = visible.get(sel) {
                     let rel = st.result.rows[v.row].rel.clone();
-                    let is_dir = v.has_children || selected_row_is_dir(selected_row);
-                    if is_dir {
+                    if on_folder {
                         if v.has_children && !st.expanded.remove(&rel) {
                             st.expanded.insert(rel);
                         }
@@ -2724,7 +2767,12 @@ impl App {
                 } else {
                     crate::remote_flow::CompareCopyDir::Left
                 };
-                if !self.compare_copy_selected(&st, dir) {
+                // 표시한 줄의 화살표면 표시한 항목 전부, 아니면 누른 줄만 복사한다.
+                let on_mark = st
+                    .visible_rows()
+                    .get(st.sel)
+                    .is_some_and(|v| st.marked.contains(&st.result.rows[v.row].rel));
+                if !self.compare_copy_selected(&st, dir, on_mark) {
                     self.modal = Modal::Compare(st);
                 }
             }
@@ -2791,6 +2839,11 @@ impl App {
                 if let Some(t) = &self.task {
                     t.request_cancel();
                 }
+                self.restore_conflict_back();
+            }
+            Modal::Compare(_) => {
+                self.cancel_compare_job();
+                self.status.clear();
             }
             Modal::Input(st) => {
                 if st.kind == InputKind::Filter {

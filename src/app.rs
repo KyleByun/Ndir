@@ -594,10 +594,8 @@ pub struct App {
     pub compare_copy: Option<crate::remote_flow::CompareCopy>,
     /// 파일 비교에서 Esc 로 닫으며 저장할지 순서대로 묻는 중이면 그 상태.
     pub pending_diff_save: Option<crate::remote_flow::DiffSaveFlow>,
-    /// 폴더 비교에서 시작한 원격 복사 작업이 끝나면 다시 비교할 폴더와 되살릴 화면.
-    pub compare_after_task: Option<crate::remote_flow::CompareAfterTask>,
-    /// 폴더 비교를 다시 열 때 되살릴 화면 상태(숨김·펼침·선택·스크롤).
-    pub compare_ui_restore: Option<crate::remote_ui::CompareUiState>,
+    /// 덮어쓰기를 묻는 동안 뒤에 두는 폴더 비교 창 — 답하면 그대로 돌아온다.
+    pub conflict_back: Option<Box<crate::remote_ui::CompareState>>,
     /// 편집한 원격 파일의 되올리기 작업이 끝나면 임시 파일을 정리하기 위해 보관한다.
     pub edit_upload: Option<crate::remote_flow::EditAfter>,
     /// 명령 실행이 끝나면 되올리기를 기다리는 편집 정보.
@@ -700,8 +698,7 @@ impl App {
             pending_compare_diff: None,
             compare_copy: None,
             pending_diff_save: None,
-            compare_after_task: None,
-            compare_ui_restore: None,
+            conflict_back: None,
             edit_upload: None,
             edit_after: None,
             #[cfg(test)]
@@ -1652,6 +1649,13 @@ impl App {
         Config::patch(move |c| c.cmd_history = hist);
     }
 
+    /// 덮어쓰기 확인이 끝나면 뒤에 두었던 비교 창으로 돌아간다. (26-12-30)
+    pub fn restore_conflict_back(&mut self) {
+        if let Some(st) = self.conflict_back.take() {
+            self.modal = Modal::Compare(*st);
+        }
+    }
+
     pub fn poll_task(&mut self) {
         // 종료 확인창이 떠 있는 동안에는 작업 소식을 처리하지 않는다 —
         // 충돌·결과 창이 확인창을 덮어쓰지 않게(확인을 취소하면 다음에 처리된다).
@@ -1680,7 +1684,12 @@ impl App {
                     task.total_bytes = total_bytes;
                     task.current = current;
                 }
+                TaskMsg::FileProgress { done, total } => task.file_bytes = (done, total),
                 TaskMsg::Conflict { src, dst, reply } => {
+                    // 비교 창에서 시작한 복사면 그 창을 뒤에 두고 묻는다.
+                    if let Modal::Compare(st) = std::mem::replace(&mut self.modal, Modal::None) {
+                        self.conflict_back = Some(Box::new(st));
+                    }
                     self.modal = Modal::Conflict(ConflictState {
                         src,
                         dst,
@@ -1700,31 +1709,16 @@ impl App {
                         self.restore_tree_after_task(&info);
                         return;
                     }
-                    self.modal = Modal::None;
-                    self.refresh();
-                    // 폴더 비교에서 시작한 항목 복사가 끝났으면 비교를 다시 돌려 결과를 새로
-                    // 보여 준다(펼침·선택 같은 화면 상태는 되살린다).
-                    if let Some(after) = self.compare_after_task.take() {
-                        if let Some(right) = after.right_local {
-                            let summary = std::mem::take(&mut self.status);
-                            self.local_compare_folders(after.local_root, right);
-                            self.status = summary;
-                            if let Modal::Compare(st) = &mut self.modal {
-                                st.apply_ui_state(&after.ui);
-                            }
-                            if !info.is_empty() {
-                                let back = std::mem::replace(&mut self.modal, Modal::None);
-                                self.open_message_over("Task result", &info, back);
-                            }
-                            return;
-                        }
-                        self.compare_ui_restore = Some(after.ui);
+                    self.restore_conflict_back();
+                    if matches!(self.modal, Modal::Compare(_)) {
+                        // 비교 창에서 시작한 작업 — 창을 닫지 않고 그 자리에서 결과를 새로 고친다.
                         self.net_refresh = false;
-                        if self.net.is_some() {
-                            self.begin_compare_folders(after.local_root, after.remote_root);
-                        }
+                        self.refresh();
+                        self.refresh_compare(&info);
                         return;
                     }
+                    self.modal = Modal::None;
+                    self.refresh();
                     // 원격 창으로 주고받은 작업이 끝나면 원격 목록을 다시 읽는다 — 올린 새
                     // 파일·바뀐 크기가 바로 보이게(실패·취소로 일부만 바뀐 경우도 포함).
                     if self.net_refresh {
@@ -3365,6 +3359,7 @@ mod tests {
             done_bytes: 5,
             total_bytes: 10,
             current: String::new(),
+            file_bytes: (0, 0),
         });
 
         // Ctrl-X → 바로 종료하지 않고 진행 중인 작업을 알리는 확인창을 띄운다.

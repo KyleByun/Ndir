@@ -158,6 +158,7 @@ pub fn spawn_upload(auth: UploadAuth, plan: UploadPlan) -> TaskHandle {
         done_bytes: 0,
         total_bytes: 0,
         current: "Connecting…".to_string(),
+        file_bytes: (0, 0),
     }
 }
 
@@ -313,6 +314,7 @@ async fn upload_all(
             stats.uploaded_bytes,
             total_bytes,
             &file.rel,
+            (0, file.size),
             false,
         );
         // 이동 — 올리기 전 원본의 정체성(장치·아이노드). 올리는 동안 목적지가 원본과 같은
@@ -324,6 +326,8 @@ async fn upload_all(
         } else {
             None
         };
+        // 끝까지 옮긴 파일만 100% 로 알린다(건너뜀·실패는 비워 둔다).
+        let mut file_end = (0, 0);
         match upload_file(
             sftp,
             plan,
@@ -340,6 +344,7 @@ async fn upload_all(
         .await
         {
             Ok(FileOutcome::Uploaded) => {
+                file_end = (file.size, file.size);
                 stats.uploaded += 1;
                 // 이동 — 올리기가 확인된 파일만 원본을 지운다(건너뜀·실패·취소는 남긴다).
                 // 정체성이 바뀌었으면 목적지가 원본 자신을 덮어쓴 것이므로 지우지 않는다.
@@ -380,6 +385,7 @@ async fn upload_all(
             stats.uploaded_bytes,
             total_bytes,
             &file.rel,
+            file_end,
             true,
         );
     }
@@ -463,6 +469,7 @@ fn report(
     done_bytes: u64,
     total_bytes: u64,
     current: &str,
+    file: (u64, u64),
     force: bool,
 ) {
     if !force && last.elapsed() < PROGRESS_INTERVAL {
@@ -475,6 +482,10 @@ fn report(
         done_bytes,
         total_bytes,
         current: current.to_string(),
+    });
+    let _ = tx.send(TaskMsg::FileProgress {
+        done: file.0.min(file.1),
+        total: file.1,
     });
 }
 
@@ -863,6 +874,7 @@ async fn write_part(
             done_bytes,
             total_bytes,
             &file.rel,
+            (written, file.size),
             false,
         );
     }
@@ -1046,6 +1058,7 @@ pub fn spawn_upload_selection(
         done_bytes: 0,
         total_bytes: 0,
         current: "Connecting…".to_string(),
+        file_bytes: (0, 0),
     }
 }
 
@@ -1063,6 +1076,8 @@ struct DownloadPlan {
     move_source: bool,
     /// 이동할 때 마지막에 빈 폴더를 정리할 최상위 원본: (원격 원본 경로, 로컬 목적지 경로).
     move_top: Vec<(String, PathBuf)>,
+    /// 로컬에 이미 있어도 묻지 않고 덮어쓴다(비교 창에서 이미 확인받은 복사).
+    overwrite_existing: bool,
 }
 
 /// 원격 선택(파일·폴더)을 로컬 폴더로 내려받는다(워커가 원격 트리를 훑어 계획을 만든다).
@@ -1074,6 +1089,29 @@ pub fn spawn_download(
     names: Option<Vec<String>>,
     local_root: PathBuf,
     move_mode: bool,
+) -> TaskHandle {
+    start_download(auth, remote_root, names, local_root, move_mode, false)
+}
+
+/// 비교 창에서 확인받은 항목들을 내려받는다. `rels` 는 `remote_root` 기준 상대 경로이고
+/// (하위 폴더 안의 파일도 된다) 같은 이름이 있으면 묻지 않고 덮어쓴다. (26-12-30)
+pub fn spawn_download_over(
+    auth: UploadAuth,
+    remote_root: String,
+    rels: Vec<String>,
+    local_root: PathBuf,
+) -> TaskHandle {
+    start_download(auth, remote_root, Some(rels), local_root, false, true)
+}
+
+/// 내려받기 작업을 백그라운드 스레드에서 시작한다. (26-12-30)
+fn start_download(
+    auth: UploadAuth,
+    remote_root: String,
+    names: Option<Vec<String>>,
+    local_root: PathBuf,
+    move_mode: bool,
+    overwrite_existing: bool,
 ) -> TaskHandle {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1087,6 +1125,7 @@ pub fn spawn_download(
             names,
             &local_root,
             move_mode,
+            overwrite_existing,
             tx.clone(),
             worker_cancel,
             &title2,
@@ -1102,6 +1141,7 @@ pub fn spawn_download(
         done_bytes: 0,
         total_bytes: 0,
         current: "Connecting…".to_string(),
+        file_bytes: (0, 0),
     }
 }
 
@@ -1113,6 +1153,7 @@ fn run_download(
     names: Option<Vec<String>>,
     local_root: &Path,
     move_mode: bool,
+    overwrite_existing: bool,
     tx: std::sync::mpsc::Sender<TaskMsg>,
     cancel: Arc<AtomicBool>,
     title: &str,
@@ -1169,6 +1210,10 @@ fn run_download(
             });
         }
     }
+    // 하위 폴더 안의 항목만 골랐으면 그 위 폴더도 만들어야 한다.
+    for name in names.iter().flatten() {
+        dirs.extend(super::compare::parent_dirs(name));
+    }
     dirs.sort();
     dirs.dedup();
     let move_top: Vec<(String, PathBuf)> = if move_mode {
@@ -1192,6 +1237,7 @@ fn run_download(
         missing,
         move_source: move_mode,
         move_top,
+        overwrite_existing,
     };
     let total = plan.files.len() as u64;
     let total_bytes: u64 = plan.files.iter().map(|f| f.size).sum();
@@ -1266,8 +1312,11 @@ async fn download_all(
             stats.uploaded_bytes,
             total_bytes,
             &file.rel,
+            (0, file.size),
             false,
         );
+        // 끝까지 옮긴 파일만 100% 로 알린다(건너뜀·실패는 비워 둔다).
+        let mut file_end = (0, 0);
         match download_file(
             sftp,
             plan,
@@ -1284,6 +1333,7 @@ async fn download_all(
         .await
         {
             Ok(FileOutcome::Uploaded) => {
+                file_end = (file.size, file.size);
                 stats.uploaded += 1;
                 // 이동 — 내려받기가 확인된 파일만 원격 원본을 지운다. 로컬 목적지가 원격
                 // 원본과 같은 실제 파일이면(같은 장비에서 같은 폴더를 양쪽에 연 경우·마운트
@@ -1320,6 +1370,7 @@ async fn download_all(
             stats.uploaded_bytes,
             total_bytes,
             &file.rel,
+            file_end,
             true,
         );
     }
@@ -1448,6 +1499,7 @@ async fn download_file(
     if local_path.exists() {
         let choice = match rules.decide() {
             Some(c) => c,
+            None if plan.overwrite_existing => ConflictChoice::Overwrite,
             None => ask_conflict(tx, PathBuf::from(&remote_path), local_path.clone()).await,
         };
         rules.record(choice);
@@ -1643,6 +1695,7 @@ async fn write_local_part(
             done_bytes,
             total_bytes,
             &file.rel,
+            (written, file.size),
             false,
         );
     }

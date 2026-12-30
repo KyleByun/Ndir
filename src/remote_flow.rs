@@ -15,7 +15,8 @@ use crate::ssh::compare::{self, UploadScope};
 use crate::ssh::connect::{Credentials, Secret, Target, DEFAULT_TIMEOUT_MS};
 use crate::ssh::session::{RemoteEvent, RemoteSession};
 use crate::ssh::transfer::{
-    spawn_compare, spawn_download, spawn_upload, spawn_upload_selection, UploadAuth, UploadPlan,
+    spawn_compare, spawn_download, spawn_download_over, spawn_upload, spawn_upload_selection,
+    UploadAuth, UploadPlan,
 };
 use crate::ssh::{normalize_remote, remote_join, remote_parent};
 
@@ -1174,6 +1175,7 @@ impl App {
             local_root: local_dir.clone(),
             remote_root: remote_dir.clone(),
             title,
+            refresh: None,
         });
         self.compare_job = Some(spawn_compare(auth, local_dir, remote_dir, None));
     }
@@ -1375,12 +1377,7 @@ impl App {
 
     /// Alt-P (네트워크 창 닫힘) — 로컬 폴더 두 개를 비교한다(업로드 없음).
     pub fn local_compare_folders(&mut self, left: PathBuf, right: PathBuf) {
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let (le, lw) = compare::walk_local(&left, &cancel);
-        let (re, rw) = compare::walk_local(&right, &cancel);
-        let mut result = compare::compare_trees(&le, &re);
-        result.warnings.extend(lw);
-        result.warnings.extend(rw);
+        let result = compare_local_trees(&left, &right);
         let title = format!(
             "Compare {} ↔ {}",
             crate::fsutil::short_path(&left),
@@ -1438,6 +1435,14 @@ impl App {
                     pane.busy = pane.pending.is_some() || pane.refresh_path.is_some();
                     pane.status.clear();
                 }
+                if let Some(summary) = ctx.refresh {
+                    // 열려 있는 창의 내용만 바꾼다. 그사이 닫혔으면 다시 열지 않는다.
+                    if let Some(st) = self.open_compare_mut() {
+                        st.replace_result(result);
+                    }
+                    self.status = summary;
+                    return true;
+                }
                 self.status.clear();
                 let mut st = CompareState::new(result, ctx.title);
                 st.choose_scope = true;
@@ -1446,10 +1451,6 @@ impl App {
                     local_root: ctx.local_root,
                     remote_root: ctx.remote_root,
                 });
-                // 원격 복사 뒤 다시 비교한 것이면 그 전 화면 상태(펼침·선택·숨김)를 되살린다.
-                if let Some(ui) = self.compare_ui_restore.take() {
-                    st.apply_ui_state(&ui);
-                }
                 self.modal = Modal::Compare(st);
                 true
             }
@@ -1500,32 +1501,67 @@ impl App {
         self.status = format!("Comparing {local} ↔ {remote}  ({label})…");
     }
 
-    /// 폴더 비교 화면에서 커서 줄을 반대쪽으로 복사한다(`→` = 오른쪽, `←` = 왼쪽).
-    ///
-    /// 바로 복사하지 않고 Yes/No 확인창(`Modal::Confirm`)을 먼저 띄운다 — 폴더 비교에서는
-    /// 그때그때 확인해서 저장한다.
+    /// 화면에 열려 있거나 결과 창 바로 뒤에 있는 폴더 비교 창. (26-12-30)
+    fn open_compare_mut(&mut self) -> Option<&mut CompareState> {
+        if let Modal::Compare(st) = &mut self.modal {
+            return Some(st);
+        }
+        match self.return_modal.as_deref_mut() {
+            Some(Modal::Compare(st)) => Some(st),
+            _ => None,
+        }
+    }
+
+    /// 비교 창에서 시작한 작업이 끝났을 때 창을 닫지 않고 다시 비교한다. 요약은 창 아래 줄에,
+    /// 실패한 항목(`info`)이 있으면 창 위에 보여 준다. (26-12-30)
+    pub fn refresh_compare(&mut self, info: &str) {
+        let Modal::Compare(st) = &self.modal else {
+            return;
+        };
+        let summary = std::mem::take(&mut self.status);
+        if let (Some(left), Some(right)) = (st.left_root.clone(), st.right_local.clone()) {
+            let result = compare_local_trees(&left, &right);
+            if let Modal::Compare(st) = &mut self.modal {
+                st.replace_result(result);
+            }
+            self.status = summary;
+        } else if let Some(upload) = st.upload.clone() {
+            // 비교 창을 닫았을 때 원격 목록에도 새 파일이 보이게 함께 다시 읽는다.
+            if let Some(path) = self.net.as_ref().map(|p| p.path.clone()) {
+                self.remote_list(&path);
+                self.begin_compare_folders(upload.local_root, upload.remote_root);
+            }
+            match self.compare_ctx.as_mut() {
+                Some(ctx) => ctx.refresh = Some(summary),
+                None => self.status = summary,
+            }
+        }
+        if !info.is_empty() {
+            let back = std::mem::replace(&mut self.modal, Modal::None);
+            self.open_message_over("Task result", info, back);
+        }
+    }
+
+    /// 폴더 비교 화면에서 항목을 반대쪽으로 복사한다(`→` = 오른쪽, `←` = 왼쪽). `use_marks` 면
+    /// Space 로 표시한 항목 전부, 표시가 없으면 커서 항목이다.
+    /// 바로 복사하지 않고 Yes/No 확인창(`Modal::Confirm`)을 먼저 띄운다.
     pub fn compare_copy_selected(
         &mut self,
-        st: &crate::remote_ui::CompareState,
+        st: &CompareState,
         dir: CompareCopyDir,
+        use_marks: bool,
     ) -> bool {
-        let visible = st.visible_rows();
-        let Some(v) = visible.get(st.sel) else {
-            return false;
-        };
-        let row = &st.result.rows[v.row];
-        let rel = row.rel.clone();
-        let (has_left, has_right) = (row.local.is_some(), row.remote.is_some());
-        if dir == CompareCopyDir::Right && !has_left {
-            self.status = format!("{rel}: nothing on the left to copy");
+        // 복사 뒤 새로 고치는 중에는 화면의 내용이 옛것이므로 시작하지 않는다.
+        if self.compare_job.is_some() {
             return false;
         }
-        if dir == CompareCopyDir::Left && !has_right {
-            self.status = format!("{rel}: nothing on the right to copy");
+        let to_right = dir == CompareCopyDir::Right;
+        let (items, left_out) = st.copy_items(to_right, use_marks);
+        if items.is_empty() {
+            let side = if to_right { "left" } else { "right" };
+            self.status = format!("Nothing on the {side} to copy");
             return false;
         }
-        let is_dir = row.local.as_ref().is_some_and(|e| e.is_dir)
-            || row.remote.as_ref().is_some_and(|e| e.is_dir);
         let Some(left_root) = st.left_root.clone() else {
             self.status = "Copy is not available in this compare".to_string();
             return false;
@@ -1534,17 +1570,21 @@ impl App {
             self.status = "Copy is not available in this compare".to_string();
             return false;
         }
-        // 원격으로 올릴 때는 이 항목(폴더면 그 아래 전체)만 담은 계획을 지금 뽑아 둔다.
-        let (files, dirs) = if dir == CompareCopyDir::Right && st.right_local.is_none() {
-            upload_plan_for_rel(&st.result, &rel)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        // 원격으로 올릴 때는 고른 항목(폴더면 그 아래 전체)만 담은 계획을 지금 뽑아 둔다.
+        let (mut files, mut dirs) = (Vec::new(), Vec::new());
+        if to_right && st.right_local.is_none() {
+            for (rel, _) in &items {
+                let (f, d) = upload_plan_for_rel(&st.result, rel);
+                files.extend(f);
+                dirs.extend(d);
+            }
+            dirs.sort();
+            dirs.dedup();
+        }
         // 목적지 — `→` 는 오른쪽 폴더, `←` 는 왼쪽 폴더로 간다(확인 문구와 실제 복사 대상이
         // 같은 폴더를 가리켜야 한다).
         let (dest, kind) = match (dir, &st.right_local) {
             (CompareCopyDir::Right, Some(right)) => (right.display().to_string(), "folder"),
-            (CompareCopyDir::Left, Some(_)) => (left_root.display().to_string(), "folder"),
             (CompareCopyDir::Right, None) => (
                 st.upload
                     .as_ref()
@@ -1552,31 +1592,51 @@ impl App {
                     .unwrap_or_default(),
                 "remote folder",
             ),
-            (CompareCopyDir::Left, None) => (left_root.display().to_string(), "folder"),
+            (CompareCopyDir::Left, _) => (left_root.display().to_string(), "folder"),
         };
-        let arrow = if dir == CompareCopyDir::Right {
-            "→"
-        } else {
-            "←"
+        let on_both = |rel: &str| {
+            st.result
+                .rows
+                .iter()
+                .any(|r| r.rel == rel && r.local.is_some() && r.remote.is_some())
         };
-        let message = format!(
-            "Copy {arrow} {} to {dest} ({kind})?{}",
-            if is_dir {
-                format!("{rel}/")
-            } else {
-                rel.clone()
-            },
-            match (is_dir, has_left && has_right) {
-                (true, true) => "\n\nThe whole folder is copied. Existing files are overwritten.",
-                (true, false) => "\n\nThe whole folder is copied.",
-                (false, true) => "\n\nThe existing file is overwritten.",
-                (false, false) => "",
+        let replaces = items.iter().any(|(rel, _)| on_both(rel));
+        let arrow = if to_right { "→" } else { "←" };
+        let mut message = match items.as_slice() {
+            [(rel, is_dir)] => format!(
+                "Copy {arrow} {rel}{} to {dest} ({kind})?{}",
+                if *is_dir { "/" } else { "" },
+                match (is_dir, replaces) {
+                    (true, true) =>
+                        "\n\nThe whole folder is copied. Existing files are overwritten.",
+                    (true, false) => "\n\nThe whole folder is copied.",
+                    (false, true) => "\n\nThe existing file is overwritten.",
+                    (false, false) => "",
+                }
+            ),
+            many => {
+                const MAX_SHOWN: usize = 8;
+                let mut m = format!("Copy {arrow} {} files to {dest} ({kind})?\n", many.len());
+                for (rel, _) in many.iter().take(MAX_SHOWN) {
+                    m.push_str(&format!("\n  {rel}"));
+                }
+                if many.len() > MAX_SHOWN {
+                    m.push_str(&format!("\n  ... and {} more", many.len() - MAX_SHOWN));
+                }
+                if replaces {
+                    m.push_str("\n\nExisting files are overwritten.");
+                }
+                m
             }
-        );
+        };
+        if left_out > 0 {
+            message.push_str(&format!(
+                "\n\n{left_out} selected file(s) are not on this side and are left out."
+            ));
+        }
         self.compare_copy = Some(CompareCopy {
             dir,
-            rel,
-            is_dir,
+            items,
             left_root,
             right_local: st.right_local.clone(),
             upload: st.upload.clone(),
@@ -1592,63 +1652,44 @@ impl App {
         true
     }
 
-    /// 폴더 비교 복사 확인(yes) — 실제로 복사한다(로컬끼리는 바로, 원격은 전송 작업으로).
+    /// 폴더 비교 복사 확인(yes) — 실제로 복사한다. 비교 창은 그대로 두고, 끝나면
+    /// `refresh_compare` 가 그 자리에서 결과를 새로 고친다.
     pub fn start_compare_copy(&mut self, req: CompareCopy) {
-        // 로컬끼리 비교 — 복사 작업이 끝나면 비교를 다시 돌린다(화면 상태는 그대로).
-        if let Some(right) = req.right_local.clone() {
-            let src_root = if req.dir == CompareCopyDir::Right {
-                &req.left_root
-            } else {
-                &right
+        let what = match req.items.as_slice() {
+            [(rel, _)] => rel.clone(),
+            many => format!("{} files", many.len()),
+        };
+        // 로컬끼리 비교.
+        if let Some(right) = &req.right_local {
+            let (src_root, dst_root) = match req.dir {
+                CompareCopyDir::Right => (&req.left_root, right),
+                CompareCopyDir::Left => (right, &req.left_root),
             };
-            let dst_root = if req.dir == CompareCopyDir::Right {
-                &right
-            } else {
-                &req.left_root
-            };
-            let src = join_rel_path(src_root, &req.rel);
-            let dst = join_rel_path(dst_root, &req.rel);
-            // 한쪽은 파일, 다른 쪽은 폴더면 통째로 바뀌므로 복사하지 않는다.
-            if dst.exists() && dst.is_dir() != req.is_dir {
-                self.status = format!("Copy failed: {}: file and folder differ", req.rel);
-                return;
+            let mut pairs = Vec::new();
+            for (rel, is_dir) in &req.items {
+                let dst = join_rel_path(dst_root, rel);
+                // 한쪽은 파일, 다른 쪽은 폴더면 통째로 바뀌므로 복사하지 않는다.
+                if dst.exists() && dst.is_dir() != *is_dir {
+                    self.status = format!("Copy failed: {rel}: file and folder differ");
+                    return;
+                }
+                pairs.push((join_rel_path(src_root, rel), dst));
             }
-            let ui = match &self.modal {
-                Modal::Compare(st) => st.ui_state(),
-                _ => Default::default(),
-            };
-            self.compare_after_task = Some(CompareAfterTask {
-                local_root: req.left_root.clone(),
-                remote_root: String::new(),
-                right_local: Some(right),
-                ui,
-            });
-            self.status = format!("Copying {}", req.rel);
-            self.task = Some(crate::task::spawn_copy_over(src, dst));
+            self.status = format!("Copying {what}");
+            self.task = Some(crate::task::spawn_copy_over(pairs));
             return;
         }
         // 원격 비교 — 올리기(→) 또는 내려받기(←).
-        let Some(upload) = req.upload.clone() else {
+        let Some(upload) = req.upload else {
             return;
         };
         let Some(auth) = self.remote_auth() else {
             return;
         };
-        let ui = match &self.modal {
-            Modal::Compare(st) => st.ui_state(),
-            _ => Default::default(),
-        };
-        self.compare_after_task = Some(CompareAfterTask {
-            local_root: req.left_root.clone(),
-            remote_root: upload.remote_root.clone(),
-            right_local: None,
-            ui,
-        });
-        self.net_refresh = true;
         match req.dir {
             CompareCopyDir::Right => {
                 let plan = UploadPlan {
-                    local_root: req.left_root.clone(),
+                    local_root: req.left_root,
                     remote_root: upload.remote_root.clone(),
                     files: req.files,
                     dirs: req.dirs,
@@ -1658,31 +1699,16 @@ impl App {
                     move_top: Vec::new(),
                     overwrite_existing: true,
                 };
-                self.status = format!("Uploading {} to {}", req.rel, upload.remote_root);
+                self.status = format!("Uploading {what} to {}", upload.remote_root);
                 self.task = Some(spawn_upload(auth, plan));
             }
             CompareCopyDir::Left => {
-                let (parent_rel, name) = match req.rel.rsplit_once('/') {
-                    Some((p, n)) => (p.to_string(), n.to_string()),
-                    None => (String::new(), req.rel.clone()),
-                };
-                let remote_root = if parent_rel.is_empty() {
-                    upload.remote_root.clone()
-                } else {
-                    remote_join(&upload.remote_root, &parent_rel)
-                };
-                let local_root = if parent_rel.is_empty() {
-                    req.left_root.clone()
-                } else {
-                    join_rel_path(&req.left_root, &parent_rel)
-                };
-                self.status = format!("Downloading {} to {}", req.rel, local_root.display());
-                self.task = Some(spawn_download(
+                self.status = format!("Downloading {what} to {}", req.left_root.display());
+                self.task = Some(spawn_download_over(
                     auth,
-                    remote_root,
-                    Some(vec![name]),
-                    local_root,
-                    false,
+                    upload.remote_root,
+                    req.items.into_iter().map(|(rel, _)| rel).collect(),
+                    req.left_root,
                 ));
             }
         }
@@ -1962,7 +1988,8 @@ impl App {
     /// compare 창에서 범위를 골라 업로드를 시작한다(비교할 때의 스냅샷 그대로 올린다).
     pub fn compare_start_upload(&mut self, scope: UploadScope) {
         let (files, dirs, warnings, upload) = match &self.modal {
-            Modal::Compare(st) => {
+            // 새로 고치는 중이면 결과가 바뀔 수 있으므로 시작하지 않는다.
+            Modal::Compare(st) if self.compare_job.is_none() => {
                 let (f, d) = st.result.upload_plan(scope);
                 let warn: Vec<String> = st
                     .result
@@ -1996,7 +2023,6 @@ impl App {
             move_top: Vec::new(),
             overwrite_existing: false,
         };
-        self.modal = Modal::None;
         self.net_refresh = true;
         self.status = format!("Uploading to {}", plan.remote_root);
         self.task = Some(spawn_upload(auth, plan));
@@ -2212,9 +2238,8 @@ pub enum CompareCopyDir {
 /// 폴더 비교에서 확인(yes)을 기다리는 항목 복사 요청.
 pub struct CompareCopy {
     pub dir: CompareCopyDir,
-    /// 비교 기준 상대 경로(파일 또는 폴더).
-    pub rel: String,
-    pub is_dir: bool,
+    /// 복사할 항목들 — (비교 기준 상대 경로, 폴더인지).
+    pub items: Vec<(String, bool)>,
     /// 왼쪽(로컬) 기준 폴더.
     pub left_root: PathBuf,
     /// 오른쪽이 로컬 폴더(로컬끼리 비교)일 때 그 경로.
@@ -2235,15 +2260,6 @@ pub struct DiffSaveFlow {
     /// 사용자가 저장하기로 한 쪽.
     pub save_left: bool,
     pub save_right: bool,
-}
-
-/// 폴더 비교에서 시작한 원격 복사 작업이 끝나면 다시 비교할 폴더와 화면 상태.
-pub struct CompareAfterTask {
-    pub local_root: PathBuf,
-    pub remote_root: String,
-    /// 로컬끼리 비교하던 중이면 오른쪽 폴더(이때 `remote_root` 는 쓰지 않는다).
-    pub right_local: Option<PathBuf>,
-    pub ui: crate::remote_ui::CompareUiState,
 }
 
 /// 폴더 비교에서 Enter 로 연 파일 비교 — 원격 사본을 읽어 오는 동안 보관한다.
@@ -2421,6 +2437,20 @@ fn inside_quotes(windows: bool, before: &str) -> bool {
         }
     }
     open.is_some()
+}
+
+/// 로컬 폴더 두 개를 훑어 비교한 결과. (26-12-30)
+fn compare_local_trees(
+    left: &std::path::Path,
+    right: &std::path::Path,
+) -> crate::ssh::compare::CompareResult {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (le, lw) = compare::walk_local(left, &cancel);
+    let (re, rw) = compare::walk_local(right, &cancel);
+    let mut result = compare::compare_trees(&le, &re);
+    result.warnings.extend(lw);
+    result.warnings.extend(rw);
+    result
 }
 
 /// 한 항목(파일 또는 그 아래 전체)을 올릴 파일·폴더 목록으로 뽑는다(폴더 비교의 `→`).

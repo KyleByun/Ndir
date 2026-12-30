@@ -495,6 +495,12 @@ a folder or file, press `Alt-P`, then pick the one to compare it with.
   `Enter` or `Right` expands a folder.
 - **Copying**: `Right` / `Left`, or a click on the `→` / `←` arrows in the middle, copies the
   item to the other side after a confirmation. `Alt+Right` / `Alt+Left` copies a whole folder.
+- **Several files**: mark them with `Space` and press `Ctrl-C` (or `Right` / `Left`). `Ctrl-C`
+  copies from the focused side to the other one; `Tab` changes the side. Nothing marked means
+  the item under the cursor.
+- **While copying**, the compare stays open and shows which file is being copied
+  (`File 2 of 5`), how much of that file is done and the total. `Esc` cancels. The list is
+  refreshed in place afterwards.
 - **Files**: `Enter` on a file opens a line-by-line diff. `F3` / `F4` jump between the
   differences, `Right` / `Left` copy the current line, and `Esc` asks before saving.
 
@@ -705,8 +711,9 @@ The details:
   asks `Copy → <item> to <dest>?` in a **confirmation box drawn on top of the compare
   window** (the compare stays visible behind it — it is not closed while you answer) and
   is applied right away — local folders are copied directly, a remote folder is uploaded
-  or downloaded, and the compare is re-run afterwards with the fold state, marks and
-  selection kept. One side holds the keyboard focus (the left/local side at first;
+  or downloaded. The compare window **stays open the whole time**: the progress box is drawn
+  over it and the result is refreshed in place with the fold state and selection kept (marks
+  of files that are now the same are cleared). One side holds the keyboard focus (the left/local side at first;
   **`Tab`** moves it to the other side): the focused side's cursor bar is drawn **bright**
   in the current selection colour and its header is white, while the unfocused side's
   cursor bar is drawn in **dark red** and its header grey. The list moves the cursor inside the
@@ -1302,6 +1309,12 @@ JSON 파일(`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, 줄마다 �
   `Enter` 나 `Right` 로 폴더를 펼칩니다.
 - **복사**: `Right` / `Left` 나 가운데 `→` / `←` 화살표 클릭으로, 확인을 거쳐 반대쪽에
   복사합니다. `Alt+Right` / `Alt+Left` 는 폴더를 통째로 복사합니다.
+- **여러 파일**: `Space` 로 표시하고 `Ctrl-C`(또는 `Right` / `Left`)를 누릅니다. `Ctrl-C` 는
+  포커스가 있는 쪽에서 반대쪽으로 복사하며, `Tab` 으로 쪽을 바꿉니다. 표시가 없으면 커서
+  항목을 복사합니다.
+- **복사하는 동안** 비교 창은 그대로 열려 있고, 몇 번째 파일인지(`File 2 of 5`), 그 파일이
+  몇 % 됐는지, 전체는 몇 % 인지 보여 줍니다. `Esc` 로 취소합니다. 끝나면 그 자리에서 목록을
+  새로 고칩니다.
 - **파일**: 파일에서 `Enter` 를 누르면 줄 단위로 비교합니다. `F3` / `F4` 로 다른 곳을 오가고,
   `Right` / `Left` 로 현재 줄을 복사하며, `Esc` 를 누르면 저장할지 묻습니다.
 
@@ -1480,8 +1493,9 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   동작합니다 — 파일 줄에서 `Right`(`→`)는 그 파일을 오른쪽으로, `Left`(`←`)는 왼쪽으로 복사
   (`Alt+Right`/`Alt+Left` 는 폴더 줄과 그 아래 전체도 복사). 복사는 먼저 `Copy → <항목> to
   <대상>?` 확인(예/아니오)을 **폴더 비교 창 위에 뜨는 확인창**으로 묻고(비교창은 그대로 보임)
-  그때 바로 합니다 — 로컬 폴더끼리는 바로 복사하고, 원격은 올리기/내려받기로 전송한 뒤
-  접기·표시·선택을 유지한 채 비교를 다시 돌립니다. 좌우 중 한 쪽이 키보드 포커스를 가지며
+  그때 바로 합니다 — 로컬 폴더끼리는 바로 복사하고, 원격은 올리기/내려받기로 전송합니다.
+  그동안 **비교 창은 닫히지 않습니다** — 진행 창이 그 위에 뜨고, 끝나면 접기·선택을 유지한 채
+  그 자리에서 결과를 새로 고칩니다(이제 같아진 파일의 표시는 지웁니다). 좌우 중 한 쪽이 키보드 포커스를 가지며
   (처음은 왼쪽/로컬, **`Tab`** 으로 반대쪽으로 옮김), 포커스가 있는 쪽은 커서 막대를 **현재
   선택 색으로 밝게** 그리고 머리줄도 흰색, 포커스가 없는 쪽은 커서 막대를 **어두운 빨강**으로
   그리고 머리줄은 회색으로 그립니다.

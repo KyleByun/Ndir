@@ -24,6 +24,11 @@ pub enum TaskMsg {
         total_bytes: u64,
         current: String,
     },
+    /// 지금 옮기는 파일 하나의 진행(바이트). `total` 이 0 이면 알 수 없음이다.
+    FileProgress {
+        done: u64,
+        total: u64,
+    },
     Conflict {
         src: PathBuf,
         dst: PathBuf,
@@ -45,6 +50,8 @@ pub struct TaskHandle {
     pub done_bytes: u64,
     pub total_bytes: u64,
     pub current: String,
+    /// 지금 옮기는 파일의 (옮긴 바이트, 전체 바이트). 전체가 0 이면 알 수 없음이다.
+    pub file_bytes: (u64, u64),
 }
 
 impl TaskHandle {
@@ -168,6 +175,8 @@ struct Worker {
     root: Option<PathBuf>,
     /// 이미 있는 파일은 바꿔치기하지 않고 내용만 써 넣는다(권한·ACL·소유자 유지).
     in_place: bool,
+    /// 지금 복사하는 파일의 크기(진행 표시용, 모르면 0).
+    file_size: u64,
 }
 
 impl Worker {
@@ -189,6 +198,7 @@ impl Worker {
             approved_dst: None,
             root: None,
             in_place: false,
+            file_size: 0,
         }
     }
 
@@ -213,6 +223,10 @@ impl Worker {
             total_bytes: self.total_bytes,
             current: current.display().to_string(),
         });
+        let _ = self.tx.send(TaskMsg::FileProgress {
+            done: self.written_of_current.min(self.file_size),
+            total: self.file_size,
+        });
     }
 
     /// 항목 하나를 끝내고 그 항목의 용량을 진행률에 더한다.
@@ -220,6 +234,7 @@ impl Worker {
         self.done += 1;
         self.done_bytes = self.done_bytes.saturating_add(bytes);
         self.report(current, true);
+        self.file_size = 0;
     }
 
     /// 복사 도중 부분 진행을 알린다(항목 수는 그대로).
@@ -370,6 +385,7 @@ impl Worker {
     fn stream_copy(&mut self, src: &Path, dst: &Path) -> std::io::Result<u64> {
         self.written_of_current = 0;
         let mut input = fs::File::open(src)?;
+        self.file_size = input.metadata().map(|m| m.len()).unwrap_or(0);
         let perms = fs::metadata(src).ok().map(|md| md.permissions());
         self.stream_to(&mut input, src, dst, perms)
     }
@@ -1216,21 +1232,28 @@ pub fn spawn_transfer(sources: Vec<PathBuf>, dest: PathBuf, move_mode: bool) -> 
         done_bytes: 0,
         total_bytes: 0,
         current: "Preparing…".to_string(),
+        file_bytes: (0, 0),
     }
 }
 
 /// 폴더 비교에서 고른 항목 하나를 정해진 자리로 복사한다(확인창에서 덮어쓰기를 승인한 뒤).
-pub fn spawn_copy_over(src: PathBuf, dst: PathBuf) -> TaskHandle {
+pub fn spawn_copy_over(pairs: Vec<(PathBuf, PathBuf)>) -> TaskHandle {
     spawn_worker("Copy", move |w| {
-        w.total = count_items(std::slice::from_ref(&src), &w.cancel);
-        w.total_bytes = total_bytes(std::slice::from_ref(&src), &w.cancel);
+        let sources: Vec<PathBuf> = pairs.iter().map(|(src, _)| src.clone()).collect();
+        w.total = count_items(&sources, &w.cancel);
+        w.total_bytes = total_bytes(&sources, &w.cancel);
         w.overwrite_all = true;
         w.in_place = true;
-        w.root = fsutil::real_path(&src);
-        if src.is_dir() {
-            w.copy_dir(&src, &dst);
-        } else {
-            w.copy_file(&src, &dst);
+        for (src, dst) in &pairs {
+            w.root = fsutil::real_path(src);
+            let go_on = if src.is_dir() {
+                w.copy_dir(src, dst)
+            } else {
+                w.copy_file(src, dst)
+            };
+            if !go_on {
+                break;
+            }
         }
     })
 }
@@ -1343,6 +1366,7 @@ impl Worker {
             } else {
                 None
             };
+            self.file_size = size;
             match self.stream_to(&mut f, &out, &out, perms) {
                 Ok(_) => self.copied += 1,
                 // 취소로 멈춘 것만 조용히 넘긴다. 취소 중에 난 다른 오류는 알린다.
@@ -1373,6 +1397,7 @@ fn spawn_worker(verb: &'static str, work: impl FnOnce(&mut Worker) + Send + 'sta
         done_bytes: 0,
         total_bytes: 0,
         current: "Preparing…".to_string(),
+        file_bytes: (0, 0),
     }
 }
 
@@ -1472,6 +1497,7 @@ pub fn spawn_zip(sources: Vec<PathBuf>, archive: PathBuf) -> TaskHandle {
         done_bytes: 0,
         total_bytes: 0,
         current: String::new(),
+        file_bytes: (0, 0),
     }
 }
 
@@ -1517,6 +1543,7 @@ pub fn spawn_delete(paths: Vec<PathBuf>) -> TaskHandle {
         done_bytes: 0,
         total_bytes: 0,
         current: "Preparing…".to_string(),
+        file_bytes: (0, 0),
     }
 }
 
@@ -1945,6 +1972,7 @@ mod tests {
             }
         });
         let mut w = Worker {
+            file_size: 0,
             tx,
             cancel: Arc::new(AtomicBool::new(false)),
             done: 0,
@@ -2004,6 +2032,7 @@ mod tests {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(true)); // 취소된 상태
         let w = Worker {
+            file_size: 0,
             tx,
             cancel,
             done: 0,
@@ -2044,6 +2073,7 @@ mod tests {
     fn plain_cancel_reports_no_errors() {
         let (tx, rx) = channel();
         let w = Worker {
+            file_size: 0,
             tx,
             cancel: Arc::new(AtomicBool::new(true)),
             done: 0,
@@ -2430,7 +2460,7 @@ mod tests {
             let task = if extract {
                 spawn_extract(zip.clone(), Vec::new(), out.clone())
             } else {
-                spawn_copy_over(src.clone(), target.clone())
+                spawn_copy_over(vec![(src.clone(), target.clone())])
             };
             let outcome = run_task_answering(task, ConflictChoice::Overwrite);
             assert!(outcome.summary.contains("1 item(s)"), "{}", outcome.summary);
@@ -2463,7 +2493,7 @@ mod tests {
                 let _ = acl("setfacl", &["-m", "u:60001:rw"], dst);
             }
             let inode = fs::metadata(&ours).unwrap().ino();
-            run_task_full(spawn_copy_over(src.clone(), ours.clone()));
+            run_task_full(spawn_copy_over(vec![(src.clone(), ours.clone())]));
             fs::copy(&src, &reference).unwrap();
             assert_eq!(fs::read(&ours).unwrap(), b"new");
             let md = fs::metadata(&ours).unwrap();
@@ -2575,7 +2605,7 @@ mod tests {
                         let task = if extract {
                             spawn_extract(zip, Vec::new(), out.clone())
                         } else {
-                            spawn_copy_over(src, target.clone())
+                            spawn_copy_over(vec![(src, target.clone())])
                         };
                         handle.set(Arc::clone(&task.cancel)).unwrap();
                         let outcome = run_task_full(task);
@@ -2622,7 +2652,7 @@ mod tests {
             inject(Step::Restore, &dst, || {
                 Err(std::io::Error::other("disk error"))
             });
-            let task = spawn_copy_over(src, dst.clone());
+            let task = spawn_copy_over(vec![(src, dst.clone())]);
             handle.set(Arc::clone(&task.cancel)).unwrap();
             let outcome = run_task_full(task);
             assert!(outcome.summary.contains("1 failed"), "{}", outcome.summary);
@@ -2683,7 +2713,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
             Ok(())
         });
-        let task = spawn_copy_over(src, dst.clone());
+        let task = spawn_copy_over(vec![(src, dst.clone())]);
         wait_started.recv().unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"new", "쓰는 중이다");
         task.request_cancel();
@@ -2844,5 +2874,6 @@ pub fn spawn_trash(paths: Vec<PathBuf>) -> TaskHandle {
         done_bytes: 0,
         total_bytes: 0,
         current: String::new(),
+        file_bytes: (0, 0),
     }
 }

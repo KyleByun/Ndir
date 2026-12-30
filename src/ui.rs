@@ -310,7 +310,7 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         draw_action_bar(app, frame, rows[4]);
     }
 
-    if let Some(task) = &app.task {
+    if let (Some(task), false) = (&app.task, matches!(app.modal, Modal::Compare(_))) {
         ui_dialogs::draw_progress(frame, app, task);
     }
     if matches!(app.modal, Modal::Input(_)) {
@@ -323,6 +323,10 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
     }
     if !matches!(app.modal, Modal::None) {
         ui_dialogs::draw_modal(app, frame);
+    }
+    // 비교 창은 화면을 거의 덮으므로 진행 창을 그 위에 그린다.
+    if let (Some(task), Modal::Compare(_)) = (&app.task, &app.modal) {
+        ui_dialogs::draw_progress(frame, app, task);
     }
 }
 

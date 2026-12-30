@@ -248,6 +248,10 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             app.modal = Modal::ChooseDir(st);
         }
         Modal::Conflict(st) => {
+            if let Some(mut back) = app.conflict_back.take() {
+                draw_compare(app, frame, area, &mut back);
+                app.conflict_back = Some(back);
+            }
             draw_conflict(app, frame, area, &st);
             app.modal = Modal::Conflict(st);
         }
@@ -334,6 +338,13 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             app.modal = Modal::Help(st);
         }
         Modal::Message(st) => {
+            // 비교 창에서 연 결과·경고 창은 그 비교 창 위에 뜬다.
+            if let Some(mut back) = app.return_modal.take() {
+                if let Modal::Compare(cmp) = back.as_mut() {
+                    draw_compare(app, frame, area, cmp);
+                }
+                app.return_modal = Some(back);
+            }
             draw_message(app, frame, area, &st);
             app.modal = Modal::Message(st);
         }
@@ -2801,6 +2812,8 @@ fn help_lines() -> Vec<String> {
         "  net window closed -> NCD opens: pick a folder (folder: compare it; file: open it)".to_string(),
         "  File pick: one-side tall window (opposite half), name order, first letter jumps, . hidden".to_string(),
         "  File compare: side-by-side diff (line endings/bytes exact; tab=\\t, backslash=\\\\), F3/F4".to_string(),
+        "  Folder compare: Space selects files, Ctrl-C copies them from the focused side (Tab) to the other"
+            .to_string(),
         "  Limited compare: grey ? rows are uncertain, yellow \"comparison limited\" line above the footer".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
         #[cfg(target_os = "macos")]
@@ -3013,9 +3026,12 @@ fn draw_message(app: &mut App, frame: &mut Frame, area: Rect, st: &crate::viewer
     );
 }
 
+/// 작업 진행 창. 용량을 아는 작업은 지금 파일의 진행률과 전체 진행률을 따로 보여 준다.
 pub fn draw_progress(frame: &mut Frame, app: &App, task: &TaskHandle) {
     let area = frame.area();
-    let rect = popup_rect(area, 66.min(area.width), 6.min(area.height));
+    let by_bytes = task.total_bytes > 0;
+    let h = if by_bytes { 7 } else { 6 };
+    let rect = popup_rect(area, 66.min(area.width), h.min(area.height));
     clear_padded(frame, app, rect);
     frame.render_widget(
         frame_block(
@@ -3024,44 +3040,71 @@ pub fn draw_progress(frame: &mut Frame, app: &App, task: &TaskHandle) {
         ),
         rect,
     );
-    let inner = Rect::new(rect.x + 2, rect.y + 1, rect.width.saturating_sub(4), 4);
-    let current = if task.current.is_empty() {
-        "Preparing".to_string()
-    } else {
-        trunc(&task.current, inner.width as usize - 2)
-    };
-    // 진행률은 용량을 알면 바이트 기준(큰 파일 하나가 대부분일 때도 정확하다).
-    let ratio = task.ratio();
-    let bar_w = inner.width.saturating_sub(16) as usize;
-    let filled = (bar_w as f64 * ratio) as usize;
-    let bar = format!(
-        "[{}{}] {:>3.0}%",
-        "█".repeat(filled.min(bar_w)),
-        "·".repeat(bar_w.saturating_sub(filled)),
-        ratio * 100.0
+    let inner = inner_of(rect);
+    let inner = Rect::new(
+        inner.x + 1,
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height,
     );
-    let detail = if task.total_bytes > 0 {
+    let width = inner.width as usize;
+    let bar = |label: &str, ratio: f64| {
+        let bar_w = width.saturating_sub(16 + label.len());
+        let filled = ((bar_w as f64 * ratio) as usize).min(bar_w);
+        // 내림한다 — 끝나기 전에 100% 로 보이지 않게.
         format!(
-            " {} / {}  ({}/{} files)  Esc cancel",
-            crate::fsutil::size_with_unit(task.done_bytes),
-            crate::fsutil::size_with_unit(task.total_bytes),
-            task.done,
-            task.total
+            " {label}[{}{}] {:>3}%",
+            "█".repeat(filled),
+            "·".repeat(bar_w - filled),
+            (ratio * 100.0) as u32
         )
-    } else {
-        format!(" {}/{}  Esc cancel", task.done, task.total)
     };
-    let lines = vec![
-        Line::from(Span::styled(
-            format!(" {current}"),
-            Style::default().fg(Color::White),
-        )),
-        Line::from(Span::styled(
-            format!(" {bar}"),
-            Style::default().fg(color(app.cfg.theme.fkey_key)),
-        )),
-        Line::from(Span::styled(detail, Style::default().fg(Color::Gray))),
-    ];
+    let white = Style::default().fg(Color::White);
+    let accent = Style::default().fg(color(app.cfg.theme.fkey_key));
+    let gray = Style::default().fg(Color::Gray);
+    let current = if task.current.is_empty() {
+        "Preparing"
+    } else {
+        task.current.as_str()
+    };
+    let (file_done, file_total) = task.file_bytes;
+    let mut lines = Vec::new();
+    if by_bytes {
+        // 끝난 파일을 100% 로 보여 주는 동안에는 그 파일의 번호를 그대로 둔다.
+        let finished = file_total > 0 && file_done >= file_total;
+        let number = (task.done + u64::from(!finished)).clamp(1, task.total.max(1));
+        let head = format!(" File {number} of {}: ", task.total);
+        let name = trunc(current, width.saturating_sub(head.len()));
+        let file_ratio = if file_total > 0 {
+            file_done as f64 / file_total as f64
+        } else {
+            0.0
+        };
+        lines.push(Line::from(Span::styled(format!("{head}{name}"), white)));
+        lines.push(Line::from(Span::styled(bar("File  ", file_ratio), accent)));
+        lines.push(Line::from(Span::styled(
+            bar("Total ", task.ratio()),
+            accent,
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {} / {}  ({}/{} files done)  Esc cancel",
+                crate::fsutil::size_with_unit(task.done_bytes),
+                crate::fsutil::size_with_unit(task.total_bytes),
+                task.done,
+                task.total
+            ),
+            gray,
+        )));
+    } else {
+        let name = trunc(current, width.saturating_sub(2));
+        lines.push(Line::from(Span::styled(format!(" {name}"), white)));
+        lines.push(Line::from(Span::styled(bar("", task.ratio()), accent)));
+        lines.push(Line::from(Span::styled(
+            format!(" {}/{}  Esc cancel", task.done, task.total),
+            gray,
+        )));
+    }
     frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
 }
 
@@ -5190,8 +5233,19 @@ fn draw_compare(
             Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
         );
     }
+    // 상태줄은 이 창에 가려지므로 작업 결과·안내가 있으면 키 설명 대신 여기에 보여 준다.
+    let note = if app.status.is_empty() {
+        "Space select  Ctrl-C copy  Tab side  →/← copy  Alt+→/← folder  . hidden  Enter compare  Esc close"
+    } else {
+        app.status.as_str()
+    };
+    let marks = if st.marked.is_empty() {
+        String::new()
+    } else {
+        format!("   {} selected", st.marked.len())
+    };
     let foot = format!(
-        " {} changed, {} same, {} remote only   row {}/{}   Tab focus side  Space select  →/← copy  Alt+→/← folder  . hidden  Enter compare  Esc close ",
+        " {} changed, {} same, {} remote only   row {}/{}{marks}   {note} ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,
@@ -6988,6 +7042,68 @@ mod c26_ui_tests {
         assert_eq!(pos(&app), (0, 0), "Home → 처음");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// 복사하는 동안 비교 창 위에 몇 번째 파일인지와 그 파일의 진행률이 보인다.
+    #[test]
+    fn copy_progress_is_drawn_over_the_folder_compare() {
+        let base = std::env::temp_dir().join(format!("ndir_cmpprog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (left, right) = (base.join("left"), base.join("right"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("aaa.txt"), b"x").unwrap();
+        let mut app = App::new(Config::default(), Some(left.clone()));
+        app.local_compare_folders(left, right);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.task = Some(crate::task::TaskHandle {
+            title: "Upload".to_string(),
+            rx,
+            cancel: Default::default(),
+            done: 1,
+            total: 3,
+            done_bytes: 1470,
+            total_bytes: 3000,
+            current: "sub/big.bin".to_string(),
+            file_bytes: (470, 1000),
+        });
+        for (w, h) in [(120, 30), (50, 12)] {
+            let text = draw_to_rows(&mut app, w, h).join("\n");
+            for want in [
+                "Upload in progress",
+                "File 2 of 3: sub/big.bin",
+                " 47%",
+                " 49%",
+            ] {
+                assert!(text.contains(want), "{w}x{h} {want}:\n{text}");
+            }
+        }
+        let text = draw_to_rows(&mut app, 120, 30).join("\n");
+        assert!(
+            text.contains("aaa.txt"),
+            "비교 창이 뒤에 그대로 있다:\n{text}"
+        );
+        // 끝난 파일을 보여 주는 동안 번호가 다음 파일로 넘어가지 않는다.
+        let task = app.task.as_mut().unwrap();
+        (task.done, task.file_bytes) = (2, (1000, 1000));
+        let text = draw_to_rows(&mut app, 120, 30).join("\n");
+        assert!(
+            text.contains("File 2 of 3") && text.contains("100%"),
+            "{text}"
+        );
+        // 실패한 항목을 알리는 창이 떠도 비교 창은 뒤에 보인다.
+        app.task = None;
+        app.refresh_compare("bad.txt: permission denied");
+        let text = draw_to_rows(&mut app, 120, 30).join("\n");
+        for want in [
+            "Task result",
+            "bad.txt: permission denied",
+            "[ Comp",
+            "+ aaa",
+        ] {
+            assert!(text.contains(want), "{want}:\n{text}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 폴더 비교 복사 확인창은 비교 화면 **위에** 뜬다 — 비교창이 닫히고 빈 화면 위에 뜨지
     /// 않는다. 같은 파일도 스페이스로 표시하면 가운데 화살표가 떠서 복사할 수 있다.
     #[test]
@@ -7441,8 +7557,10 @@ mod c26_ui_tests {
             crossterm::event::KeyCode::Tab,
             crossterm::event::KeyModifiers::NONE,
         ));
-        if let Modal::Compare(st) = &app.modal {
-            assert!(st.ui_state().focus_right, "ui_state 에 포커스 포함");
+        app.refresh_compare("");
+        match &app.modal {
+            Modal::Compare(st) => assert!(st.focus_right, "다시 비교해도 포커스 유지"),
+            _ => panic!("비교 창이 그대로 있어야 한다"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

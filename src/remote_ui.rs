@@ -1882,27 +1882,68 @@ impl CompareState {
         self.adjust_top();
     }
 
-    /// 화면 상태(숨김·펼침·선택·스크롤) — 다시 비교한 뒤 되살리려고 보관한다.
-    pub fn ui_state(&self) -> CompareUiState {
-        CompareUiState {
-            hidden: self.hidden,
-            expanded: self.expanded.clone(),
-            sel: self.sel,
-            top: self.top,
-            marked: self.marked.clone(),
-            focus_right: self.focus_right,
+    /// 새 비교 결과로 바꾼다. 커서는 같은 항목에 두고, 이제 같아진 항목의 표시는 지운다.
+    /// (26-12-30)
+    pub fn replace_result(&mut self, result: CompareResult) {
+        let current = self
+            .visible_rows()
+            .get(self.sel)
+            .map(|v| self.result.rows[v.row].rel.clone());
+        self.result = result;
+        let different: HashSet<&str> = self
+            .result
+            .rows
+            .iter()
+            .filter(|r| r.state.is_different())
+            .map(|r| r.rel.as_str())
+            .collect();
+        self.marked.retain(|rel| different.contains(rel.as_str()));
+        let pos = current.and_then(|rel| {
+            self.visible_rows()
+                .iter()
+                .position(|v| self.result.rows[v.row].rel == rel)
+        });
+        if let Some(pos) = pos {
+            self.sel = pos;
         }
+        self.clamp_compare_sel();
     }
 
-    /// 보관해 둔 화면 상태를 되살린다(새 비교 결과에 같은 펼침·선택을 적용).
-    pub fn apply_ui_state(&mut self, ui: &CompareUiState) {
-        self.hidden = ui.hidden;
-        self.expanded = ui.expanded.clone();
-        self.sel = ui.sel;
-        self.top = ui.top;
-        self.marked = ui.marked.clone();
-        self.focus_right = ui.focus_right;
-        self.clamp_compare_sel();
+    /// 복사할 항목(상대 경로, 폴더인지)과 그쪽에 없어 빠진 표시 수. `use_marks` 이고 표시가
+    /// 있으면 표시한 항목 전부, 아니면 커서 항목이다. 감춘 항목은 넣지 않는다. (26-12-30)
+    pub fn copy_items(&self, from_left: bool, use_marks: bool) -> (Vec<(String, bool)>, usize) {
+        let rows: Vec<&crate::ssh::compare::CompareRow> = if use_marks && !self.marked.is_empty() {
+            self.result
+                .rows
+                .iter()
+                .filter(|r| self.marked.contains(&r.rel))
+                .filter(|r| self.hidden || !rel_is_hidden(&r.rel))
+                .collect()
+        } else {
+            self.visible_rows()
+                .get(self.sel)
+                .map(|v| &self.result.rows[v.row])
+                .into_iter()
+                .collect()
+        };
+        let total = rows.len();
+        let items: Vec<(String, bool)> = rows
+            .into_iter()
+            .filter(|r| {
+                if from_left {
+                    r.local.is_some()
+                } else {
+                    r.remote.is_some()
+                }
+            })
+            .map(|r| {
+                let is_dir = r.local.as_ref().is_some_and(|e| e.is_dir)
+                    || r.remote.as_ref().is_some_and(|e| e.is_dir);
+                (r.rel.clone(), is_dir)
+            })
+            .collect();
+        let left_out = total - items.len();
+        (items, left_out)
     }
 
     /// 그 폴더 아래에 실제로 다른 항목(한쪽만·크기·종류)이 있는지 — 폴더를 밝게 칠할지,
@@ -1914,17 +1955,6 @@ impl CompareState {
             .iter()
             .any(|r| r.rel.starts_with(&prefix) && r.state.is_different())
     }
-}
-
-/// 폴더 비교 화면 상태 중 다시 그릴 때도 유지할 부분.
-#[derive(Clone, Debug, Default)]
-pub struct CompareUiState {
-    pub hidden: bool,
-    pub expanded: HashSet<String>,
-    pub sel: usize,
-    pub top: usize,
-    pub marked: HashSet<String>,
-    pub focus_right: bool,
 }
 
 /// 폴더 비교 화면에 보이는 한 줄 — 폴더를 접고 펼친 결과.
@@ -1978,6 +2008,8 @@ pub struct CompareCtx {
     pub local_root: std::path::PathBuf,
     pub remote_root: String,
     pub title: String,
+    /// 이미 열린 비교 창을 새로 고치는 중이면 끝난 뒤 보여 줄 작업 결과.
+    pub refresh: Option<String>,
 }
 
 /// 연결에 쓰는 서버 정보(비밀번호 포함 — 메모리에만 둔다).

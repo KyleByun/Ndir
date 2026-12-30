@@ -1534,6 +1534,7 @@ fn starting_a_copy_cancels_the_running_compare() {
         local_root: dir.join("A"),
         remote_root: "/data/dest".to_string(),
         title: "Compare".to_string(),
+        refresh: None,
     });
 
     // 비교 중 로컬 선택을 B 로 바꾸고 Ctrl-C.
@@ -1698,6 +1699,7 @@ fn new_file_compare_cancels_a_running_folder_compare() {
         local_root: dir.clone(),
         remote_root: "/data".to_string(),
         title: "Compare folder".to_string(),
+        refresh: None,
     });
 
     // 원격 창에서 a.txt 를 고르고 Alt-P → 로컬에서 a.txt 를 고르고 Enter.
@@ -1797,6 +1799,7 @@ fn ctrl_p_pick_cancels_the_running_compare_immediately() {
         local_root: dir.clone(),
         remote_root: "/data".to_string(),
         title: "Compare folder".to_string(),
+        refresh: None,
     });
     if let Some(p) = app.net.as_mut() {
         p.busy = true;
@@ -4198,6 +4201,7 @@ fn closing_the_net_window_cancels_the_remote_transfer_and_clears_pending_work() 
         done_bytes: 0,
         total_bytes: 10,
         current: String::new(),
+        file_bytes: (0, 0),
     });
     app.pending_diff = Some(PendingDiff {
         local_name: "a.txt".to_string(),
@@ -5453,6 +5457,7 @@ fn compare_status_shows_file_progress() {
         local_root: dir.clone(),
         remote_root: "/data".to_string(),
         title: "Compare".to_string(),
+        refresh: None,
     });
     assert!(!app.poll_compare());
     assert!(
@@ -5709,4 +5714,199 @@ fn remote_edit_does_not_run_commands_in_the_file_name() {
     );
     drop(app);
     std::fs::remove_dir_all(&local).ok();
+}
+
+/// 두 폴더를 만들고 원격 폴더 비교 창을 연다. (로컬 폴더, 원격 폴더)
+fn open_remote_compare(app: &mut App, local: &Path, remote: &Path) {
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(app, |a| a.net.is_some(), "network window");
+    wait_for(app, net_ready, "root listing");
+    app.begin_compare_folders(local.to_path_buf(), remote.to_string_lossy().to_string());
+    wait_for(app, |a| matches!(a.modal, Modal::Compare(_)), "compare");
+}
+
+/// 작업과 새로 고침이 끝날 때까지 돌리며 **매번** 비교 창이 열려 있는지 본다.
+/// 덮어쓰기를 물으면 Enter 로 답한다. 본 파일 진행 값들과 물은 횟수를 돌려준다.
+fn wait_inside_compare(app: &mut App) -> (Vec<(u64, u64)>, usize) {
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let (mut seen, mut asked) = (Vec::new(), 0);
+    while app.task.is_some() || app.compare_job.is_some() {
+        assert!(Instant::now() < deadline, "timeout: {}", app.status);
+        app.poll_remote();
+        app.poll_compare();
+        app.poll_task();
+        if let Some(task) = &app.task {
+            seen.push(task.file_bytes);
+        }
+        if matches!(app.modal, Modal::Conflict(_)) {
+            assert!(app.conflict_back.is_some(), "비교 창을 뒤에 둔다");
+            asked += 1;
+            press(
+                app,
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            );
+        }
+        assert!(
+            matches!(app.modal, Modal::Compare(_)),
+            "비교 창 밖으로 나왔다: {}",
+            modal_name(&app.modal)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (seen, asked)
+}
+
+/// 지금 열려 있는 폴더 비교 창.
+fn compare_state(app: &mut App) -> &mut crate::remote_ui::CompareState {
+    match &mut app.modal {
+        Modal::Compare(st) => st,
+        other => panic!("비교 창이어야 한다: {}", modal_name(other)),
+    }
+}
+
+/// 비교 창에서 표시한 파일만 Ctrl-C 로 올리고 내려받으며, 그동안 비교 창이 닫히지 않는다.
+#[test]
+fn ctrl_c_copies_the_marked_files_without_leaving_the_remote_compare() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_cmpctrlc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(local.join("sub")).unwrap();
+    let remote = sshd.remote_dir("ctrlc");
+    let big = vec![7u8; 40_000_000];
+    std::fs::write(local.join("sub/big.bin"), &big).unwrap();
+    std::fs::write(local.join("one.txt"), b"local one").unwrap();
+    std::fs::write(local.join("other.txt"), b"not selected").unwrap();
+    std::fs::write(remote.join("one.txt"), b"old").unwrap();
+    std::fs::create_dir_all(remote.join("deep/er")).unwrap();
+    std::fs::write(remote.join("deep/er/r.txt"), b"remote file").unwrap();
+    let mut app = setup(&sshd, &local);
+    open_remote_compare(&mut app, &local, &remote);
+
+    // 올리기: 표시한 두 개만. 원격에만 있는 표시는 빠진다고 알린다.
+    for rel in ["one.txt", "sub/big.bin", "deep/er/r.txt"] {
+        compare_state(&mut app).marked.insert(rel.to_string());
+    }
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    match &app.modal {
+        Modal::Confirm(st) => {
+            for want in [
+                "2 files",
+                "one.txt",
+                "sub/big.bin",
+                "overwritten",
+                "1 selected",
+            ] {
+                assert!(st.message.contains(want), "{want}: {}", st.message);
+            }
+        }
+        other => panic!("확인창이어야 한다: {}", modal_name(other)),
+    }
+    assert_eq!(std::fs::read(remote.join("one.txt")).unwrap(), b"old");
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(app.task.is_some(), "{}", app.status);
+    let (seen, asked) = wait_inside_compare(&mut app);
+    assert_eq!(asked, 0, "확인받은 덮어쓰기는 다시 묻지 않는다");
+    assert!(
+        seen.iter()
+            .any(|(done, total)| *total == big.len() as u64 && *done > 0),
+        "파일별 진행을 알린다: {seen:?}"
+    );
+    assert_eq!(std::fs::read(remote.join("one.txt")).unwrap(), b"local one");
+    assert_eq!(std::fs::read(remote.join("sub/big.bin")).unwrap(), big);
+    assert!(!remote.join("other.txt").exists(), "고르지 않은 파일");
+    assert!(app.status.contains("2 uploaded"), "{}", app.status);
+    let st = compare_state(&mut app);
+    let left: Vec<&String> = st.marked.iter().collect();
+    assert_eq!(left, ["deep/er/r.txt"], "복사된 표시만 지운다");
+
+    // 내려받기: 오른쪽에 포커스. 로컬에 없는 하위 폴더와 이미 있는 파일도 된다.
+    std::fs::write(remote.join("one.txt"), b"newer remote").unwrap();
+    st.focus_right = true;
+    st.marked.insert("one.txt".to_string());
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    let (_, asked) = wait_inside_compare(&mut app);
+    assert_eq!(asked, 0);
+    assert_eq!(
+        std::fs::read(local.join("deep/er/r.txt")).unwrap(),
+        b"remote file",
+        "{}",
+        app.status
+    );
+    assert_eq!(
+        std::fs::read(local.join("one.txt")).unwrap(),
+        b"newer remote"
+    );
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// `c`(변경분 올리기)로 덮어쓰기를 물어도, 새로 고치는 중에 닫아도 비교 창이 제멋대로 바뀌지 않는다.
+#[test]
+fn upload_changed_asks_over_the_compare_and_esc_stops_the_refresh() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_cmpchg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    let remote = sshd.remote_dir("changed");
+    std::fs::write(local.join("a.txt"), b"longer local").unwrap();
+    std::fs::write(remote.join("a.txt"), b"old").unwrap();
+    let mut app = setup(&sshd, &local);
+    open_remote_compare(&mut app, &local, &remote);
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+    let (_, asked) = wait_inside_compare(&mut app);
+    assert_eq!(asked, 1);
+    assert_eq!(
+        std::fs::read(remote.join("a.txt")).unwrap(),
+        b"longer local"
+    );
+    assert_eq!(compare_state(&mut app).result.changed, 0, "새로 고쳤다");
+
+    std::fs::write(local.join("a.txt"), b"changed again").unwrap();
+    app.refresh_compare("");
+    assert!(app.compare_job.is_some());
+    // 새로 고치는 중에는 복사를 시작하지 않고, Esc 로 닫으면 결과가 와도 다시 열리지 않는다.
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::NONE);
+    assert!(app.task.is_none() && matches!(app.modal, Modal::Compare(_)));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.compare_job.is_none());
+    for _ in 0..40 {
+        app.poll_remote();
+        app.poll_compare();
+        assert!(matches!(app.modal, Modal::None));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// 비교 창에서 올리는 중에 Esc 를 누르면 전송만 취소되고 비교 창은 그대로다.
+#[test]
+fn esc_cancels_a_copy_but_keeps_the_remote_compare_open() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_cmpesc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(local.join("a.txt"), b"longer local").unwrap();
+    let remote = sshd.remote_dir("esc");
+    std::fs::write(remote.join("a.txt"), b"old").unwrap();
+    let mut app = setup(&sshd, &local);
+    open_remote_compare(&mut app, &local, &remote);
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    wait_inside_compare(&mut app);
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    assert_eq!(std::fs::read(remote.join("a.txt")).unwrap(), b"old");
+    let _ = std::fs::remove_dir_all(&local);
 }
