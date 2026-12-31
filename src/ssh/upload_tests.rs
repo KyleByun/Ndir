@@ -704,9 +704,13 @@ fn compare_reports_local_and_remote_differences() {
 
     let job = spawn_compare(
         auth(&sshd),
-        local.path().to_path_buf(),
-        remote.to_string_lossy().to_string(),
-        None,
+        super::transfer::CompareRequest {
+            local_root: local.path().to_path_buf(),
+            remote_root: remote.to_string_lossy().to_string(),
+            names: None,
+            opts: Default::default(),
+            index_root: super::content::index_root(),
+        },
     );
     let result = job
         .rx
@@ -751,9 +755,13 @@ fn compare_reports_unreadable_remote_folders() {
 
     let job = spawn_compare(
         auth(&sshd),
-        local.path().to_path_buf(),
-        remote.to_string_lossy().to_string(),
-        None,
+        super::transfer::CompareRequest {
+            local_root: local.path().to_path_buf(),
+            remote_root: remote.to_string_lossy().to_string(),
+            names: None,
+            opts: Default::default(),
+            index_root: super::content::index_root(),
+        },
     );
     let result = job
         .rx
@@ -796,9 +804,13 @@ fn compare_keeps_base_folder_errors_for_a_selected_name() {
 
     let job = spawn_compare(
         auth(&sshd),
-        local.path().to_path_buf(),
-        remote.to_string_lossy().to_string(),
-        Some(vec!["a.txt".to_string()]),
+        super::transfer::CompareRequest {
+            local_root: local.path().to_path_buf(),
+            remote_root: remote.to_string_lossy().to_string(),
+            names: Some(vec!["a.txt".to_string()]),
+            opts: Default::default(),
+            index_root: super::content::index_root(),
+        },
     );
     let result = job
         .rx

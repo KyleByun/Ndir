@@ -188,6 +188,7 @@ fn walk_remote_names_collects_only_the_selected_items() {
             &session,
             &root,
             &["a.txt".to_string()],
+            &super::compare::CompareOptions::default(),
             &cancel,
             &mut |_: u64| {},
         ))
@@ -203,6 +204,7 @@ fn walk_remote_names_collects_only_the_selected_items() {
             &session,
             &root,
             &["sub".to_string()],
+            &super::compare::CompareOptions::default(),
             &cancel,
             &mut |_: u64| {},
         ))
@@ -221,6 +223,7 @@ fn walk_remote_names_collects_only_the_selected_items() {
             &session,
             &root,
             &["gone.txt".to_string()],
+            &super::compare::CompareOptions::default(),
             &cancel,
             &mut |_: u64| {},
         ))

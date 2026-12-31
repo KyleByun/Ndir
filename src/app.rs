@@ -478,6 +478,10 @@ pub enum Modal {
     ServerPick(crate::remote_ui::ServerPickState),
     /// 비밀번호 인증 입력.
     ServerAuth(crate::remote_ui::ServerAuthState),
+    /// 서버와 폴더를 비교하기 전에 무엇을 빼고 어떻게 비교할지 묻는 창.
+    CompareAsk(crate::remote_ui::CompareAsk),
+    /// 로컬 폴더끼리 비교하는 동안의 진행 창(Esc 취소).
+    Comparing,
     /// 로컬/원격 compare 결과(네트워크 창 흐름이면 c/a 선택).
     Compare(crate::remote_ui::CompareState),
     /// 서버 창 Shift-D — 서버 드라이브/볼륨 목록.

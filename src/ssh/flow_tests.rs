@@ -219,7 +219,7 @@ fn wait_task(app: &mut App) {
                 crossterm::event::KeyModifiers::NONE,
             );
         }
-        if app.task.is_none() {
+        if app.task.is_none() && app.compare_job.is_none() {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -491,6 +491,7 @@ fn compare_w_opens_the_full_warning_list_without_uploading() {
     st.left_root = Some(dir.clone());
     st.upload = Some(crate::remote_ui::CompareUpload {
         names: None,
+        opts: Default::default(),
         local_root: dir.clone(),
         remote_root: "/dest".to_string(),
     });
@@ -1451,6 +1452,16 @@ fn ctrl_p_compares_two_folders_after_picking_the_other_side() {
         crossterm::event::KeyModifiers::NONE,
     );
     assert!(app.compare_pick.is_none());
+    // 옵션 창에서 *.txt 빼기를 끄고 시작한다.
+    match &mut app.modal {
+        Modal::CompareAsk(st) => st.opts.skip_txt_files = false,
+        other => panic!("옵션 창이어야 한다: {}", modal_name(other)),
+    }
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    );
     wait_for(
         &mut app,
         |a| matches!(a.modal, Modal::Compare(_)),
@@ -1532,6 +1543,8 @@ fn starting_a_copy_cancels_the_running_compare() {
         progress: Default::default(),
     });
     app.compare_ctx = Some(crate::remote_ui::CompareCtx {
+        opts: Default::default(),
+        right_local: None,
         names: None,
         local_root: dir.join("A"),
         remote_root: "/data/dest".to_string(),
@@ -1699,6 +1712,8 @@ fn new_file_compare_cancels_a_running_folder_compare() {
     });
     app.compare_ctx = Some(CompareCtx {
         names: None,
+        opts: Default::default(),
+        right_local: None,
         local_root: dir.clone(),
         remote_root: "/data".to_string(),
         title: "Compare folder".to_string(),
@@ -1800,6 +1815,8 @@ fn ctrl_p_pick_cancels_the_running_compare_immediately() {
     });
     app.compare_ctx = Some(CompareCtx {
         names: None,
+        opts: Default::default(),
+        right_local: None,
         local_root: dir.clone(),
         remote_root: "/data".to_string(),
         title: "Compare folder".to_string(),
@@ -3780,6 +3797,11 @@ fn alt_p_without_the_network_window_compares_local_files_and_folders() {
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::NONE,
     );
+    wait_for(
+        &mut app,
+        |a| matches!(a.modal, Modal::Compare(_)),
+        "compare",
+    );
     match &app.modal {
         Modal::Compare(st) => {
             assert!(!st.choose_scope, "로컬끼리 비교는 업로드 선택이 없다");
@@ -4840,7 +4862,7 @@ fn folder_compare_toggles_hidden_folds_folders_and_views_a_file() {
     servers::save(&[]).unwrap();
     let mut app = App::new(Config::load(), Some(left.clone()));
     app.refresh();
-    app.local_compare_folders(left.clone(), right.clone());
+    app.local_compare_now(left.clone(), right.clone());
 
     let visible = |app: &App| -> Vec<String> {
         match &app.modal {
@@ -4965,7 +4987,7 @@ fn folder_compare_arrow_copies_a_file_both_directions_after_confirm() {
     servers::save(&[]).unwrap();
     let mut app = App::new(Config::load(), Some(left.clone()));
     app.refresh();
-    app.local_compare_folders(left.clone(), right.clone());
+    app.local_compare_now(left.clone(), right.clone());
 
     let visible = |app: &App| -> Vec<(String, crate::ssh::compare::CompareState)> {
         match &app.modal {
@@ -5120,7 +5142,7 @@ fn file_compare_copies_lines_and_asks_to_save_on_esc() {
     servers::save(&[]).unwrap();
     let mut app = App::new(Config::load(), Some(left.clone()));
     app.refresh();
-    app.local_compare_folders(left.clone(), right.clone());
+    app.local_compare_now(left.clone(), right.clone());
     // 파일 줄(a.txt)에서 Enter → 파일 비교(저장 대상이 붙어 있다).
     press(
         &mut app,
@@ -5214,7 +5236,7 @@ fn file_compare_asks_both_sides_in_order_when_both_changed() {
     servers::save(&[]).unwrap();
     let mut app = App::new(Config::load(), Some(left.clone()));
     app.refresh();
-    app.local_compare_folders(left.clone(), right.clone());
+    app.local_compare_now(left.clone(), right.clone());
     press(
         &mut app,
         crossterm::event::KeyCode::Enter,
@@ -5355,7 +5377,7 @@ fn right_click_on_save_confirm_answers_no_and_keeps_the_edited_diff_flow() {
     servers::save(&[]).unwrap();
     let mut app = App::new(Config::load(), Some(left.clone()));
     app.refresh();
-    app.local_compare_folders(left.clone(), right.clone());
+    app.local_compare_now(left.clone(), right.clone());
     press(
         &mut app,
         crossterm::event::KeyCode::Enter,
@@ -5449,6 +5471,7 @@ fn compare_status_shows_file_progress() {
         phase: "Scanning remote",
         done: 12,
         total: 40,
+        bytes: (0, 0),
         started: None,
     }));
     let (_tx, rx) = std::sync::mpsc::channel();
@@ -5459,6 +5482,8 @@ fn compare_status_shows_file_progress() {
     });
     app.compare_ctx = Some(crate::remote_ui::CompareCtx {
         names: None,
+        opts: Default::default(),
+        right_local: None,
         local_root: dir.clone(),
         remote_root: "/data".to_string(),
         title: "Compare".to_string(),
@@ -5622,7 +5647,7 @@ fn folder_compare_copy_through_a_link_keeps_the_source() {
     std::os::unix::fs::symlink(left.join("sub"), right.join("sub")).unwrap();
 
     let mut app = App::new(Config::load(), Some(left.clone()));
-    app.local_compare_folders(left.clone(), right.clone());
+    app.local_compare_now(left.clone(), right.clone());
     press(
         &mut app,
         crossterm::event::KeyCode::Right,
@@ -5755,8 +5780,12 @@ fn wait_inside_compare(app: &mut App) -> (Vec<(u64, u64)>, usize) {
         }
         assert!(
             matches!(app.modal, Modal::Compare(_)),
-            "비교 창 밖으로 나왔다: {}",
-            modal_name(&app.modal)
+            "비교 창 밖으로 나왔다: {} {:?}",
+            modal_name(&app.modal),
+            match &app.modal {
+                Modal::Message(st) => st.lines.clone(),
+                _ => Vec::new(),
+            }
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -5942,6 +5971,18 @@ fn alt_p_compares_only_the_items_marked_on_either_side() {
     wait_for(&mut app, |a| a.net.is_some(), "network window");
     wait_for(&mut app, net_ready, "root listing");
     let alt_p = |app: &mut App| press(app, KeyCode::Char('p'), KeyModifiers::ALT);
+    // 옵션 창에서 *.txt 빼기를 끄고 시작한다.
+    let start = |app: &mut App| {
+        for code in [
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Char(' '),
+            KeyCode::Enter,
+        ] {
+            press(app, code, KeyModifiers::NONE);
+        }
+    };
     let rels = |app: &mut App| -> Vec<String> {
         let rows = &compare_state(app).result.rows;
         rows.iter().map(|r| r.rel.clone()).collect()
@@ -5967,6 +6008,7 @@ fn alt_p_compares_only_the_items_marked_on_either_side() {
         assert!(!app.all.iter().any(|e| e.name == ".conf"));
         alt_p(&mut app);
         assert!(app.compare_pick.is_none());
+        start(&mut app);
         wait_for(
             &mut app,
             |a| matches!(a.modal, Modal::Compare(_)),
@@ -5989,6 +6031,7 @@ fn alt_p_compares_only_the_items_marked_on_either_side() {
     app.marked.insert(local.join("skip.txt"));
     alt_p(&mut app);
     assert!(app.compare_pick.is_none(), "짝을 묻지 않는다");
+    start(&mut app);
     wait_for(
         &mut app,
         |a| matches!(a.modal, Modal::Compare(_)),
@@ -6005,6 +6048,7 @@ fn alt_p_compares_only_the_items_marked_on_either_side() {
         app.net_focus = net_focus;
         alt_p(&mut app);
         assert!(app.compare_pick.is_none(), "짝을 묻지 않는다");
+        start(&mut app);
         wait_for(
             &mut app,
             |a| matches!(a.modal, Modal::Compare(_)),
@@ -6035,6 +6079,7 @@ fn alt_p_compares_only_the_items_marked_on_either_side() {
     pane.marked.clear();
     pane.marked.insert(".conf".to_string());
     alt_p(&mut app);
+    start(&mut app);
     wait_for(
         &mut app,
         |a| matches!(a.modal, Modal::Compare(_)),
@@ -6321,5 +6366,293 @@ fn copying_or_moving_a_folder_link_never_touches_its_target() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 서버와 폴더를 비교하기 전에 옵션을 묻고, 고른 대로 빼고 비교한다. 폴더를 통째로 복사해도
+/// 비교에서 뺀(화면에 없던) 파일은 어느 쪽으로도 건드리지 않는다.
+#[test]
+fn the_remote_compare_asks_what_to_skip_and_copies_only_that() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_cmpask_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    let remote = sshd.dir.clone();
+    let skipped = [
+        "d/log/x.bin",
+        "d/a.LOG",
+        "d/n.txt",
+        "d/in/Logs/y.bin",
+        "d/tmp/z.bin",
+        "d/in/temp/z.bin",
+    ];
+    for (root, text) in [(&local, "local side"), (&remote, "remote")] {
+        for dir in ["d/log", "d/in/Logs", "d/tmp", "d/in/temp"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for name in skipped.iter().chain(&["d/logs.md", "d/in/c.rs", "top.txt"]) {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+    }
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    app.net_focus = false;
+    app.marked.insert(local.join("d"));
+    app.marked.insert(local.join("top.txt"));
+    let key = |app: &mut App, code| press(app, code, KeyModifiers::NONE);
+
+    // Esc 는 비교를 시작하지 않는다.
+    press(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
+    match &app.modal {
+        Modal::CompareAsk(st) => {
+            assert_eq!(
+                st.items().map(|(_, on)| on),
+                [true, true, true, true, false]
+            );
+        }
+        other => panic!("옵션 창이어야 한다: {}", modal_name(other)),
+    }
+    key(&mut app, KeyCode::Esc);
+    assert!(matches!(app.modal, Modal::None) && app.compare_job.is_none());
+
+    // 처음 값 그대로 — log·logs·tmp·temp 폴더, *.log, *.txt 가 빠진다. 직접 표시한 파일은 빼지 않는다.
+    press(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
+    key(&mut app, KeyCode::Enter);
+    wait_for(&mut app, |a| matches!(a.modal, Modal::Compare(_)), "result");
+    let rels = |app: &mut App| -> Vec<String> {
+        let rows = &compare_state(app).result.rows;
+        rows.iter().map(|r| r.rel.clone()).collect()
+    };
+    let kept = ["d", "d/in", "d/in/c.rs", "d/logs.md", "top.txt"];
+    assert_eq!(rels(&mut app), kept);
+
+    // 폴더 d 를 내려받고 다시 올린다.
+    let read = |root: &Path, rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+    for (arrow, from) in [(KeyCode::Left, "remote"), (KeyCode::Right, "again!")] {
+        std::fs::write(local.join("d/in/c.rs"), "again!").unwrap();
+        press(&mut app, arrow, KeyModifiers::ALT);
+        match &app.modal {
+            Modal::Confirm(st) => assert!(
+                st.message.contains("Not copied")
+                    && st
+                        .message
+                        .contains("log/, logs/, tmp/, temp/, *.log, *.txt"),
+                "{}",
+                st.message
+            ),
+            other => panic!("확인창이어야 한다: {}", modal_name(other)),
+        }
+        key(&mut app, KeyCode::Enter);
+        wait_inside_compare(&mut app);
+        assert_eq!(read(&local, "d/in/c.rs"), from, "{}", app.status);
+        assert_eq!(read(&remote, "d/in/c.rs"), from, "{}", app.status);
+        for name in skipped {
+            assert_eq!(read(&local, name), "local side", "{name}");
+            assert_eq!(read(&remote, name), "remote", "{name}");
+        }
+        assert_eq!(rels(&mut app), kept, "새로 고쳐도 같은 범위");
+    }
+    key(&mut app, KeyCode::Esc);
+
+    // 옵션을 끄면 모두 비교한다.
+    press(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
+    for _ in 0..4 {
+        key(&mut app, KeyCode::Char(' '));
+        key(&mut app, KeyCode::Down);
+    }
+    key(&mut app, KeyCode::Enter);
+    wait_for(&mut app, |a| matches!(a.modal, Modal::Compare(_)), "result");
+    for name in skipped {
+        assert!(rels(&mut app).contains(&name.to_string()), "{name}");
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// 내용 비교 — 크기·시각이 같아도 내용이 다르면 다르고, CR·시각만 다르면 같다. 두 번째부터는
+/// 크기·시각이 그대로인 서버 파일을 다시 읽지 않는다.
+#[test]
+fn contents_compare_reads_an_unchanged_remote_file_only_once() {
+    use crate::ssh::compare::{CompareOptions, CompareState as CS};
+    use std::time::SystemTime;
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_cmpcont_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(local.join("sub")).unwrap();
+    let remote = sshd.remote_dir("cont");
+    std::fs::create_dir_all(remote.join("sub")).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(1000);
+    let write = |path: &Path, bytes: &[u8], time: SystemTime| {
+        std::fs::write(path, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    let later = old + Duration::from_secs(100);
+    let big = vec![3u8; 3_000_000];
+    for (name, l, r, r_time) in [
+        ("cr.md", &b"a\r\nb\r\n"[..], &b"a\nb\n"[..], old),
+        ("sub/edit.md", b"abcd", b"abXd", old),
+        ("time.md", b"same", b"same", later),
+        ("bin", b"\0\r\n", b"\0\n", old),
+        ("big.bin", &big, &big, old),
+        ("grown.md", b"abcd", b"ab", old),
+    ] {
+        write(&local.join(name), l, old);
+        write(&remote.join(name), r, r_time);
+    }
+    let mut app = setup(&sshd, &local);
+    app.open_net_window();
+    app.server_pick_accept();
+    wait_for(&mut app, |a| a.net.is_some(), "network window");
+    wait_for(&mut app, net_ready, "root listing");
+    let compare = |app: &mut App, contents: bool| -> Vec<(String, CS)> {
+        let opts = CompareOptions {
+            contents,
+            ..CompareOptions::default()
+        };
+        let remote_dir = remote.to_string_lossy().to_string();
+        app.modal = Modal::None;
+        app.begin_compare_names(local.clone(), remote_dir, None, opts);
+        wait_for(app, |a| matches!(a.modal, Modal::Compare(_)), "result");
+        let st = compare_state(app);
+        assert!(st.result.warnings.is_empty(), "{:?}", st.result.warnings);
+        let rows = st.result.rows.iter().filter(|r| r.rel != "sub");
+        rows.map(|r| (r.rel.clone(), r.state)).collect()
+    };
+    let states = |list: &[(&str, CS)]| -> Vec<(String, CS)> {
+        list.iter().map(|(n, s)| (n.to_string(), *s)).collect()
+    };
+    let by_size = compare(&mut app, false);
+    assert!(by_size.contains(&("sub/edit.md".to_string(), CS::Same)));
+    let mut want = states(&[
+        ("big.bin", CS::Same),
+        ("bin", CS::Differs),
+        ("cr.md", CS::Same),
+        ("grown.md", CS::Differs),
+        ("sub/edit.md", CS::Differs),
+        ("time.md", CS::Same),
+    ]);
+    assert_eq!(compare(&mut app, true), want);
+    assert_eq!(compare_state(&mut app).result.same, 4, "sub 폴더 포함");
+
+    // 비교한 두 폴더에는 아무것도 만들지 않고, 인덱스는 설정 폴더 안에만 둔다.
+    assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 6);
+    assert_eq!(std::fs::read_dir(&local).unwrap().count(), 6);
+    assert!(crate::ssh::content::index_root().is_dir());
+
+    // 크기·시각을 그대로 두고 내용만 바꾸면 예전 해시를 쓴다 — 다시 읽지 않았다는 뜻이다.
+    write(&remote.join("time.md"), b"SAME", later);
+    assert_eq!(compare(&mut app, true), want);
+    // 시각이 바뀌면 그 파일은 다시 읽는다.
+    write(
+        &remote.join("time.md"),
+        b"SAME",
+        later + Duration::from_secs(1),
+    );
+    want[5].1 = CS::Differs;
+    assert_eq!(compare(&mut app, true), want);
+    // 로컬 파일은 시각을 되돌려 놓아도 바뀐 것을 안다.
+    #[cfg(unix)]
+    {
+        write(&local.join("time.md"), b"SAME", old);
+        want[5].1 = CS::Same;
+        assert_eq!(compare(&mut app, true), want);
+    }
+    // 크기·시각이 같고 내용만 다른 파일을 복사한 뒤에도 옛 해시를 쓰지 않는다(두 방향).
+    for (key, text) in [
+        (crossterm::event::KeyCode::Right, &b"abcd"[..]),
+        (crossterm::event::KeyCode::Left, &b"wxyz"[..]),
+    ] {
+        if text == b"wxyz" {
+            write(
+                &remote.join("sub/edit.md"),
+                text,
+                old - Duration::from_secs(5),
+            );
+            write(
+                &local.join("sub/edit.md"),
+                b"1234",
+                old - Duration::from_secs(5),
+            );
+            let rows = compare(&mut app, true);
+            assert!(rows.contains(&("sub/edit.md".to_string(), CS::Differs)));
+        }
+        let st = compare_state(&mut app);
+        st.expanded.insert("sub".to_string());
+        let rows = st.visible_rows();
+        let at =
+            |v: &crate::remote_ui::CompareVisibleRow| st.result.rows[v.row].rel == "sub/edit.md";
+        st.sel = rows.iter().position(at).unwrap();
+        press(&mut app, key, crossterm::event::KeyModifiers::NONE);
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        wait_inside_compare(&mut app);
+        for root in [&local, &remote] {
+            assert_eq!(std::fs::read(root.join("sub/edit.md")).unwrap(), text);
+        }
+        let rows = &compare_state(&mut app).result.rows;
+        let row = rows.iter().find(|r| r.rel == "sub/edit.md").unwrap();
+        assert_eq!(row.state, CS::Same, "복사한 뒤에는 같다");
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// 로컬 폴더 비교는 내용까지 보고, 못 읽은 파일은 같다고 하지 않으며, Esc 로 취소된다.
+#[test]
+fn local_folder_compare_reads_contents_and_can_be_cancelled() {
+    use crate::ssh::compare::CompareState as CS;
+    let base = std::env::temp_dir().join(format!("ndir_cmplocal_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (left, right) = (base.join("l"), base.join("r"));
+    for dir in [&left, &right] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("same.txt"), b"x").unwrap();
+        // 이름 붙은 파이프는 열면 멈춘다 — 읽지 않고 넘어가야 한다.
+        #[cfg(unix)]
+        assert!(std::process::Command::new("mkfifo")
+            .arg(dir.join("pipe"))
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(left.join("edit.log"), b"one\r\n").unwrap();
+    std::fs::write(right.join("edit.log"), b"two\r\n").unwrap();
+    std::fs::write(left.join("cr.txt"), b"a\r\nb").unwrap();
+    std::fs::write(right.join("cr.txt"), b"a\nb").unwrap();
+    let mut app = App::new(Config::load(), Some(left.clone()));
+    app.local_compare_now(left.clone(), right.clone());
+    let st = compare_state(&mut app);
+    let state = |name: &str| st.result.rows.iter().find(|r| r.rel == name).unwrap().state;
+    assert_eq!(state("same.txt"), CS::Same);
+    assert_eq!(state("cr.txt"), CS::Same);
+    assert_eq!(state("edit.log"), CS::Differs, "로컬끼리는 빼지 않는다");
+    #[cfg(unix)]
+    {
+        assert_eq!(state("pipe"), CS::Differs);
+        assert_eq!(st.result.warnings.len(), 1, "{:?}", st.result.warnings);
+    }
+
+    app.modal = Modal::None;
+    app.local_compare_folders(left.clone(), right.clone());
+    assert!(matches!(app.modal, Modal::Comparing));
+    let cancel = app.compare_job.as_ref().unwrap().cancel.clone();
+    press(
+        &mut app,
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    );
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(app.compare_job.is_none() && matches!(app.modal, Modal::None));
     let _ = std::fs::remove_dir_all(&base);
 }

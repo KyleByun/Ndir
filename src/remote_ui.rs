@@ -898,6 +898,7 @@ mod tests {
 
 use unicode_width::UnicodeWidthStr;
 
+use crate::ssh::compare::CompareOptions;
 use crate::ssh::compare::CompareResult;
 use crate::ssh::sftp::RemoteEntry;
 
@@ -1994,6 +1995,42 @@ pub fn rel_is_hidden(rel: &str) -> bool {
     rel.split('/').any(|s| s.starts_with('.'))
 }
 
+/// 서버와의 폴더 비교를 시작하기 전에 옵션을 묻는 창의 상태. (26-12-31)
+#[derive(Clone, Debug)]
+pub struct CompareAsk {
+    pub local_root: std::path::PathBuf,
+    pub remote_root: String,
+    pub names: Option<Vec<String>>,
+    pub opts: CompareOptions,
+    /// 커서가 있는 줄(0~4).
+    pub sel: usize,
+}
+
+impl CompareAsk {
+    /// 각 줄의 이름과 켜져 있는지. (26-12-31)
+    pub fn items(&self) -> [(&'static str, bool); 5] {
+        [
+            ("Skip log folders: log, logs", self.opts.skip_log_dirs),
+            ("Skip temp folders: tmp, temp", self.opts.skip_temp_dirs),
+            ("Skip *.log files", self.opts.skip_log_files),
+            ("Skip *.txt files", self.opts.skip_txt_files),
+            ("Compare file contents", self.opts.contents),
+        ]
+    }
+
+    /// 커서 줄을 켜거나 끈다. (26-12-31)
+    pub fn toggle(&mut self) {
+        let flag = match self.sel {
+            0 => &mut self.opts.skip_log_dirs,
+            1 => &mut self.opts.skip_temp_dirs,
+            2 => &mut self.opts.skip_log_files,
+            3 => &mut self.opts.skip_txt_files,
+            _ => &mut self.opts.contents,
+        };
+        *flag = !*flag;
+    }
+}
+
 /// 비교 결과에서 업로드를 시작할 때 쓰는 고정 원본·목적지.
 #[derive(Clone, Debug)]
 pub struct CompareUpload {
@@ -2001,6 +2038,8 @@ pub struct CompareUpload {
     pub remote_root: String,
     /// 골라서 비교한 이름들(None = 폴더 전체) — 새로 고칠 때도 같은 범위로 비교한다.
     pub names: Option<Vec<String>>,
+    /// 비교할 때 고른 옵션 — 새로 고침과 폴더 복사도 같은 범위로 한다.
+    pub opts: CompareOptions,
 }
 
 /// Alt-P — 반대쪽 창에서 짝을 고르는 중인 상태.
@@ -2030,6 +2069,9 @@ pub struct CompareCtx {
     pub remote_root: String,
     /// 골라서 비교하는 이름들(None = 폴더 전체).
     pub names: Option<Vec<String>>,
+    pub opts: CompareOptions,
+    /// 로컬 폴더끼리의 비교면 오른쪽 폴더.
+    pub right_local: Option<std::path::PathBuf>,
     pub title: String,
     /// 이미 열린 비교 창을 새로 고치는 중이면 끝난 뒤 보여 줄 작업 결과.
     pub refresh: Option<String>,

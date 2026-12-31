@@ -293,6 +293,14 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
             draw_server_auth(app, frame, area, &st);
             app.modal = Modal::ServerAuth(st);
         }
+        Modal::CompareAsk(st) => {
+            draw_compare_ask(app, frame, area, &st);
+            app.modal = Modal::CompareAsk(st);
+        }
+        Modal::Comparing => {
+            draw_comparing(app, frame, area);
+            app.modal = Modal::Comparing;
+        }
         Modal::Compare(mut st) => {
             draw_compare(app, frame, area, &mut st);
             app.modal = Modal::Compare(st);
@@ -1540,6 +1548,82 @@ fn draw_compare_progress(
             .fg(Color::White)
             .add_modifier(Modifier::BOLD),
     );
+}
+
+/// 서버와 폴더를 비교하기 전에 묻는 옵션 창. (26-12-31)
+fn draw_compare_ask(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui::CompareAsk) {
+    let rect = popup_rect(area, 66.min(area.width), 12.min(area.height));
+    clear_padded(frame, app, rect);
+    let keys = [("Enter", "compare"), ("Space", "on/off"), ("Esc", "cancel")];
+    frame.render_widget(
+        frame_block(app, &popup_title("Compare options", &keys)),
+        rect,
+    );
+    let inner = Rect::new(
+        rect.x + 2,
+        rect.y + 1,
+        rect.width.saturating_sub(4),
+        rect.height.saturating_sub(2),
+    );
+    let width = inner.width as usize;
+    let dim = Style::default().fg(Color::Gray);
+    let mut lines = vec![Line::from("")];
+    for (i, (label, on)) in st.items().into_iter().enumerate() {
+        let text = format!(" [{}] {label}", if on { "x" } else { " " });
+        let style = if i == st.sel {
+            sel_style(app)
+        } else {
+            popup_style(app)
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{:<width$}", trunc(&text, width)),
+            style,
+        )));
+    }
+    lines.push(Line::from(""));
+    // 내용 비교는 서버 파일을 내려받으므로 처음에는 오래 걸린다고 알린다.
+    let notes = if st.opts.contents {
+        [
+            "Contents: server files are downloaded and read (slow at first).",
+            "Files unchanged since the last compare are not read again.",
+        ]
+    } else {
+        ["Files are compared by size and modified time.", ""]
+    };
+    for note in notes {
+        lines.push(Line::from(Span::styled(trunc(note, width), dim)));
+    }
+    frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
+}
+
+/// 로컬 폴더끼리 비교하는 동안의 진행 창. (26-12-31)
+fn draw_comparing(app: &App, frame: &mut Frame, area: Rect) {
+    let rect = popup_rect(area, 76.min(area.width), 6.min(area.height));
+    clear_padded(frame, app, rect);
+    frame.render_widget(
+        frame_block(app, &popup_title("Compare", &[("Esc", "cancel")])),
+        rect,
+    );
+    let (Some(ctx), Some(job)) = (app.compare_ctx.as_ref(), app.compare_job.as_ref()) else {
+        return;
+    };
+    let width = rect.width.saturating_sub(4);
+    let names = vec![
+        Line::from(trunc(
+            &crate::fsutil::short_path(&ctx.local_root),
+            width as usize,
+        )),
+        Line::from(trunc(&format!("↔ {}", ctx.remote_root), width as usize)),
+    ];
+    if rect.height < 6 || width == 0 {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(names).style(popup_style(app)),
+        Rect::new(rect.x + 2, rect.y + 1, width, 2),
+    );
+    let progress = job.progress.lock().map(|p| p.clone()).unwrap_or_default();
+    draw_compare_progress(app, frame, rect.x + 2, rect.y + 4, width, &progress);
 }
 
 fn draw_drives(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::DrivesState) {
@@ -2927,6 +3011,9 @@ fn help_lines() -> Vec<String> {
         "  Folder compare focus: Tab moves the keyboard focus between sides — focused cursor bar is bright, the other dark red"
             .to_string(),
         "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
+        "  Two local folders are compared by contents (CR line ends ignored); Esc cancels".to_string(),
+        "  Server folder compare asks first: skip log/logs and tmp/temp folders, *.log, *.txt; compare contents (Space on/off, Enter start)"
+            .to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
         String::new(),
         "[Folder picker (copy / move / extract)]".to_string(),
@@ -4813,7 +4900,7 @@ fn folder_compare_color(
         CS::LocalNewer => newer(true),
         CS::RemoteNewer => newer(false),
         CS::TypeDiffers => Color::LightMagenta,
-        CS::SizeDiffers => {
+        CS::Differs => {
             let lt = row.local.as_ref().and_then(|e| e.mtime);
             let rt = row.remote.as_ref().and_then(|e| e.mtime);
             match (lt, rt) {
@@ -4859,7 +4946,7 @@ fn compare_side_mark(state: crate::ssh::compare::CompareState, side: CompareSide
                 "R"
             }
         }
-        CS::SizeDiffers => "≠",
+        CS::Differs => "≠",
         CS::TypeDiffers => "!",
     }
 }
@@ -5252,8 +5339,16 @@ fn draw_compare(
     } else {
         format!("   {} selected", st.marked.len())
     };
+    // 무엇을 빼고 비교했는지 늘 보여 준다 — 빠진 파일까지 같다고 오해하지 않게.
+    let skipped = st.upload.as_ref().map(|u| u.opts.skipped_label());
+    let scope = match skipped {
+        Some(s) if !s.is_empty() => format!("   without {s}"),
+        _ => String::new(),
+    };
+    let by_contents = st.upload.as_ref().is_none_or(|u| u.opts.contents);
+    let how = if by_contents { "contents" } else { "size/time" };
     let foot = format!(
-        " {} changed, {} same, {} remote only   row {}/{}{marks}   {note} ",
+        " {} changed, {} same, {} remote only   by {how}{scope}   row {}/{}{marks}   {note} ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,
@@ -6432,7 +6527,7 @@ mod c26_ui_tests {
         result.changed += 1;
         result.rows.push(CompareRow {
             rel: "size_diff.txt".to_string(),
-            state: CS::SizeDiffers,
+            state: CS::Differs,
             local: Some(entry("size_diff.txt", 10, 100)),
             remote: Some(entry("size_diff.txt", 20, 300)),
         });
@@ -6704,7 +6799,7 @@ mod c26_ui_tests {
                 },
                 CompareRow {
                     rel: "updated/b.txt".to_string(),
-                    state: CS::SizeDiffers,
+                    state: CS::Differs,
                     local: Some(dent("updated/b.txt", false, 8, 200)),
                     remote: Some(dent("updated/b.txt", false, 4, 100)),
                 },
@@ -6801,6 +6896,60 @@ mod c26_ui_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// 서버 비교 옵션 창과 로컬 비교 진행 창 — 좁은 화면에서도 옵션이 모두 보인다.
+    #[test]
+    fn compare_options_and_progress_windows_are_drawn() {
+        use crate::ssh::compare::CompareOptions;
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        app.modal = Modal::CompareAsk(crate::remote_ui::CompareAsk {
+            local_root: "/a".into(),
+            remote_root: "/b".to_string(),
+            names: None,
+            opts: CompareOptions::preset(),
+            sel: 4,
+        });
+        for (w, h) in [(120, 30), (60, 16)] {
+            let text = draw_to_rows(&mut app, w, h).join("\n");
+            for want in [
+                "[x] Skip log folders: log, logs",
+                "[x] Skip temp folders: tmp, temp",
+                "[x] Skip *.log files",
+                "[x] Skip *.txt files",
+                "[ ] Compare file contents",
+                "size and modified time",
+            ] {
+                assert!(text.contains(want), "{w}x{h} {want}:\n{text}");
+            }
+        }
+        if let Modal::CompareAsk(st) = &mut app.modal {
+            st.toggle();
+        }
+        let text = draw_to_rows(&mut app, 120, 30).join("\n");
+        assert!(text.contains("[x] Compare file contents"), "{text}");
+        assert!(text.contains("downloaded and read"), "{text}");
+
+        app.local_compare_folders("/nonexistent/one".into(), "/nonexistent/two".into());
+        let job = app.compare_job.as_ref().unwrap();
+        while let Err(std::sync::mpsc::TryRecvError::Empty) = job.rx.try_recv() {
+            std::thread::yield_now();
+        }
+        {
+            let mut p = job.progress.lock().unwrap();
+            p.phase = "Comparing contents";
+            (p.done, p.total, p.bytes) = (3, 9, (50, 100));
+        }
+        let text = draw_to_rows(&mut app, 120, 30).join("\n");
+        for want in [
+            "/nonexistent/one",
+            "/nonexistent/two",
+            "3/9 files",
+            "Esc: cancel",
+            "█",
+        ] {
+            assert!(text.contains(want), "{want}:\n{text}");
+        }
+    }
+
     /// 로컬 폴더끼리 비교하면 머리줄에 `LOCAL`/`REMOTE` 대신 두 폴더의 전체 경로를 보여 준다.
     #[test]
     fn local_folder_compare_header_shows_full_paths() {
@@ -6813,7 +6962,7 @@ mod c26_ui_tests {
         std::fs::write(right.join("b.txt"), b"y").unwrap();
         let mut app = App::new(Config::default(), Some(left.clone()));
         app.refresh();
-        app.local_compare_folders(left.clone(), right.clone());
+        app.local_compare_now(left.clone(), right.clone());
         let rows = draw_to_rows(&mut app, 160, 30);
         let header = rows
             .iter()
@@ -7061,7 +7210,7 @@ mod c26_ui_tests {
         std::fs::create_dir_all(&right).unwrap();
         std::fs::write(left.join("aaa.txt"), b"x").unwrap();
         let mut app = App::new(Config::default(), Some(left.clone()));
-        app.local_compare_folders(left, right);
+        app.local_compare_now(left, right);
         let (_tx, rx) = std::sync::mpsc::channel();
         app.task = Some(crate::task::TaskHandle {
             title: "Upload".to_string(),
@@ -7129,7 +7278,7 @@ mod c26_ui_tests {
         std::fs::write(right.join("diff.txt"), b"b\n").unwrap();
         let mut app = App::new(Config::default(), Some(left.clone()));
         app.refresh();
-        app.local_compare_folders(left.clone(), right.clone());
+        app.local_compare_now(left.clone(), right.clone());
         let key =
             |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
         // 보이는 순서: diff.txt(0), same.txt(1).
@@ -7206,7 +7355,7 @@ mod c26_ui_tests {
         std::fs::write(right.join("b.txt"), b"right\n").unwrap();
         let mut app = App::new(Config::default(), Some(left.clone()));
         app.refresh();
-        app.local_compare_folders(left.clone(), right.clone());
+        app.local_compare_now(left.clone(), right.clone());
         let _rows = draw_to_rows(&mut app, 120, 30);
         // a.txt(0) 의 `→` 화살표 칸을 찾아 클릭한다.
         let hit = app
@@ -7272,7 +7421,7 @@ mod c26_ui_tests {
         std::fs::write(right.join("a.txt"), b"one\nTWO\n").unwrap();
         let mut app = App::new(Config::default(), Some(left.clone()));
         app.refresh();
-        app.local_compare_folders(left.clone(), right.clone());
+        app.local_compare_now(left.clone(), right.clone());
         let key =
             |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
         // a.txt 에서 Enter → 파일 비교.
@@ -7320,6 +7469,7 @@ mod c26_ui_tests {
             phase: "Scanning remote",
             done: 120,
             total: 350,
+            bytes: (0, 0),
             started: None,
         }));
         let (_tx, rx) = std::sync::mpsc::channel();

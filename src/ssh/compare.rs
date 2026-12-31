@@ -19,12 +19,15 @@ pub const MTIME_TOLERANCE_SECS: u64 = 2;
 /// 폴더 비교(로컬 ↔ 원격)의 진행 상황 — 원격이 느릴 때 진행 바(몇 개 중 몇 개)를 보여 준다.
 #[derive(Clone, Debug, Default)]
 pub struct CompareProgress {
-    /// 지금 단계: "Scanning local", "Connecting", "Scanning remote", "Comparing".
+    /// 지금 단계: "Scanning local", "Connecting", "Scanning remote", "Comparing",
+    /// 내용 비교면 "Comparing contents", "Reading local", "Reading remote".
     pub phase: &'static str,
     /// 지금까지 확인한 원격 파일 수.
     pub done: u64,
     /// 전체 파일 수 추정(로컬 파일 수 기준). 0 이면 아직 모름 — 진행 바가 흐른다.
     pub total: u64,
+    /// 내용 비교에서 읽은 바이트와 읽을 바이트.
+    pub bytes: (u64, u64),
     /// 진행 바가 흐르는(전체를 모를 때) 애니메이션 기준 시각.
     pub started: Option<std::time::Instant>,
 }
@@ -33,14 +36,34 @@ impl CompareProgress {
     /// 진행률(0.0~1.0). 전체를 모르거나 추정치(로컬 파일 수)를 넘어선 뒤에는 None —
     /// 원격 전체를 확정할 수 없으니 100% 로 단정하지 않고 불확정 표시(흐르는 막대)를 쓴다.
     pub fn ratio(&self) -> Option<f64> {
+        if self.reads_contents() {
+            let (done, total) = match self.bytes {
+                (_, 0) => (self.done, self.total),
+                bytes => bytes,
+            };
+            return (total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0));
+        }
         if self.total == 0 || self.done >= self.total {
             return None;
         }
         Some((self.done as f64 / self.total as f64).clamp(0.0, 1.0))
     }
 
+    /// 파일 내용을 읽는 단계인지 — 이때는 전체 파일 수가 추정이 아니라 확정이다. (26-12-31)
+    fn reads_contents(&self) -> bool {
+        self.phase.starts_with("Reading") || self.phase == "Comparing contents"
+    }
+
     /// 화면에 보여 줄 파일 수 문구. `total` 은 로컬 파일 수 기준 추정치임을 명시한다.
     pub fn count_label(&self) -> String {
+        if self.reads_contents() {
+            let side = match self.phase {
+                "Reading local" => "local ",
+                "Reading remote" => "remote ",
+                _ => "",
+            };
+            return format!("{side}{}/{} files", self.done, self.total);
+        }
         if self.phase == "Comparing" || self.total == 0 {
             format!("{} files", self.done)
         } else if self.done < self.total {
@@ -59,7 +82,8 @@ pub enum CompareState {
     RemoteOnly,
     LocalNewer,
     RemoteNewer,
-    SizeDiffers,
+    /// 크기가 다르거나, 내용까지 비교했을 때 내용이 다르다.
+    Differs,
     TypeDiffers,
 }
 
@@ -73,7 +97,7 @@ impl CompareState {
             self,
             CompareState::LocalOnly
                 | CompareState::RemoteOnly
-                | CompareState::SizeDiffers
+                | CompareState::Differs
                 | CompareState::TypeDiffers
         )
     }
@@ -84,9 +108,75 @@ impl CompareState {
             self,
             CompareState::LocalOnly
                 | CompareState::LocalNewer
-                | CompareState::SizeDiffers
+                | CompareState::Differs
                 | CompareState::TypeDiffers
         )
+    }
+}
+
+/// 폴더 비교에서 뺄 것과 비교 방법. 기본값은 아무것도 빼지 않고 크기·시각만 본다. (26-12-31)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompareOptions {
+    /// 이름이 `log`·`logs` 인 폴더를 통째로 뺀다.
+    pub skip_log_dirs: bool,
+    /// 이름이 `tmp`·`temp` 인 폴더를 통째로 뺀다.
+    pub skip_temp_dirs: bool,
+    /// `*.log` 파일을 뺀다.
+    pub skip_log_files: bool,
+    /// `*.txt` 파일을 뺀다.
+    pub skip_txt_files: bool,
+    /// 크기·시각 대신 파일 내용을 비교한다.
+    pub contents: bool,
+}
+
+impl CompareOptions {
+    /// 서버와 비교하기 전에 묻는 창의 처음 값. (26-12-31)
+    pub fn preset() -> CompareOptions {
+        CompareOptions {
+            skip_log_dirs: true,
+            skip_temp_dirs: true,
+            skip_log_files: true,
+            skip_txt_files: true,
+            contents: false,
+        }
+    }
+
+    /// 이 이름의 항목을 비교에서 빼는지(대소문자 무시). (26-12-31)
+    pub fn skips(&self, name: &str, is_dir: bool) -> bool {
+        if is_dir {
+            let is = |names: [&str; 2]| names.iter().any(|n| name.eq_ignore_ascii_case(n));
+            return (self.skip_log_dirs && is(["log", "logs"]))
+                || (self.skip_temp_dirs && is(["tmp", "temp"]));
+        }
+        let ext = name.rsplit_once('.').map(|(_, ext)| ext);
+        ext.is_some_and(|ext| {
+            (self.skip_log_files && ext.eq_ignore_ascii_case("log"))
+                || (self.skip_txt_files && ext.eq_ignore_ascii_case("txt"))
+        })
+    }
+
+    /// 상대 경로의 파일이 빠지는지 — 위 폴더가 빠지는 경우도 포함한다. (26-12-31)
+    pub fn skips_file(&self, rel: &str) -> bool {
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        let name = parts.pop().unwrap_or_default();
+        self.skips(name, false) || parts.iter().any(|dir| self.skips(dir, true))
+    }
+
+    /// 읽지 못한 항목의 경고도 빼는지 — 빼기로 한 폴더를 가리키는 링크 등. (26-12-31)
+    fn skips_warning(&self, name: &str, message: &str) -> bool {
+        self.skips(name, message == FOLDER_LINK)
+    }
+
+    /// 빼는 것의 목록(`log/, logs/, *.log`). 없으면 빈 문자열. (26-12-31)
+    pub fn skipped_label(&self) -> String {
+        let all = [
+            (self.skip_log_dirs, "log/, logs/"),
+            (self.skip_temp_dirs, "tmp/, temp/"),
+            (self.skip_log_files, "*.log"),
+            (self.skip_txt_files, "*.txt"),
+        ];
+        let on: Vec<&str> = all.iter().filter(|(on, _)| *on).map(|(_, s)| *s).collect();
+        on.join(", ")
     }
 }
 
@@ -180,6 +270,19 @@ pub struct UploadFile {
 }
 
 impl CompareResult {
+    /// 줄의 상태를 바꾼 뒤 요약 수를 다시 센다. (26-12-31)
+    pub fn recount(&mut self) {
+        (self.changed, self.same, self.remote_only) = (0, 0, 0);
+        for row in &self.rows {
+            match row.state {
+                CompareState::Same => self.same += 1,
+                CompareState::RemoteOnly => self.remote_only += 1,
+                s if s.is_change() => self.changed += 1,
+                _ => {}
+            }
+        }
+    }
+
     /// 이 비교 결과에서 전송 목록과 만들 폴더 목록을 뽑는다.
     pub fn upload_plan(&self, scope: UploadScope) -> (Vec<UploadFile>, Vec<String>) {
         let mut files: Vec<UploadFile> = Vec::new();
@@ -244,10 +347,19 @@ pub fn parent_dirs(rel: &str) -> Vec<String> {
 /// 폴더 심볼릭 링크는 순환을 막기 위해 건너뛴다. 건너뛴 링크와 읽을 수 없는 항목은
 /// 조용히 빼지 않고 경고로 돌려준다(비교가 불완전함을 사용자에게 알리기 위해).
 pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<WalkWarning>) {
+    walk_local_with(root, &CompareOptions::default(), cancel)
+}
+
+/// `walk_local` 과 같되 `opts` 가 빼는 항목은 읽지 않는다. (26-12-31)
+pub fn walk_local_with(
+    root: &Path,
+    opts: &CompareOptions,
+    cancel: &AtomicBool,
+) -> (Vec<TreeEntry>, Vec<WalkWarning>) {
     let mut out = Vec::new();
     let mut warnings: Vec<WalkWarning> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![PathBuf::new()];
-    walk_local_dirs(root, &mut stack, cancel, &mut out, &mut warnings);
+    walk_local_dirs(root, &mut stack, opts, cancel, &mut out, &mut warnings);
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     (out, warnings)
 }
@@ -256,9 +368,11 @@ pub fn walk_local(root: &Path, cancel: &AtomicBool) -> (Vec<TreeEntry>, Vec<Walk
 ///
 /// 고른 파일은 메타데이터만 보고 끝낸다 — 같은 폴더의 다른 항목은 읽지 않는다. 고른 폴더는
 /// 그 폴더 안만 훑는다. 돌려주는 것은 `(항목, 읽지 못한 폴더 경고, 찾지 못한 이름)`.
+/// `opts` 는 고른 폴더의 안에만 적용한다 — 직접 고른 항목은 빼지 않는다.
 pub fn walk_local_names(
     root: &Path,
     names: &[String],
+    opts: &CompareOptions,
     cancel: &AtomicBool,
 ) -> (Vec<TreeEntry>, Vec<WalkWarning>, Vec<String>) {
     let mut out = Vec::new();
@@ -288,7 +402,7 @@ pub fn walk_local_names(
             }),
         }
     }
-    walk_local_dirs(root, &mut stack, cancel, &mut out, &mut warnings);
+    walk_local_dirs(root, &mut stack, opts, cancel, &mut out, &mut warnings);
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     (out, warnings, missing)
 }
@@ -297,6 +411,7 @@ pub fn walk_local_names(
 fn walk_local_dirs(
     root: &Path,
     stack: &mut Vec<PathBuf>,
+    opts: &CompareOptions,
     cancel: &AtomicBool,
     out: &mut Vec<TreeEntry>,
     warnings: &mut Vec<WalkWarning>,
@@ -353,6 +468,8 @@ fn walk_local_dirs(
                 }
             };
             match local_entry(&entry.path(), link_md, child_posix.clone()) {
+                Ok(item) if opts.skips(&name, item.is_dir) => {}
+                Err(message) if opts.skips_warning(&name, &message) => {}
                 Ok(item) => {
                     if item.is_dir {
                         stack.push(child_rel);
@@ -413,13 +530,22 @@ pub async fn walk_remote(
     root: &str,
     cancel: &AtomicBool,
 ) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>), SshError> {
-    walk_remote_with_progress(sftp, root, cancel, &mut |_: u64| {}).await
+    walk_remote_with_progress(
+        sftp,
+        root,
+        &CompareOptions::default(),
+        cancel,
+        &mut |_: u64| {},
+    )
+    .await
 }
 
-/// `walk_remote` 와 같되, 폴더를 하나 읽을 때마다 지금까지 찾은 파일 수를 `on_files` 로 알린다.
+/// `walk_remote` 와 같되, 폴더를 하나 읽을 때마다 지금까지 찾은 파일 수를 `on_files` 로 알리고
+/// `opts` 가 빼는 항목은 읽지 않는다.
 pub async fn walk_remote_with_progress(
     sftp: &SftpSession,
     root: &str,
+    opts: &CompareOptions,
     cancel: &AtomicBool,
     on_files: &mut dyn FnMut(u64),
 ) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>), SshError> {
@@ -438,6 +564,7 @@ pub async fn walk_remote_with_progress(
         root,
         entries,
         "",
+        opts,
         cancel,
         &mut out,
         &mut stack,
@@ -450,6 +577,7 @@ pub async fn walk_remote_with_progress(
         sftp,
         root,
         &mut stack,
+        opts,
         cancel,
         &mut out,
         &mut warnings,
@@ -471,6 +599,7 @@ fn file_count(entries: &[TreeEntry]) -> u64 {
 pub fn compare_local_names(
     root: &Path,
     names: &[String],
+    opts: &CompareOptions,
     cancel: &AtomicBool,
 ) -> (Vec<TreeEntry>, Vec<WalkWarning>) {
     use std::path::Component;
@@ -483,7 +612,7 @@ pub fn compare_local_names(
         })
         .cloned()
         .collect();
-    let (entries, mut warnings, missing) = walk_local_names(root, &names, cancel);
+    let (entries, mut warnings, missing) = walk_local_names(root, &names, opts, cancel);
     if !missing.is_empty() {
         for name in &names {
             match std::fs::symlink_metadata(root.join(name)) {
@@ -505,6 +634,7 @@ pub async fn compare_remote_names(
     sftp: &SftpSession,
     root: &str,
     names: &[String],
+    opts: &CompareOptions,
     cancel: &AtomicBool,
     on_files: &mut dyn FnMut(u64),
 ) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>), SshError> {
@@ -512,7 +642,7 @@ pub async fn compare_remote_names(
         return Ok((Vec::new(), Vec::new()));
     }
     let (entries, mut warnings, missing) =
-        walk_remote_names(sftp, root, names, cancel, on_files).await?;
+        walk_remote_names(sftp, root, names, opts, cancel, on_files).await?;
     if !missing.is_empty() {
         for name in names {
             if let Err(e) = sftp::metadata(sftp, &super::remote_join(root, name)).await {
@@ -535,6 +665,7 @@ pub async fn walk_remote_names(
     sftp: &SftpSession,
     root: &str,
     names: &[String],
+    opts: &CompareOptions,
     cancel: &AtomicBool,
     on_files: &mut dyn FnMut(u64),
 ) -> Result<(Vec<TreeEntry>, Vec<WalkWarning>, Vec<String>), SshError> {
@@ -580,6 +711,7 @@ pub async fn walk_remote_names(
         sftp,
         root,
         &mut stack,
+        opts,
         cancel,
         &mut out,
         &mut warnings,
@@ -615,6 +747,7 @@ async fn collect_remote(
     root: &str,
     entries: Vec<sftp::RemoteEntry>,
     rel: &str,
+    opts: &CompareOptions,
     cancel: &AtomicBool,
     out: &mut Vec<TreeEntry>,
     stack: &mut Vec<String>,
@@ -624,7 +757,9 @@ async fn collect_remote(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if sftp::is_temp_name(&entry.name) {
+        if sftp::is_temp_name(&entry.name)
+            || (!entry.is_symlink && opts.skips(&entry.name, entry.is_dir))
+        {
             continue;
         }
         let child_rel = if rel.is_empty() {
@@ -635,6 +770,8 @@ async fn collect_remote(
         if entry.is_symlink {
             let path = super::remote_join(root, &child_rel);
             match linked_file(sftp, &path, child_rel.clone()).await {
+                Ok(_) if opts.skips(&entry.name, false) => {}
+                Err(message) if opts.skips_warning(&entry.name, &message) => {}
                 Ok(item) => out.push(item),
                 Err(message) => warnings.push(WalkWarning {
                     side: WalkSide::Remote,
@@ -662,6 +799,7 @@ async fn walk_remote_dirs(
     sftp: &SftpSession,
     root: &str,
     stack: &mut Vec<String>,
+    opts: &CompareOptions,
     cancel: &AtomicBool,
     out: &mut Vec<TreeEntry>,
     warnings: &mut Vec<WalkWarning>,
@@ -685,7 +823,10 @@ async fn walk_remote_dirs(
             }
         };
         let before = out.len();
-        collect_remote(sftp, root, entries, &rel, cancel, out, stack, warnings).await;
+        collect_remote(
+            sftp, root, entries, &rel, opts, cancel, out, stack, warnings,
+        )
+        .await;
         *files += file_count(&out[before..]);
         on_files(*files);
     }
@@ -816,12 +957,6 @@ pub fn compare_trees(local: &[TreeEntry], remote: &[TreeEntry]) -> CompareResult
     let mut result = CompareResult::default();
     for (rel, (l, r)) in map {
         let state = classify(l, r);
-        match state {
-            CompareState::Same => result.same += 1,
-            CompareState::RemoteOnly => result.remote_only += 1,
-            s if s.is_change() => result.changed += 1,
-            _ => {}
-        }
         result.rows.push(CompareRow {
             rel,
             state,
@@ -829,6 +964,7 @@ pub fn compare_trees(local: &[TreeEntry], remote: &[TreeEntry]) -> CompareResult
             remote: r.cloned(),
         });
     }
+    result.recount();
     result
 }
 
@@ -845,7 +981,7 @@ fn classify(local: Option<&TreeEntry>, remote: Option<&TreeEntry>) -> CompareSta
                 return CompareState::Same;
             }
             if l.size != r.size {
-                return CompareState::SizeDiffers;
+                return CompareState::Differs;
             }
             match (l.mtime, r.mtime) {
                 (Some(lt), Some(rt)) if lt > rt.saturating_add(MTIME_TOLERANCE_SECS) => {
@@ -912,7 +1048,7 @@ mod tests {
         assert_eq!(get("same.txt"), CompareState::Same);
         assert_eq!(get("newer.txt"), CompareState::LocalNewer);
         assert_eq!(get("older.txt"), CompareState::RemoteNewer);
-        assert_eq!(get("size.txt"), CompareState::SizeDiffers);
+        assert_eq!(get("size.txt"), CompareState::Differs);
         assert_eq!(get("only_local.txt"), CompareState::LocalOnly);
         assert_eq!(get("only_remote.txt"), CompareState::RemoteOnly);
         assert_eq!(get("adir"), CompareState::Same);
@@ -1120,14 +1256,24 @@ mod scope_tests {
         let cancel = AtomicBool::new(false);
 
         // 파일 하나 — 그 파일만.
-        let (entries, warnings, missing) = walk_local_names(&base, &["a.txt".to_string()], &cancel);
+        let (entries, warnings, missing) = walk_local_names(
+            &base,
+            &["a.txt".to_string()],
+            &CompareOptions::default(),
+            &cancel,
+        );
         let rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
         assert_eq!(rels, vec!["a.txt"]);
         assert_eq!(entries[0].size, 3);
         assert!(warnings.is_empty() && missing.is_empty());
 
         // 폴더 하나 — 그 폴더와 그 안만(other 는 읽지 않는다).
-        let (entries, warnings, _) = walk_local_names(&base, &["sub".to_string()], &cancel);
+        let (entries, warnings, _) = walk_local_names(
+            &base,
+            &["sub".to_string()],
+            &CompareOptions::default(),
+            &cancel,
+        );
         let mut rels: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
         rels.sort();
         assert_eq!(
@@ -1138,13 +1284,22 @@ mod scope_tests {
         assert!(warnings.is_empty());
 
         // 없는 이름은 누락으로 보고한다.
-        let (_, _, missing) = walk_local_names(&base, &["gone.txt".to_string()], &cancel);
+        let (_, _, missing) = walk_local_names(
+            &base,
+            &["gone.txt".to_string()],
+            &CompareOptions::default(),
+            &cancel,
+        );
         assert_eq!(missing.len(), 1);
         assert!(missing[0].starts_with("gone.txt:"), "누락: {missing:?}");
 
         // 둘 다 고르면 둘 다.
-        let (entries, _, _) =
-            walk_local_names(&base, &["a.txt".to_string(), "sub".to_string()], &cancel);
+        let (entries, _, _) = walk_local_names(
+            &base,
+            &["a.txt".to_string(), "sub".to_string()],
+            &CompareOptions::default(),
+            &cancel,
+        );
         assert!(entries.iter().any(|e| e.rel == "a.txt"));
         assert!(entries.iter().any(|e| e.rel == "sub/inner.txt"));
         assert!(!entries.iter().any(|e| e.rel.starts_with("other")));

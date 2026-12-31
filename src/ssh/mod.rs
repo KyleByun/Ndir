@@ -5,6 +5,7 @@
 
 pub mod compare;
 pub mod connect;
+pub mod content;
 #[cfg(test)]
 mod flow_tests;
 pub mod local;

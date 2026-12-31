@@ -279,6 +279,8 @@ impl App {
             Modal::ServerEdit(st) => self.key_server_edit(st, key),
             Modal::ServerPick(st) => self.key_server_pick(st, key),
             Modal::ServerAuth(st) => self.key_server_auth(st, key),
+            Modal::CompareAsk(st) => self.key_compare_ask(st, key),
+            Modal::Comparing => self.key_comparing(key),
             Modal::Compare(st) => self.key_compare(st, key),
             Modal::Mcd(st) => self.key_mcd(st, key),
             Modal::Qcd(st) => self.key_qcd(st, key),
@@ -2003,6 +2005,42 @@ impl App {
         self.net = Some(st);
     }
 
+    /// 서버 비교 옵션 창 — ↑↓ 이동, Space 켜고 끄기, Enter 비교 시작, Esc 취소. (26-12-31)
+    fn key_compare_ask(
+        &mut self,
+        mut st: crate::remote_ui::CompareAsk,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        let last = st.items().len() - 1;
+        match key.code {
+            KeyCode::Esc => {
+                self.status = "Compare cancelled".to_string();
+                return None;
+            }
+            KeyCode::Enter => {
+                self.begin_compare_names(st.local_root, st.remote_root, st.names, st.opts);
+                return None;
+            }
+            KeyCode::Up | KeyCode::BackTab => st.sel = st.sel.checked_sub(1).unwrap_or(last),
+            KeyCode::Down | KeyCode::Tab => st.sel = if st.sel >= last { 0 } else { st.sel + 1 },
+            KeyCode::Home => st.sel = 0,
+            KeyCode::End => st.sel = last,
+            KeyCode::Char(' ') => st.toggle(),
+            _ => {}
+        }
+        Some(Modal::CompareAsk(st))
+    }
+
+    /// 로컬 폴더 비교가 도는 동안 — Esc 로 취소만 된다. (26-12-31)
+    fn key_comparing(&mut self, key: KeyEvent) -> Option<Modal> {
+        if key.code != KeyCode::Esc {
+            return Some(Modal::Comparing);
+        }
+        self.cancel_compare_job();
+        self.status = "Compare cancelled".to_string();
+        None
+    }
+
     /// compare 결과 창 — 스크롤, c(변경분)/a(전체) 업로드, Esc 취소.
     fn key_compare(
         &mut self,
@@ -2858,6 +2896,10 @@ impl App {
             Modal::Compare(_) => {
                 self.cancel_compare_job();
                 self.status.clear();
+            }
+            Modal::Comparing => {
+                self.cancel_compare_job();
+                self.status = "Compare cancelled".to_string();
             }
             Modal::Input(st) => {
                 if st.kind == InputKind::Filter {

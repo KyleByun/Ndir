@@ -71,8 +71,8 @@ that is on your `PATH`. The binary needs no DLLs and no console wrapper.
 **Screen**
 
 - Hotkey bar, Path bar, file list, status bar and action bar — the classic Mdir layout.
-  The Path bar shows the folder, then three spaces and the name of the entry under the
-  cursor (file or folder), so you always know what is selected without moving your eyes.
+  The Path bar shows the full path of the entry under the cursor (`~/docs/note.txt`; on
+  `..` just the folder), so you always know what is selected without moving your eyes.
   The bottom bar writes the chord once (`Ctrl`) and highlights the key letter inside the
   action word — `Ctrl Copy`, `Ctrl Move`; keys that are not in the word (`Ctrl Z` for
   compress) stay in front. On the right it shows the hidden-files toggle (`. Hidden`,
@@ -493,6 +493,8 @@ a folder or file, press `Alt-P`, then pick the one to compare it with.
 - **Folders**: the two trees are lined up row by row. `≠` marks different items, red is the
   newer side, blue (`+` / `-`) exists on one side only. A `=` in the middle means the two are the same.
   `Enter` or `Right` expands a folder.
+- **Two local folders** are compared by file **contents**. A text file that differs only in CR
+  line ends counts as the same. A progress window is shown meanwhile; `Esc` cancels.
 - **Copying**: `Right` / `Left`, or a click on the `→` / `←` arrows in the middle, copies the
   item to the other side after a confirmation. `Alt+Right` / `Alt+Left` copies a whole folder.
 - **Several files**: mark them with `Space` and press `Ctrl-C` (or `Right` / `Left`). `Ctrl-C`
@@ -534,7 +536,27 @@ copy, move, rename, delete and compare. In short:
 ![Network window beside the local list](docs/network-window.png)
 
 **Comparing with the server**: select a local file or folder, press `Alt-P`, select its
-counterpart in the server pane and press `Enter`.
+counterpart in the server pane and press `Enter`. For folders an options window opens first
+(`Space` switches an option, `Enter` starts):
+
+| Option | At first | Meaning |
+|---|---|---|
+| Skip log folders: log, logs | on | leaves out every folder named `log` or `logs`, without reading it |
+| Skip temp folders: tmp, temp | on | the same for folders named `tmp` or `temp` |
+| Skip `*.log` files | on | |
+| Skip `*.txt` files | on | |
+| Compare file contents | off | off: size and modified time only. On: contents, as for two local folders |
+
+Upper and lower case are the same (`LOG`, `a.TXT`). Items you marked yourself are never skipped,
+only what is inside marked folders. Skipped files are also left out when you copy a folder from
+the compare window, and its bottom line says what was skipped.
+
+**Contents and the index**: comparing contents downloads the server files, so the first run can
+be slow. The hash (SHA-256) of each file is kept in a hidden folder on this computer,
+`.compare/<user@server_port>/<folder>/` in the settings folder; nothing is written to the server or
+to the compared folders. Next time a file whose size and modified time are unchanged is not
+downloaded again. A server file changed without changing either of them is therefore not noticed;
+delete the `.compare` folder to read everything again.
 
 **Comparing only selected items**: mark files or folders with `Space` in the local list, in the
 server pane, or in both, and press `Alt-P`. There is no counterpart to pick: everything marked is
@@ -908,7 +930,7 @@ cargo build --release && ./target/release/ndir --install
 **화면**
 
 - 기능키 바, Path 바, 파일 목록, 상태줄, 액션 바로 이어지는 Mdir식 레이아웃.
-  Path 바는 폴더 경로에 이어 **3칸 띄고 커서가 있는 항목의 이름**(파일 또는 폴더)을
+  Path 바는 **커서가 있는 항목의 전체 경로**(`~/docs/note.txt`, `..` 줄에서는 폴더 경로만)를
   보여 줍니다 — 시선을 옮기지 않고도 무엇이 선택됐는지 알 수 있습니다.
   액션 바 오른쪽에는 숨김 표시 토글(`. Hidden`, 켜지면 `. [Hidden]`, 클릭 가능)이
   NCD / QCD / Menu 옆에 있습니다.
@@ -1316,6 +1338,8 @@ JSON 파일(`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, 줄마다 �
 - **폴더**: 두 트리를 같은 줄에 맞춰 보여 줍니다. `≠` 는 다른 항목, 빨간색은 더 새로운 쪽,
   파란색(`+` / `-`)은 한쪽에만 있는 항목입니다. 가운데가 `=` 이면 서로 같습니다.
   `Enter` 나 `Right` 로 폴더를 펼칩니다.
+- **로컬 폴더끼리**는 파일 **내용**을 비교합니다. 줄 끝의 CR 만 다른 텍스트 파일은 같은 것으로
+  봅니다. 비교하는 동안 진행 창이 뜨고 `Esc` 로 취소합니다.
 - **복사**: `Right` / `Left` 나 가운데 `→` / `←` 화살표 클릭으로, 확인을 거쳐 반대쪽에
   복사합니다. `Alt+Right` / `Alt+Left` 는 폴더를 통째로 복사합니다.
 - **여러 파일**: `Space` 로 표시하고 `Ctrl-C`(또는 `Right` / `Left`)를 누릅니다. `Ctrl-C` 는
@@ -1357,7 +1381,25 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
 ![로컬 목록 옆의 네트워크 창](docs/network-window.png)
 
 **서버와 비교하기**: 로컬 파일이나 폴더를 고르고 `Alt-P` 를 누른 뒤, 서버 창에서 상대를 골라
-`Enter` 를 누릅니다.
+`Enter` 를 누릅니다. 폴더면 먼저 옵션 창이 열립니다(`Space` 로 켜고 끄고 `Enter` 로 시작).
+
+| 옵션 | 처음 값 | 뜻 |
+|---|---|---|
+| Skip log folders: log, logs | 켜짐 | 이름이 `log`, `logs` 인 폴더를 읽지 않고 통째로 뺌 |
+| Skip temp folders: tmp, temp | 켜짐 | 이름이 `tmp`, `temp` 인 폴더도 같은 방식으로 뺌 |
+| Skip `*.log` files | 켜짐 | |
+| Skip `*.txt` files | 켜짐 | |
+| Compare file contents | 꺼짐 | 끄면 크기와 수정 시각만 비교. 켜면 로컬 폴더끼리처럼 내용을 비교 |
+
+대소문자는 가리지 않습니다(`LOG`, `a.TXT`). 직접 표시한 항목은 빼지 않고, 표시한 폴더의 안쪽에만
+적용합니다. 뺀 파일은 비교 창에서 폴더를 복사할 때도 빠지며, 창 맨 아래 줄에 무엇을 뺐는지 보여
+줍니다.
+
+**내용 비교와 인덱스**: 내용을 비교하려면 서버 파일을 내려받아야 해서 처음에는 오래 걸릴 수
+있습니다. 파일마다 구한 해시(SHA-256)를 이 컴퓨터의 설정 폴더 안 숨김 폴더
+`.compare/<사용자@서버_포트>/<폴더>/` 에 적어 둡니다. 서버나 비교한 폴더에는 아무것도 만들지 않습니다.
+다음부터는 크기와 수정 시각이 그대로인 파일은 다시 내려받지 않습니다. 그래서 둘 다 그대로 둔 채
+내용만 바꾼 서버 파일은 알아채지 못합니다. 모두 다시 읽게 하려면 `.compare` 폴더를 지우면 됩니다.
 
 **선택한 항목만 비교하기**: 로컬 목록이나 서버 창, 또는 양쪽에서 `Space` 로 파일·폴더를 표시하고
 `Alt-P` 를 누릅니다. 짝을 고르는 단계 없이, 표시한 항목을 모두 한 목록에 담아 지금 열려 있는 두

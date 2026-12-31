@@ -18,8 +18,9 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use super::compare::{CompareProgress, CompareResult, UploadFile};
+use super::compare::{CompareOptions, CompareProgress, CompareResult, UploadFile};
 use super::connect::{Connection, Credentials, Target};
+use super::content::{CompareIndex, SharedProgress};
 use super::{remote_join, remote_name, remote_parent, sftp, SshError};
 use crate::task::{ConflictChoice, TaskHandle, TaskMsg};
 
@@ -975,7 +976,7 @@ fn upload_source(plan: &UploadPlan, file: &UploadFile) -> PathBuf {
 }
 
 /// 로컬 기준 폴더 + 상대 경로(플랫폼 구분자로 변환).
-fn local_path_of(root: &Path, rel: &str) -> PathBuf {
+pub(super) fn local_path_of(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
     for part in rel.split('/').filter(|s| !s.is_empty()) {
         p.push(part);
@@ -1001,7 +1002,12 @@ pub fn spawn_upload_selection(
     std::thread::spawn(move || {
         // 고른 이름이 있으면 그 항목만 수집한다 — 고른 파일 옆의 다른 폴더는 읽지 않는다.
         let (entries, warnings, missing) = match &names {
-            Some(names) => super::compare::walk_local_names(&local_root, names, &worker_cancel),
+            Some(names) => super::compare::walk_local_names(
+                &local_root,
+                names,
+                &CompareOptions::default(),
+                &worker_cancel,
+            ),
             // 통째로 옮길 폴더가 링크면 링크 너머의 실제 파일을 건드리므로 시작하지 않는다.
             None if crate::fsutil::is_symlink(&local_root) => {
                 let _ = tx.send(TaskMsg::Done {
@@ -1101,18 +1107,28 @@ pub fn spawn_download(
     local_root: PathBuf,
     move_mode: bool,
 ) -> TaskHandle {
-    start_download(auth, remote_root, names, local_root, move_mode, false)
+    start_download(
+        auth,
+        remote_root,
+        names,
+        local_root,
+        move_mode,
+        false,
+        CompareOptions::default(),
+    )
 }
 
 /// 비교 창에서 확인받은 항목들을 내려받는다. `rels` 는 `remote_root` 기준 상대 경로이고
-/// (하위 폴더 안의 파일도 된다) 같은 이름이 있으면 묻지 않고 덮어쓴다. (26-12-30)
+/// (하위 폴더 안의 파일도 된다) 같은 이름이 있으면 묻지 않고 덮어쓴다. 비교에서 뺀 것(`opts`)은
+/// 화면에 보이지 않았으므로 받지 않는다. (26-12-30)
 pub fn spawn_download_over(
     auth: UploadAuth,
     remote_root: String,
     rels: Vec<String>,
     local_root: PathBuf,
+    opts: CompareOptions,
 ) -> TaskHandle {
-    start_download(auth, remote_root, Some(rels), local_root, false, true)
+    start_download(auth, remote_root, Some(rels), local_root, false, true, opts)
 }
 
 /// 내려받기 작업을 백그라운드 스레드에서 시작한다. (26-12-30)
@@ -1123,6 +1139,7 @@ fn start_download(
     local_root: PathBuf,
     move_mode: bool,
     overwrite_existing: bool,
+    opts: CompareOptions,
 ) -> TaskHandle {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1137,6 +1154,7 @@ fn start_download(
             &local_root,
             move_mode,
             overwrite_existing,
+            &opts,
             tx.clone(),
             worker_cancel,
             &title2,
@@ -1165,6 +1183,7 @@ fn run_download(
     local_root: &Path,
     move_mode: bool,
     overwrite_existing: bool,
+    opts: &CompareOptions,
     tx: std::sync::mpsc::Sender<TaskMsg>,
     cancel: Arc<AtomicBool>,
     title: &str,
@@ -1193,6 +1212,7 @@ fn run_download(
             &session,
             remote_root,
             names,
+            opts,
             &cancel,
             &mut |_: u64| {},
         )),
@@ -1763,15 +1783,44 @@ pub struct CompareJob {
     /// Esc 로 비교를 취소할 때 세운다(로컬·원격 순회가 확인한다).
     pub cancel: Arc<AtomicBool>,
     /// 진행 상황(확인한 파일 수/전체 파일 수) — 워커가 갱신하고 화면이 읽는다.
-    pub progress: Arc<std::sync::Mutex<CompareProgress>>,
+    pub progress: SharedProgress,
+}
+
+/// 서버 폴더와의 비교 하나 — 무엇을 어떻게 비교할지.
+pub struct CompareRequest {
+    pub local_root: PathBuf,
+    pub remote_root: String,
+    /// 비교할 이름들(None = 폴더 전체).
+    pub names: Option<Vec<String>>,
+    pub opts: CompareOptions,
+    /// 내용 비교의 인덱스를 두는 폴더(`content::index_root`).
+    pub index_root: PathBuf,
 }
 
 /// 로컬·원격 비교를 백그라운드에서 시작한다.
-pub fn spawn_compare(
-    auth: UploadAuth,
-    local_root: PathBuf,
-    remote_root: String,
-    names: Option<Vec<String>>,
+pub fn spawn_compare(auth: UploadAuth, req: CompareRequest) -> CompareJob {
+    start_compare(move |cancel, progress| run_compare(auth, req, cancel, progress))
+}
+
+/// 로컬 폴더 두 개의 비교를 백그라운드에서 시작한다 — 파일 내용까지 견준다. (26-12-31)
+pub fn spawn_local_compare(left: PathBuf, right: PathBuf) -> CompareJob {
+    start_compare(move |cancel, progress| {
+        let (l, mut warnings) = super::compare::walk_local(&left, &cancel);
+        let (r, right_warnings) = super::compare::walk_local(&right, &cancel);
+        warnings.extend(right_warnings);
+        let mut result = super::compare::compare_trees(&l, &r);
+        result.warnings = warnings;
+        super::content::compare_local(&left, &right, &mut result, &cancel, &progress);
+        result.recount();
+        Ok(result)
+    })
+}
+
+/// 비교 작업 하나를 워커 스레드에서 돌리고 결과·취소·진행 상황을 잇는다. (26-12-31)
+fn start_compare(
+    work: impl FnOnce(Arc<AtomicBool>, SharedProgress) -> Result<CompareResult, SshError>
+        + Send
+        + 'static,
 ) -> CompareJob {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1783,15 +1832,7 @@ pub fn spawn_compare(
     }));
     let worker_progress = Arc::clone(&progress);
     std::thread::spawn(move || {
-        let result = run_compare(
-            auth,
-            local_root,
-            remote_root,
-            names,
-            worker_cancel,
-            worker_progress,
-        );
-        let _ = tx.send(result);
+        let _ = tx.send(work(worker_cancel, worker_progress));
     });
     CompareJob {
         rx,
@@ -1803,12 +1844,17 @@ pub fn spawn_compare(
 /// 워커 스레드: 연결 → 양쪽 트리 수집 → 분류. 진행 상황을 `progress` 에 남긴다.
 fn run_compare(
     auth: UploadAuth,
-    local_root: PathBuf,
-    remote_root: String,
-    names: Option<Vec<String>>,
+    req: CompareRequest,
     cancel: Arc<AtomicBool>,
-    progress: Arc<std::sync::Mutex<CompareProgress>>,
+    progress: SharedProgress,
 ) -> Result<CompareResult, SshError> {
+    let CompareRequest {
+        local_root,
+        remote_root,
+        names,
+        opts,
+        index_root,
+    } = req;
     let set_phase = |phase: &'static str, done: u64, total: u64| {
         if let Ok(mut p) = progress.lock() {
             p.phase = phase;
@@ -1825,8 +1871,10 @@ fn run_compare(
     let local_cancel = Arc::clone(&cancel);
     // 고른 이름이 있으면 그 항목만 읽는다 — 나머지 폴더는 훑지 않는다.
     let (local, mut warnings) = match &names {
-        Some(names) => super::compare::compare_local_names(&local_root, names, &local_cancel),
-        None => super::compare::walk_local(&local_root, &local_cancel),
+        Some(names) => {
+            super::compare::compare_local_names(&local_root, names, &opts, &local_cancel)
+        }
+        None => super::compare::walk_local_with(&local_root, &opts, &local_cancel),
     };
     if cancel.load(Ordering::Relaxed) {
         return Ok(cancelled());
@@ -1858,18 +1906,25 @@ fn run_compare(
             &session,
             &remote_root,
             names,
+            &opts,
             &cancel,
             &mut on_files,
         )),
         None => conn.block_on(super::compare::walk_remote_with_progress(
             &session,
             &remote_root,
+            &opts,
             &cancel,
             &mut on_files,
         )),
     };
-    conn.close();
-    let (remote, remote_warnings) = remote?;
+    let (remote, remote_warnings) = match remote {
+        Ok(found) => found,
+        Err(e) => {
+            conn.close();
+            return Err(e);
+        }
+    };
     warnings.extend(remote_warnings);
     // 분류 단계 — 원격에서 실제로 찾은 파일 수는 그대로 두고, 전체 추정은 지운다(불확정 막대).
     if let Ok(mut p) = progress.lock() {
@@ -1878,7 +1933,28 @@ fn run_compare(
     }
     let mut result = super::compare::compare_trees(&local, &remote);
     result.warnings = warnings;
-    Ok(result)
+    let mut read = Ok(());
+    if opts.contents && !cancel.load(Ordering::Relaxed) {
+        let mut index = CompareIndex::open(&index_root, &auth.target, &remote_root, &local_root);
+        let complete = names.is_none() && result.warnings.is_empty();
+        let session = Arc::new(session);
+        read = super::content::compare_remote(
+            &conn,
+            &session,
+            &local_root,
+            &remote_root,
+            &mut result,
+            &mut index,
+            &cancel,
+            &progress,
+        );
+        if complete && read.is_ok() && !cancel.load(Ordering::Relaxed) {
+            index.prune(&result, &|rel| opts.skips_file(rel));
+        }
+        result.recount();
+    }
+    conn.close();
+    read.map(|()| result)
 }
 
 #[cfg(test)]
@@ -2116,9 +2192,13 @@ mod tests {
         let progress = Arc::new(std::sync::Mutex::new(CompareProgress::default()));
         let result = run_compare(
             auth(),
-            local.clone(),
-            "/".to_string(),
-            None,
+            CompareRequest {
+                local_root: local.clone(),
+                remote_root: "/".to_string(),
+                names: None,
+                opts: CompareOptions::default(),
+                index_root: local.join("index"),
+            },
             cancel,
             Arc::clone(&progress),
         );
@@ -2132,9 +2212,13 @@ mod tests {
         // 취소되지 않았으면 실제로 연결을 시도한다(이 포트는 아무도 안 듣는다).
         let result = run_compare(
             auth(),
-            local.clone(),
-            "/".to_string(),
-            None,
+            CompareRequest {
+                local_root: local.clone(),
+                remote_root: "/".to_string(),
+                names: None,
+                opts: CompareOptions::default(),
+                index_root: local.join("index"),
+            },
             Arc::new(AtomicBool::new(false)),
             Arc::new(std::sync::Mutex::new(CompareProgress::default())),
         );

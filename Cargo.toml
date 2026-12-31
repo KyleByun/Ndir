@@ -1,6 +1,6 @@
 [package]
 name = "ndir"
-version = "0.31.1"
+version = "0.31.2"
 edition = "2021"
 rust-version = "1.87"
 description = "Mdir-style terminal file manager (Rust + ratatui)"
@@ -32,6 +32,8 @@ tokio = { version = "1", features = ["rt", "net", "io-util", "time"] }
 # 비밀번호 볼트(AES-256-GCM) — 저장을 켠 경우에만 쓴다.
 aes-gcm = "0.10"
 zeroize = "1"
+# 폴더 비교의 내용 해시.
+sha2 = "0.11"
 
 [profile.release]
 opt-level = 3

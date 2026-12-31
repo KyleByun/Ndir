@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "ndir"
-version = "0.31.1"
+version = "0.31.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "chrono",
@@ -1265,6 +1265,7 @@ dependencies = [
  "russh-sftp",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "trash",
  "unicode-width 0.2.0",

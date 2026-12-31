@@ -505,22 +505,31 @@ fn hotkey_label(cmd: &str) -> String {
     truncate(base, 8)
 }
 
+/// 화면에 보일 폴더 경로와 항목 이름을 구분자 하나로 잇는다. `/`·`C:\` 처럼
+/// 이미 구분자로 끝나면 더 붙이지 않는다. (26-12-30)
+fn join_shown(dir: &str, name: &str) -> String {
+    if dir.ends_with(std::path::is_separator) {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}{}{name}", std::path::MAIN_SEPARATOR)
+    }
+}
+
+/// Path 바: 폴더 경로에 커서 항목 이름을 이어 전체 경로로 보여 준다.
+/// `..` 줄에서는 폴더 경로만 보인다. (26-12-30)
 fn draw_path_bar(app: &mut App, frame: &mut Frame, area: Rect) {
     let t = &app.cfg.theme;
     let bg = color(t.path_bg);
     let style = Style::default().bg(bg).fg(color(t.path_fg));
-    // 경로 뒤에 `/*` 나 끝 구분자는 붙이지 않는다 — 경로만 보여 주고 3칸 띄어
-    // 커서가 있는 항목의 이름(파일/디렉터리)을 보여 준다.
-    let path = fsutil::short_path(&app.cwd);
-    let cursor_name = app
-        .current_entry()
-        .map(|e| e.name.clone())
-        .unwrap_or_default();
+    let path = match app.current_entry() {
+        Some(e) if !e.is_parent => join_shown(&fsutil::short_path(&app.cwd), &e.name),
+        _ => fsutil::short_path(&app.cwd),
+    };
     let left = match app.filter.as_deref() {
         Some(f) if !f.is_empty() => {
-            format!(" Path {path}  [filter: {f}]   {cursor_name} ")
+            format!(" Path {path}  [filter: {f}] ")
         }
-        _ => format!(" Path {path}   {cursor_name} "),
+        _ => format!(" Path {path} "),
     };
     let root = drive_label(&app.cwd);
     let right = format!(" Volume [{root}] ");
@@ -999,9 +1008,9 @@ mod tests {
     }
 
     /// 마퀴: 0.3초마다 한 칸, 끝에서 잠깐 멈췄다가 되돌아온다.
-    /// Path 바: 경로 뒤 3칸, 그 다음 커서 항목 이름.
+    /// Path 바: 폴더 경로와 커서 항목 이름을 구분자 하나로 잇는다. (26-12-30)
     #[test]
-    fn path_bar_shows_the_cursor_entry_after_three_spaces() {
+    fn path_bar_joins_the_folder_and_the_cursor_entry() {
         let dir = std::env::temp_dir().join("ndir_pathbar");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("adir")).unwrap();
@@ -1018,18 +1027,33 @@ mod tests {
         };
         // 첫 줄은 `..`, 그 다음이 폴더, 그 다음이 파일.
         let text = line(&mut app);
-        assert!(text.contains(".."), "커서 항목이 보인다: {text:?}");
-        assert!(text.contains("   .."), "경로와 이름 사이 3칸: {text:?}");
+        let shown = fsutil::short_path(&dir);
+        let sep = std::path::MAIN_SEPARATOR;
         assert!(
-            !text.contains("/*"),
-            "경로 뒤에 /* 를 붙이지 않는다: {text:?}"
+            text.contains(&format!(" Path {shown}  ")),
+            "`..` 줄에서는 폴더 경로만: {text:?}"
         );
         app.move_sel(1);
         let text = line(&mut app);
-        assert!(text.contains("adir"), "폴더 이름: {text:?}");
+        assert!(
+            text.contains(&format!(" Path {shown}{sep}adir ")),
+            "폴더 이름: {text:?}"
+        );
         app.move_sel(1);
         let text = line(&mut app);
-        assert!(text.contains("a-file.txt"), "파일 이름: {text:?}");
+        assert!(
+            text.contains(&format!(" Path {shown}{sep}a-file.txt ")),
+            "파일 이름: {text:?}"
+        );
+        app.filter = Some("a-".to_string());
+        let text = line(&mut app);
+        assert!(
+            text.contains(&format!("{sep}a-file.txt  [filter: a-] ")),
+            "필터는 경로 뒤에: {text:?}"
+        );
+        // 구분자로 끝나는 최상위 폴더에는 구분자를 더 붙이지 않는다.
+        assert_eq!(join_shown("/", "etc"), "/etc");
+        assert_eq!(join_shown("~", "a b.txt"), format!("~{sep}a b.txt"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

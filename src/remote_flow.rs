@@ -12,12 +12,12 @@ use crate::remote_ui::{
     ServerAuthState, ServerPickState,
 };
 use crate::servers::{AuthKind, ServerDef};
-use crate::ssh::compare::{self, UploadScope};
+use crate::ssh::compare::{CompareOptions, UploadScope};
 use crate::ssh::connect::{Credentials, Secret, Target, DEFAULT_TIMEOUT_MS};
 use crate::ssh::session::{RemoteEvent, RemoteSession};
 use crate::ssh::transfer::{
-    spawn_compare, spawn_download, spawn_download_over, spawn_upload, spawn_upload_selection,
-    UploadAuth, UploadPlan,
+    spawn_compare, spawn_download, spawn_download_over, spawn_local_compare, spawn_upload,
+    spawn_upload_selection, CompareRequest, UploadAuth, UploadPlan,
 };
 use crate::ssh::{normalize_remote, remote_join, remote_parent};
 
@@ -1125,7 +1125,7 @@ impl App {
         }
         let remote_dir = pane.path.clone();
         self.compare_pick = None;
-        self.begin_compare_names(self.cwd.clone(), remote_dir, Some(names));
+        self.ask_compare(self.cwd.clone(), remote_dir, Some(names));
     }
 
     /// 비교 짝 고르기 취소(Esc).
@@ -1161,7 +1161,7 @@ impl App {
             pane.status.clear();
         }
         if pick.want_dir {
-            self.begin_compare_folders(e.path.clone(), normalize_remote(&pick.source_path));
+            self.ask_compare(e.path.clone(), normalize_remote(&pick.source_path), None);
         } else {
             let Some(r) = remote else { return };
             self.begin_compare_files(
@@ -1198,7 +1198,7 @@ impl App {
         self.compare_pick = None;
         if is_dir {
             let local_dir = PathBuf::from(&pick.source_path);
-            self.begin_compare_folders(local_dir, remote_path);
+            self.ask_compare(local_dir, remote_path, None);
         } else {
             self.begin_compare_files(
                 pick.source_name.clone(),
@@ -1209,17 +1209,33 @@ impl App {
         }
     }
 
-    /// 폴더와 폴더를 비교한다(로컬 폴더 ↔ 원격 폴더). 결과 창에서 c/a 로 올릴 수도 있다.
-    pub fn begin_compare_folders(&mut self, local_dir: PathBuf, remote_dir: String) {
-        self.begin_compare_names(local_dir, remote_dir, None);
+    /// 서버와의 폴더 비교 — 시작하기 전에 뺄 것과 비교 방법을 묻는다. (26-12-31)
+    fn ask_compare(
+        &mut self,
+        local_root: PathBuf,
+        remote_root: String,
+        names: Option<Vec<String>>,
+    ) {
+        // 돌던 비교의 결과가 이 창을 덮지 않게 먼저 접는다.
+        self.cancel_compare_job();
+        self.status.clear();
+        self.modal = Modal::CompareAsk(crate::remote_ui::CompareAsk {
+            local_root,
+            remote_root,
+            names,
+            opts: CompareOptions::preset(),
+            sel: 0,
+        });
     }
 
-    /// 두 폴더를 비교한다. `names` 가 있으면 그 이름의 파일·폴더만 비교한다. (26-12-30)
-    fn begin_compare_names(
+    /// 두 폴더를 비교한다(로컬 폴더 ↔ 원격 폴더). `names` 가 있으면 그 이름의 파일·폴더만
+    /// 비교한다. 결과 창에서 c/a 로 올릴 수도 있다. (26-12-30)
+    pub fn begin_compare_names(
         &mut self,
         local_dir: PathBuf,
         remote_dir: String,
         names: Option<Vec<String>>,
+        opts: CompareOptions,
     ) {
         let Some(auth) = self.remote_auth() else {
             return;
@@ -1250,10 +1266,19 @@ impl App {
             local_root: local_dir.clone(),
             remote_root: remote_dir.clone(),
             names: names.clone(),
+            opts,
+            right_local: None,
             title,
             refresh: None,
         });
-        self.compare_job = Some(spawn_compare(auth, local_dir, remote_dir, names));
+        let req = CompareRequest {
+            local_root: local_dir,
+            remote_root: remote_dir,
+            names,
+            opts,
+            index_root: crate::ssh::content::index_root(),
+        };
+        self.compare_job = Some(spawn_compare(auth, req));
     }
 
     /// 파일과 파일을 비교한다 — 좌우 분할 차이 화면으로 연다.
@@ -1451,19 +1476,51 @@ impl App {
         );
     }
 
-    /// Alt-P (네트워크 창 닫힘) — 로컬 폴더 두 개를 비교한다(업로드 없음).
+    /// Alt-P (네트워크 창 닫힘) — 로컬 폴더 두 개를 파일 내용까지 비교한다(업로드 없음).
+    /// 시간이 걸릴 수 있으므로 진행 창을 띄우고 뒤에서 한다. (26-12-31)
     pub fn local_compare_folders(&mut self, left: PathBuf, right: PathBuf) {
-        let result = compare_local_trees(&left, &right);
+        self.begin_local_compare(left, right);
+        self.modal = Modal::Comparing;
+    }
+
+    /// 테스트용 — 로컬 비교를 시작하고 결과 창이 열릴 때까지 기다린다.
+    #[cfg(test)]
+    pub fn local_compare_now(&mut self, left: PathBuf, right: PathBuf) {
+        self.local_compare_folders(left, right);
+        while self.compare_job.is_some() {
+            self.poll_compare();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// 테스트용 — 옵션 없이(모두 넣고 크기·시각만) 서버 폴더와 비교를 시작한다.
+    #[cfg(test)]
+    pub fn begin_compare_folders(&mut self, local_dir: PathBuf, remote_dir: String) {
+        self.begin_compare_names(local_dir, remote_dir, None, CompareOptions::default());
+    }
+
+    /// 로컬 폴더 비교를 시작한다. 끝나면 `poll_compare` 가 결과를 연다.
+    fn begin_local_compare(&mut self, left: PathBuf, right: PathBuf) {
+        self.cancel_compare_job();
         let title = format!(
             "Compare {} ↔ {}",
             crate::fsutil::short_path(&left),
             crate::fsutil::short_path(&right)
         );
         self.status.clear();
-        let mut st = CompareState::new(result, title);
-        st.left_root = Some(left);
-        st.right_local = Some(right);
-        self.modal = Modal::Compare(st);
+        self.compare_ctx = Some(CompareCtx {
+            local_root: left.clone(),
+            remote_root: crate::fsutil::short_path(&right),
+            names: None,
+            opts: CompareOptions {
+                contents: true,
+                ..CompareOptions::default()
+            },
+            right_local: Some(right.clone()),
+            title,
+            refresh: None,
+        });
+        self.compare_job = Some(spawn_local_compare(left, right));
     }
 
     /// 진행 중인 비교를 취소하고 결과를 무효화한다(새 복사·다른 비교를 시작할 때).
@@ -1521,12 +1578,18 @@ impl App {
                 }
                 self.status.clear();
                 let mut st = CompareState::new(result, ctx.title);
-                st.choose_scope = true;
                 st.left_root = Some(ctx.local_root.clone());
+                if ctx.right_local.is_some() {
+                    st.right_local = ctx.right_local;
+                    self.modal = Modal::Compare(st);
+                    return true;
+                }
+                st.choose_scope = true;
                 // 고른 항목이 숨김 파일이면 처음부터 보이게 한다.
                 st.hidden = ctx.names.iter().flatten().any(|n| n.starts_with('.'));
                 st.upload = Some(CompareUpload {
                     names: ctx.names,
+                    opts: ctx.opts,
                     local_root: ctx.local_root,
                     remote_root: ctx.remote_root,
                 });
@@ -1552,6 +1615,10 @@ impl App {
             Err(_) => {
                 self.compare_job = None;
                 self.compare_ctx = None;
+                self.status = "Compare failed".to_string();
+                if matches!(self.modal, Modal::Comparing) {
+                    self.modal = Modal::None;
+                }
                 if let Some(pane) = self.net.as_mut() {
                     if compare_owns_busy(pane) {
                         pane.busy = false;
@@ -1591,6 +1658,21 @@ impl App {
         }
     }
 
+    /// 비교 창에서 복사할 항목들의 옛 해시를 인덱스에서 지운다(내용 비교일 때만). (26-12-31)
+    fn forget_compared<'a>(
+        upload: &CompareUpload,
+        auth: &UploadAuth,
+        rels: impl Iterator<Item = &'a str>,
+    ) {
+        if upload.opts.contents {
+            let root = crate::ssh::content::index_root();
+            let (remote, local) = (&upload.remote_root, &upload.local_root);
+            let mut index =
+                crate::ssh::content::CompareIndex::open(&root, &auth.target, remote, local);
+            index.forget(&rels.collect());
+        }
+    }
+
     /// 비교 창에서 시작한 작업이 끝났을 때 창을 닫지 않고 다시 비교한다. 요약은 창 아래 줄에,
     /// 실패한 항목(`info`)이 있으면 창 위에 보여 준다. (26-12-30)
     pub fn refresh_compare(&mut self, info: &str) {
@@ -1599,16 +1681,20 @@ impl App {
         };
         let summary = std::mem::take(&mut self.status);
         if let (Some(left), Some(right)) = (st.left_root.clone(), st.right_local.clone()) {
-            let result = compare_local_trees(&left, &right);
-            if let Modal::Compare(st) = &mut self.modal {
-                st.replace_result(result);
+            self.begin_local_compare(left, right);
+            if let Some(ctx) = self.compare_ctx.as_mut() {
+                ctx.refresh = Some(summary);
             }
-            self.status = summary;
         } else if let Some(upload) = st.upload.clone() {
             // 비교 창을 닫았을 때 원격 목록에도 새 파일이 보이게 함께 다시 읽는다.
             if let Some(path) = self.net.as_ref().map(|p| p.path.clone()) {
                 self.remote_list(&path);
-                self.begin_compare_names(upload.local_root, upload.remote_root, upload.names);
+                self.begin_compare_names(
+                    upload.local_root,
+                    upload.remote_root,
+                    upload.names,
+                    upload.opts,
+                );
             }
             match self.compare_ctx.as_mut() {
                 Some(ctx) => ctx.refresh = Some(summary),
@@ -1708,6 +1794,14 @@ impl App {
                 m
             }
         };
+        let skipped = st.upload.as_ref().map(|u| u.opts.skipped_label());
+        if let Some(skipped) = skipped.filter(|s| !s.is_empty()) {
+            if items.iter().any(|(_, is_dir)| *is_dir) {
+                message.push_str(&format!(
+                    "\n\nNot copied (left out of this compare): {skipped}"
+                ));
+            }
+        }
         if left_out > 0 {
             message.push_str(&format!(
                 "\n\n{left_out} selected file(s) are not on this side and are left out."
@@ -1765,6 +1859,11 @@ impl App {
         let Some(auth) = self.remote_auth() else {
             return;
         };
+        Self::forget_compared(
+            &upload,
+            &auth,
+            req.items.iter().map(|(rel, _)| rel.as_str()),
+        );
         match req.dir {
             CompareCopyDir::Right => {
                 let plan = UploadPlan {
@@ -1788,6 +1887,7 @@ impl App {
                     upload.remote_root,
                     req.items.into_iter().map(|(rel, _)| rel).collect(),
                     req.left_root,
+                    upload.opts,
                 ));
             }
         }
@@ -2091,6 +2191,7 @@ impl App {
             }
             return;
         }
+        Self::forget_compared(&snapshot, &auth, files.iter().map(|f| f.rel.as_str()));
         let plan = UploadPlan {
             local_root: snapshot.local_root,
             remote_root: snapshot.remote_root,
@@ -2516,20 +2617,6 @@ fn inside_quotes(windows: bool, before: &str) -> bool {
         }
     }
     open.is_some()
-}
-
-/// 로컬 폴더 두 개를 훑어 비교한 결과. (26-12-30)
-fn compare_local_trees(
-    left: &std::path::Path,
-    right: &std::path::Path,
-) -> crate::ssh::compare::CompareResult {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let (le, lw) = compare::walk_local(left, &cancel);
-    let (re, rw) = compare::walk_local(right, &cancel);
-    let mut result = compare::compare_trees(&le, &re);
-    result.warnings.extend(lw);
-    result.warnings.extend(rw);
-    result
 }
 
 /// 한 항목(파일 또는 그 아래 전체)을 올릴 파일·폴더 목록으로 뽑는다(폴더 비교의 `→`).
