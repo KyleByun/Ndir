@@ -499,7 +499,7 @@ a folder or file, press `Alt-P`, then pick the one to compare it with.
   line ends counts as the same. A progress window is shown meanwhile; `Esc` cancels.
 - **Copying**: `Right` / `Left`, or a click on the `→` / `←` arrows in the middle, copies the
   item to the other side after a confirmation. `Alt+Right` / `Alt+Left` copies a whole folder.
-- **Several files**: mark them with `Space` and press `Ctrl-C` (or `Right` / `Left`). `Ctrl-C`
+- **Several files or folders**: mark them with `Space` and press `Ctrl-C` (or `Right` / `Left`). `Ctrl-C`
   copies from the focused side to the other one; `Tab` changes the side. Nothing marked means
   the item under the cursor.
 - **While copying**, the compare stays open and shows which file is being copied
@@ -568,8 +568,9 @@ locally and file `B` marked on the server gives a list with `A` and `B` only.
 ![Picking the server folder to compare with](docs/network-pick.png)
 
 Folder compare, local on the left and server on the right. `Right` uploads an item, `Left`
-downloads it. `c` compares the **contents** of every file that differs in size or date and marks
-each one `=` or `≠` in place; nothing is copied:
+downloads it. `c` compares **contents** and marks each file `=` or `≠` in place; nothing is copied.
+It compares the files and folders selected with `Space` (even those that look the same), or every
+file that is not the same when nothing is selected:
 
 ![Local folder compared with a server folder](docs/network-compare-folder.png)
 
@@ -755,9 +756,10 @@ The details:
   cursor bar is drawn in **dark red** and its header grey. The list moves the cursor inside the
   visible page without scrolling and only scrolls once the cursor leaves it (down at the
   bottom, up at the top). When both folders are local, the header row shows the two full
-  folder paths instead of `LOCAL` / `REMOTE`. For a server folder compare `c`
-  compares the contents of the files (on both sides) whose size or date differs and updates the list
-  in place — same contents become `=`, a CR-only difference included; `Esc` stops it and keeps the
+  folder paths instead of `LOCAL` / `REMOTE`. `c` compares the
+  contents of the files that are on both sides — those selected with `Space`, a selected folder
+  meaning everything in it; with nothing selected, only the files that are not the same (all of them
+  when the compare was opened on chosen items) — and updates the list in place: same contents become `=`, a CR-only difference included; `Esc` stops it and keeps the
   list — and `a` uploads every local file to the compared remote folder. To upload only some files,
   mark them with `Space` and press `Ctrl-C`. `Esc` closes the window (and
   `Esc` while the compare is still running cancels it). Folders that could not be read are
@@ -1353,7 +1355,7 @@ JSON 파일(`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, 줄마다 �
   봅니다. 비교하는 동안 진행 창이 뜨고 `Esc` 로 취소합니다.
 - **복사**: `Right` / `Left` 나 가운데 `→` / `←` 화살표 클릭으로, 확인을 거쳐 반대쪽에
   복사합니다. `Alt+Right` / `Alt+Left` 는 폴더를 통째로 복사합니다.
-- **여러 파일**: `Space` 로 표시하고 `Ctrl-C`(또는 `Right` / `Left`)를 누릅니다. `Ctrl-C` 는
+- **여러 파일·폴더**: `Space` 로 표시하고 `Ctrl-C`(또는 `Right` / `Left`)를 누릅니다. `Ctrl-C` 는
   포커스가 있는 쪽에서 반대쪽으로 복사하며, `Tab` 으로 쪽을 바꿉니다. 표시가 없으면 커서
   항목을 복사합니다.
 - **복사하는 동안** 비교 창은 그대로 열려 있고, 몇 번째 파일인지(`File 2 of 5`), 그 파일이
@@ -1420,8 +1422,8 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
 ![비교할 서버 폴더 고르기](docs/network-pick.png)
 
 폴더 비교 — 왼쪽이 로컬, 오른쪽이 서버입니다. `Right` 는 올리기, `Left` 는 내려받기, `c` 는
-크기나 날짜가 다른 파일을 모두 **내용**으로 비교해 그 자리에서 `=` 나 `≠` 로 표시합니다(복사하지
-않습니다).
+**내용**을 비교해 그 자리에서 `=` 나 `≠` 로 표시합니다(복사하지 않습니다). `Space` 로 표시한
+파일·폴더를 비교하고(같아 보이는 것도), 표시가 없으면 같지 않은 파일만 모두 비교합니다.
 
 ![로컬 폴더와 서버 폴더 비교](docs/network-compare-folder.png)
 
@@ -1575,8 +1577,9 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   그리고 머리줄은 회색으로 그립니다.
   목록은 커서가 보이는 화면 안에서는 커서만 움직이고(스크롤하지 않음) 화면 밖으로 나갈 때만
   따라 내려가거나(맨 아래) 올라갑니다(맨 위). 두 폴더가 모두 로컬이면 머리줄에 `LOCAL`/`REMOTE`
-  대신 두 폴더의 전체 경로를 보여 줍니다. 서버 폴더 비교에서 `c` 는
-  양쪽에 있으면서 크기나 날짜가 다른 파일의 내용을 비교해 목록을 그 자리에서 바꿉니다 — 내용이
+  대신 두 폴더의 전체 경로를 보여 줍니다. `c` 는 양쪽에
+  있는 파일의 내용을 비교해 목록을 그 자리에서 바꿉니다. `Space` 로 표시한 것(폴더면 그 안 전부)을
+  비교하고, 표시가 없으면 같지 않은 파일만(항목을 골라서 연 비교면 전부) 비교합니다 — 내용이
   같으면(CR 만 달라도) `=` 가 되고, `Esc` 로 멈추면 목록은 그대로입니다. `a` 는 모든 로컬 파일을
   비교한 원격 폴더로 올립니다. 일부만 올리려면 `Space` 로 표시하고 `Ctrl-C` 를 누릅니다.
   `Esc` 로 닫습니다(비교가 도는 중 `Esc` 는 취소).

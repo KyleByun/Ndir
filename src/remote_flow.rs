@@ -1607,6 +1607,8 @@ impl App {
                     // 열려 있는 창의 내용만 바꾼다. 그사이 닫혔으면 다시 열지 않는다.
                     if let Some(st) = self.open_compare_mut() {
                         st.replace_result(result);
+                        // 새로 고칠 때도 이 파일들은 내용으로 비교한다.
+                        st.viewed.extend(ctx.checked.into_iter().flatten());
                         if let Some(upload) = st.upload.as_mut() {
                             // `c` 로 비교한 뒤에는 복사 뒤 새로 고침도 같은 방법으로 한다.
                             upload.opts = ctx.opts;
@@ -1819,12 +1821,17 @@ impl App {
             ),
             many => {
                 const MAX_SHOWN: usize = 8;
-                let mut m = format!("Copy {arrow} {} files to {dest} ({kind})?\n", many.len());
-                for (rel, _) in many.iter().take(MAX_SHOWN) {
-                    m.push_str(&format!("\n  {rel}"));
+                let folders = many.iter().filter(|(_, is_dir)| *is_dir).count();
+                let what = if folders > 0 { "items" } else { "files" };
+                let mut m = format!("Copy {arrow} {} {what} to {dest} ({kind})?\n", many.len());
+                for (rel, is_dir) in many.iter().take(MAX_SHOWN) {
+                    m.push_str(&format!("\n  {rel}{}", if *is_dir { "/" } else { "" }));
                 }
                 if many.len() > MAX_SHOWN {
                     m.push_str(&format!("\n  ... and {} more", many.len() - MAX_SHOWN));
+                }
+                if folders > 0 {
+                    m.push_str(&format!("\n\n{folders} folder(s) are copied whole."));
                 }
                 if replaces {
                     m.push_str("\n\nExisting files are overwritten.");
@@ -1868,7 +1875,7 @@ impl App {
     pub fn start_compare_copy(&mut self, req: CompareCopy) {
         let what = match req.items.as_slice() {
             [(rel, _)] => rel.clone(),
-            many => format!("{} files", many.len()),
+            many => format!("{} items", many.len()),
         };
         // 로컬끼리 비교.
         if let Some(right) = &req.right_local {
@@ -2249,36 +2256,44 @@ impl App {
         }
     }
 
-    /// 비교 창의 `c` — 크기나 날짜가 다른 파일을 모두 내용으로 비교해 그 자리에서 결과를 바꾼다.
-    /// 내용이 같으면 `=`, 다르면 `≠` 가 된다. 아무것도 복사하지 않는다. (26-12-31)
-    pub fn compare_changed_contents(&mut self) {
+    /// 비교 창의 `c` — 표시한 파일·폴더를, 표시가 없으면 같지 않은 파일을 모두 내용으로 비교해
+    /// 그 자리에서 `=`/`≠` 로 바꾼다. 아무것도 복사하지 않는다. (26-12-31)
+    pub fn compare_contents(&mut self) {
         let Modal::Compare(st) = &self.modal else {
             return;
         };
-        let Some(upload) = st.upload.clone().filter(|_| self.compare_job.is_none()) else {
-            return;
-        };
-        if upload.opts.contents {
-            self.status = "Already compared by contents".to_string();
+        if self.compare_job.is_some() {
             return;
         }
-        let checked = st.changed_files();
-        let viewed = st.viewed.clone();
+        let (checked, picked) = st.files_to_check();
         if checked.is_empty() {
-            self.status = "No file on both sides differs in size or date".to_string();
+            self.status = if picked {
+                "No selected file is on both sides"
+            } else {
+                "No different file on both sides - select files or folders with Space to compare them"
+            }
+            .to_string();
             return;
         }
-        let opts = CompareOptions {
-            changed_contents: true,
-            ..upload.opts
-        };
-        self.start_compare_names(
-            upload.local_root,
-            upload.remote_root,
-            upload.names,
-            opts,
-            viewed,
-        );
+        if let (Some(left), Some(right)) = (st.left_root.clone(), st.right_local.clone()) {
+            // 로컬끼리는 늘 내용으로 비교한다 — 지금 내용으로 다시 비교한다.
+            self.begin_local_compare(left, right);
+        } else if let Some(upload) = st.upload.clone() {
+            let mut opts = upload.opts;
+            let mut viewed = st.viewed.clone();
+            if picked {
+                viewed.extend(checked.iter().cloned());
+            } else {
+                opts.changed_contents = !opts.contents;
+            }
+            self.start_compare_names(
+                upload.local_root,
+                upload.remote_root,
+                upload.names,
+                opts,
+                viewed,
+            );
+        }
         if let Some(ctx) = self.compare_ctx.as_mut() {
             ctx.refresh = Some(String::new());
             ctx.checked = Some(checked);

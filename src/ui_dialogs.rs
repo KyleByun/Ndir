@@ -2940,7 +2940,7 @@ fn help_lines() -> Vec<String> {
         "  net window closed -> NCD opens: pick a folder (folder: compare it; file: open it)".to_string(),
         "  File pick: one-side tall window (opposite half), name order, first letter jumps, . hidden".to_string(),
         "  File compare: side-by-side diff (CRLF = LF, other bytes exact; tab=\\t, backslash=\\\\), F3/F4".to_string(),
-        "  Folder compare: Space selects files, Ctrl-C copies them from the focused side (Tab) to the other"
+        "  Folder compare: Space selects files or folders, Ctrl-C copies them from the focused side (Tab) to the other"
             .to_string(),
         "  Limited compare: grey ? rows are uncertain, yellow \"comparison limited\" line above the footer".to_string(),
         "  Ctrl-C / Ctrl-M / Ctrl-E open a picker: tree on top, Tab to Target".to_string(),
@@ -3045,11 +3045,11 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Enter on a file opens the file compare; Esc returns and the row shows the result, = or ≠ (F3/F4 next/prev diff)"
             .to_string(),
-        "  Folder compare: Space selects a file (even an identical one) so its copy arrows appear; ←/→ confirms over the compare"
+        "  Folder compare: Space selects a file or folder (even an identical one) so its copy arrows appear; ←/→ confirms over the compare"
             .to_string(),
         "  Folder compare focus: Tab moves the keyboard focus between sides — focused cursor bar is bright, the other dark red"
             .to_string(),
-        "  Server folder compare: c compares the contents of every file that differs in size or date (= / ≠)".to_string(),
+        "  Folder compare: c compares contents (= / ≠) - of the selected files and folders, or of every file that is not the same".to_string(),
         "  Server folder compare: a uploads every file, Esc closes (or stops the contents compare)".to_string(),
         "  Two local folders are compared by contents (CR line ends ignored); Esc cancels".to_string(),
         "  Server folder compare asks first: skip log/logs and tmp/temp folders, *.log, *.txt; compare contents (Space on/off, Enter start)"
@@ -5191,7 +5191,7 @@ fn draw_compare(
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
     let mut keys: Vec<(&str, &str)> = Vec::new();
-    if st.upload.as_ref().is_some_and(|u| !u.opts.contents) {
+    if st.right_local.is_some() || st.upload.is_some() {
         keys.push(("c", "compare contents"));
     }
     if st.choose_scope {

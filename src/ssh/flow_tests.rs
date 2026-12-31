@@ -5969,6 +5969,137 @@ fn a_viewed_file_shows_its_result_in_the_server_folder_compare() {
     let _ = std::fs::remove_dir_all(&local);
 }
 
+/// 폴더 하나와 파일 둘을 표시하고 `c` 를 누르면 크기·날짜가 같아도 그것들의 내용을 비교한다. 표시가
+/// 없으면 같지 않은 파일만, 골라서 연 비교면 전부 비교한다. (26-12-31)
+#[test]
+fn c_compares_the_selected_files_and_folders() {
+    use crate::ssh::compare::{CompareOptions, CompareState as CS};
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use CS::{Differs, RemoteNewer, Same};
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_cmpsel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    let remote = sshd.remote_dir("sel");
+    let old = std::time::SystemTime::now() - Duration::from_secs(1000);
+    let write = |path: std::path::PathBuf, bytes: &[u8], late: u64| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(old + Duration::from_secs(late)).unwrap();
+    };
+    for (name, l, r, late) in [
+        ("dir/in/deep.md", b"abcd", b"abXd", 0),
+        ("dir/same.md", b"abcd", b"abcd", 0),
+        ("f1.md", b"abcd", b"abXd", 0),
+        ("f2.md", b"abcd", b"abcd", 0),
+        ("f3.md", b"abcd", b"abXd", 0),
+        ("late.md", b"abcd", b"abcd", 100),
+    ] {
+        write(local.join(name), l, 0);
+        write(remote.join(name), r, late);
+    }
+    let mut app = setup(&sshd, &local);
+    open_remote_compare(&mut app, &local, &remote);
+    let key = |app: &mut App, code: KeyCode| press(app, code, KeyModifiers::NONE);
+    let states = |app: &mut App| -> Vec<CS> {
+        let rows = compare_state(app).result.rows.iter();
+        let rows = rows.filter(|r| r.on_both_as_files());
+        rows.map(|r| r.state).collect()
+    };
+    assert_eq!(
+        states(&mut app),
+        [Same, Same, Same, Same, Same, RemoteNewer]
+    );
+
+    // 접힌 줄: dir, f1, f2, f3, late — 앞의 셋을 표시한다.
+    for _ in 0..3 {
+        key(&mut app, KeyCode::Char(' '));
+        key(&mut app, KeyCode::Down);
+    }
+    assert_eq!(compare_state(&mut app).marked.len(), 3, "폴더도 표시된다");
+    key(&mut app, KeyCode::Char('c'));
+    assert!(app.checking_contents(), "{}", app.status);
+    wait_inside_compare(&mut app);
+    assert_eq!(
+        app.status,
+        "Contents of 4 file(s) compared: 2 same, 2 different"
+    );
+    let want = [Differs, Same, Differs, Same, Same, RemoteNewer];
+    assert_eq!(states(&mut app), want, "표시하지 않은 f3·late 는 그대로");
+    let mut marked: Vec<String> = compare_state(&mut app).marked.iter().cloned().collect();
+    marked.sort();
+    assert_eq!(marked, ["dir", "f1.md"], "같아진 표시만 지운다");
+
+    // 표시한 폴더와 파일을 함께 복사한다. 폴더 안의 표시는 두 번 복사하지 않는다.
+    let st = compare_state(&mut app);
+    st.marked.insert("dir/in/deep.md".to_string());
+    assert_eq!(st.copy_items(true, true).0.len(), 2);
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    match &app.modal {
+        Modal::Confirm(st) => assert!(
+            st.message.contains("2 items") && st.message.contains("1 folder(s) are copied whole"),
+            "{}",
+            st.message
+        ),
+        other => panic!("확인창이어야 한다: {}", modal_name(other)),
+    }
+    key(&mut app, KeyCode::Char('y'));
+    wait_inside_compare(&mut app);
+    let deep = std::fs::read(remote.join("dir/in/deep.md")).unwrap();
+    assert_eq!(deep, b"abcd", "{}", app.status);
+    assert_eq!(
+        states(&mut app),
+        [Same, Same, Same, Same, Same, RemoteNewer]
+    );
+    assert!(compare_state(&mut app).marked.is_empty());
+
+    // 표시가 없으면 같지 않은 파일(late)만 비교한다 — f3 는 그대로다.
+    key(&mut app, KeyCode::Char('c'));
+    wait_inside_compare(&mut app);
+    assert_eq!(
+        app.status,
+        "Contents of 1 file(s) compared: 1 same, 0 different"
+    );
+    assert_eq!(states(&mut app), [Same; 6]);
+    key(&mut app, KeyCode::Char('c'));
+    assert!(app.compare_job.is_none() && app.status.contains("Space"));
+    key(&mut app, KeyCode::Esc);
+
+    // 목록에서 골라 연 비교는 고른 것이 곧 지정한 것이다.
+    write(remote.join("dir/in/deep.md"), b"abXd", 50);
+    write(local.join("dir/in/deep.md"), b"abcd", 50);
+    let names = ["dir", "f2.md", "f3.md"].map(String::from).to_vec();
+    let names = Some(names);
+    let to = remote.to_string_lossy().to_string();
+    app.begin_compare_names(local.clone(), to, names, CompareOptions::default());
+    wait_for(&mut app, |a| matches!(a.modal, Modal::Compare(_)), "result");
+    assert_eq!(states(&mut app), [Same; 4]);
+    key(&mut app, KeyCode::Char('c'));
+    wait_inside_compare(&mut app);
+    assert_eq!(states(&mut app), [Differs, Same, Same, Differs]);
+    drop(app);
+
+    // 로컬 폴더끼리도 표시하고 `c` 를 누르면 지금 내용으로 다시 비교한다.
+    let mut app = App::new(Config::load(), Some(local.clone()));
+    app.local_compare_now(local.clone(), remote.clone());
+    let at = states(&mut app).len() - 1;
+    assert_eq!(states(&mut app)[at], Same);
+    write(remote.join("late.md"), b"XXXX", 0);
+    compare_state(&mut app).set_sel(4);
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Char('c'));
+    assert!(app.checking_contents(), "{}", app.status);
+    wait_inside_compare(&mut app);
+    assert_eq!(
+        app.status,
+        "Contents of 1 file(s) compared: 0 same, 1 different"
+    );
+    assert_eq!(states(&mut app)[at], Differs);
+    let _ = std::fs::remove_dir_all(&local);
+}
+
 /// 로컬 폴더끼리의 비교에서 파일을 고쳐 저장하면 그 줄이 바로 바뀐다. 없던 쪽에 저장하면 다시
 /// 비교한다. (26-12-31)
 #[test]

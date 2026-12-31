@@ -2149,17 +2149,12 @@ impl App {
             }
             // Tab — 왼쪽(로컬)·오른쪽(원격) 칸 사이에 키보드 포커스를 옮긴다.
             KeyCode::Tab | KeyCode::BackTab => st.focus_right = !st.focus_right,
-            // Space — 파일을 표시(선택)한다. 표시한 줄은 같은 파일이어도 복사 화살표가 뜬다.
+            // Space — 파일이나 폴더를 표시(선택)한다. 표시한 줄은 같아도 복사 화살표가 뜬다.
             KeyCode::Char(' ') => {
                 if let Some(v) = visible.get(sel) {
-                    let row = &st.result.rows[v.row];
-                    let is_dir = row.local.as_ref().is_some_and(|e| e.is_dir)
-                        || row.remote.as_ref().is_some_and(|e| e.is_dir);
-                    if !is_dir {
-                        let rel = row.rel.clone();
-                        if !st.marked.remove(&rel) {
-                            st.marked.insert(rel);
-                        }
+                    let rel = st.result.rows[v.row].rel.clone();
+                    if !st.marked.remove(&rel) {
+                        st.marked.insert(rel);
                     }
                 }
             }
@@ -2243,9 +2238,9 @@ impl App {
                     st.sel = pos;
                 }
             }
-            KeyCode::Char('c') | KeyCode::Char('C') if st.upload.is_some() => {
+            KeyCode::Char('c') | KeyCode::Char('C') => {
                 self.modal = Modal::Compare(st);
-                self.compare_changed_contents();
+                self.compare_contents();
                 return None;
             }
             KeyCode::Char('a') | KeyCode::Char('A') if st.choose_scope => {

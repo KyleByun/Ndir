@@ -1775,7 +1775,7 @@ pub struct CompareState {
     pub top: usize,
     /// 목록에 보이는 줄 수(그릴 때 채운다 — PageUp/PageDown·스크롤 판정에 쓴다).
     pub page: usize,
-    /// 스페이스로 표시(선택)한 항목의 rel — 같은 파일도 복사할 수 있게 화살표를 띄운다.
+    /// 스페이스로 표시(선택)한 파일·폴더의 rel — 같아도 복사할 수 있게 화살표를 띄운다.
     pub marked: HashSet<String>,
     /// 키보드 포커스가 오른쪽(원격) 칸에 있는지 — 기본은 왼쪽(로컬). Tab 으로 뒤집는다.
     /// 포커스가 있는 쪽은 선택 막대가 밝게(현재 선택 색), 없는 쪽은 어두운 빨강으로 그린다.
@@ -1905,12 +1905,27 @@ impl CompareState {
         self.adjust_top();
     }
 
-    /// `c` 로 내용을 비교할 파일들 — 양쪽에 있고 크기나 날짜가 다른 것. (26-12-31)
-    pub fn changed_files(&self) -> HashSet<String> {
+    /// `c` 로 내용을 비교할 파일들(양쪽에 있는 것)과, 사용자가 지정한 것인지. 표시한 파일과 표시한
+    /// 폴더 아래 전부, 표시가 없으면 골라서 연 비교는 전부, 아니면 같지 않은 것만이다. (26-12-31)
+    pub fn files_to_check(&self) -> (HashSet<String>, bool) {
+        let named = self.upload.as_ref().is_some_and(|u| u.names.is_some());
+        let picked = named || !self.marked.is_empty();
+        let wanted = |r: &crate::ssh::compare::CompareRow| {
+            if !self.marked.is_empty() {
+                self.marked.contains(&r.rel) || self.in_marked_folder(&r.rel)
+            } else {
+                named || r.state != crate::ssh::compare::CompareState::Same
+            }
+        };
         let rows = self.result.rows.iter();
-        rows.filter(|r| r.state != crate::ssh::compare::CompareState::Same && r.on_both_as_files())
-            .map(|r| r.rel.clone())
-            .collect()
+        let rows = rows.filter(|r| r.on_both_as_files() && wanted(r));
+        (rows.map(|r| r.rel.clone()).collect(), picked)
+    }
+
+    /// 위에 표시한 폴더가 있는지. (26-12-31)
+    fn in_marked_folder(&self, rel: &str) -> bool {
+        rel.match_indices('/')
+            .any(|(at, _)| self.marked.contains(&rel[..at]))
     }
 
     /// 커서 항목의 상대 경로. (26-12-31)
@@ -1944,13 +1959,12 @@ impl CompareState {
             .get(self.sel)
             .map(|v| self.result.rows[v.row].rel.clone());
         self.result = result;
-        let different: HashSet<&str> = self
-            .result
-            .rows
-            .iter()
-            .filter(|r| r.state.is_different())
-            .map(|r| r.rel.as_str())
-            .collect();
+        let mut different: HashSet<&str> = HashSet::new();
+        for row in self.result.rows.iter().filter(|r| r.state.is_different()) {
+            different.insert(&row.rel);
+            // 안에 다른 것이 있는 폴더도 다른 항목이다.
+            different.extend(row.rel.match_indices('/').map(|(at, _)| &row.rel[..at]));
+        }
         self.marked.retain(|rel| different.contains(rel.as_str()));
         let pos = current.and_then(|rel| {
             self.visible_rows()
@@ -1970,7 +1984,8 @@ impl CompareState {
             self.result
                 .rows
                 .iter()
-                .filter(|r| self.marked.contains(&r.rel))
+                // 표시한 폴더 안의 것은 폴더와 함께 복사되므로 따로 넣지 않는다.
+                .filter(|r| self.marked.contains(&r.rel) && !self.in_marked_folder(&r.rel))
                 .filter(|r| self.hidden || !rel_is_hidden(&r.rel))
                 .collect()
         } else {
