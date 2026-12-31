@@ -591,6 +591,18 @@ impl DiffState {
         join_lines(&self.right_lines)
     }
 
+    /// 저장을 마친 두 파일의 내용이 같은지(줄 끝 CR 은 무시). 저장하지 않은 쪽은 처음 내용이다. (26-12-31)
+    pub fn same_after_save(&self, left_saved: bool, right_saved: bool) -> bool {
+        let (left, right) = (self.left_bytes(), self.right_bytes());
+        let left = if left_saved { &left } else { &self.orig_left };
+        let right = if right_saved {
+            &right
+        } else {
+            &self.orig_right
+        };
+        FileDiff::build_bytes(left, right).hunks.is_empty()
+    }
+
     /// 왼쪽 문서가 처음 연 내용과 다른가.
     pub fn left_changed(&self) -> bool {
         self.left_bytes() != self.orig_left

@@ -568,7 +568,8 @@ locally and file `B` marked on the server gives a list with `A` and `B` only.
 ![Picking the server folder to compare with](docs/network-pick.png)
 
 Folder compare, local on the left and server on the right. `Right` uploads an item, `Left`
-downloads it, `c` uploads everything that changed:
+downloads it. `c` compares the **contents** of every file that differs in size or date and marks
+each one `=` or `≠` in place; nothing is copied:
 
 ![Local folder compared with a server folder](docs/network-compare-folder.png)
 
@@ -730,7 +731,9 @@ The details:
   a folder whose contents changed is **bright red**, and a folder that exists on one side
   only is blue like an added file. Put the cursor on a file and press `Enter` to open a
   **file compare** (the side-by-side diff of the two copies); `Esc` returns to the folder
-  compare with the fold state and selection kept. Between the two panes is a **three-cell
+  compare with the fold state and selection kept, and the row shows what the file compare found:
+  `=` when nothing differs (a different date or CR line ends do not count), `≠` when something does,
+  also after you edited and saved. Between the two panes is a **three-cell
   strip divided by vertical lines**: `│ → │ =·≠ │ ← │` — left cell the copy-right arrow,
   middle `=` (same) or `≠` (different), right cell the copy-left arrow. The **arrows show
   only on rows whose content/size/type really differ** (one side only, size differs, type
@@ -752,8 +755,11 @@ The details:
   cursor bar is drawn in **dark red** and its header grey. The list moves the cursor inside the
   visible page without scrolling and only scrolls once the cursor leaves it (down at the
   bottom, up at the top). When both folders are local, the header row shows the two full
-  folder paths instead of `LOCAL` / `REMOTE`. For a folder compare `c` uploads the changed files and `a`
-  uploads every local file to the compared remote folder; `Esc` closes the window (and
+  folder paths instead of `LOCAL` / `REMOTE`. For a server folder compare `c`
+  compares the contents of the files (on both sides) whose size or date differs and updates the list
+  in place — same contents become `=`, a CR-only difference included; `Esc` stops it and keeps the
+  list — and `a` uploads every local file to the compared remote folder. To upload only some files,
+  mark them with `Space` and press `Ctrl-C`. `Esc` closes the window (and
   `Esc` while the compare is still running cancels it). Folders that could not be read are
   never dropped silently: the window shows a yellow `… not read or followed — press w for
   details: …` line, **`w`** opens the full list of every unreadable path with its reason
@@ -1414,7 +1420,8 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
 ![비교할 서버 폴더 고르기](docs/network-pick.png)
 
 폴더 비교 — 왼쪽이 로컬, 오른쪽이 서버입니다. `Right` 는 올리기, `Left` 는 내려받기, `c` 는
-바뀐 파일을 모두 올립니다.
+크기나 날짜가 다른 파일을 모두 **내용**으로 비교해 그 자리에서 `=` 나 `≠` 로 표시합니다(복사하지
+않습니다).
 
 ![로컬 폴더와 서버 폴더 비교](docs/network-compare-folder.png)
 
@@ -1549,6 +1556,8 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   폴더는 **어두운 빨강**, 안에 바뀐 항목이 있는 폴더는 **밝은 빨강**, 한쪽에만 새로 생긴 폴더는
   파일처럼 푸르게 칠합니다. 파일 줄에 커서를 두고 `Enter` 를 누르면 두 사본을 **파일 비교**(좌우
   차이 화면)로 열고, `Esc` 를 누르면 접기·펼침과 선택을 그대로 둔 채 폴더 비교로 돌아옵니다.
+  돌아오면 본 결과가 그 줄에 반영됩니다 — 다른 곳이 없으면(날짜나 줄 끝 CR 만 다르면) `=`, 있으면
+  `≠` 이고, 고쳐서 저장한 결과도 마찬가지입니다.
   두 칸 사이에는 **세로선으로 구분된 3칸 띠**(`│ → │ =·≠ │ ← │`)가 있습니다 — 왼쪽 칸은 오른쪽으로
   복사 화살표, 가운데는 `=`(같음) 또는 `≠`(다름), 오른쪽 칸은 왼쪽으로 복사 화살표입니다.
   **화살표는 실제로 다른 줄에만** 뜹니다 — 한쪽에만 있는 항목, 크기 다름, 종류(파일↔폴더) 다름,
@@ -1566,8 +1575,11 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   그리고 머리줄은 회색으로 그립니다.
   목록은 커서가 보이는 화면 안에서는 커서만 움직이고(스크롤하지 않음) 화면 밖으로 나갈 때만
   따라 내려가거나(맨 아래) 올라갑니다(맨 위). 두 폴더가 모두 로컬이면 머리줄에 `LOCAL`/`REMOTE`
-  대신 두 폴더의 전체 경로를 보여 줍니다. 폴더 비교에서는 `c` 로 바뀐 것만, `a` 로 모든 로컬
-  파일을 비교한 원격 폴더로 올리고 `Esc` 로 닫습니다(비교가 도는 중 `Esc` 는 취소).
+  대신 두 폴더의 전체 경로를 보여 줍니다. 서버 폴더 비교에서 `c` 는
+  양쪽에 있으면서 크기나 날짜가 다른 파일의 내용을 비교해 목록을 그 자리에서 바꿉니다 — 내용이
+  같으면(CR 만 달라도) `=` 가 되고, `Esc` 로 멈추면 목록은 그대로입니다. `a` 는 모든 로컬 파일을
+  비교한 원격 폴더로 올립니다. 일부만 올리려면 `Space` 로 표시하고 `Ctrl-C` 를 누릅니다.
+  `Esc` 로 닫습니다(비교가 도는 중 `Esc` 는 취소).
   읽지 못한 폴더는 조용히 빼지 않습니다 — 창 아래 노란 줄에 `읽지 못함 — w 로 상세` 와 첫
   경로를 보여 주고 **`w`** 를 누르면 모든 경로와 원인을 전체 목록으로 보여 줍니다(그릴
   때마다 창 폭에 맞춰 다시 접고, 스크롤 가능하며, 경로 안의 공백도 그대로 보존). 업로드

@@ -2041,7 +2041,7 @@ impl App {
         None
     }
 
-    /// compare 결과 창 — 스크롤, c(변경분)/a(전체) 업로드, Esc 취소.
+    /// compare 결과 창 — 스크롤, c(다른 파일의 내용 비교), a(전체 업로드), Esc 닫기.
     fn key_compare(
         &mut self,
         mut st: crate::remote_ui::CompareState,
@@ -2067,6 +2067,15 @@ impl App {
                 _ => false,
             };
             if !browse || ctrl {
+                return Some(Modal::Compare(st));
+            }
+            if key.code == KeyCode::Esc && self.checking_contents() {
+                // `c` 로 시작한 내용 비교만 멈추고, 창과 이전 결과는 그대로 둔다.
+                self.cancel_compare_job();
+                self.status = "Contents compare cancelled".to_string();
+                if let Some(net) = self.net.as_mut() {
+                    net.status.clear();
+                }
                 return Some(Modal::Compare(st));
             }
         } else {
@@ -2234,14 +2243,14 @@ impl App {
                     st.sel = pos;
                 }
             }
-            KeyCode::Char('c') | KeyCode::Char('C') if st.choose_scope => {
+            KeyCode::Char('c') | KeyCode::Char('C') if st.upload.is_some() => {
                 self.modal = Modal::Compare(st);
-                self.compare_start_upload(crate::ssh::compare::UploadScope::Changed);
+                self.compare_changed_contents();
                 return None;
             }
             KeyCode::Char('a') | KeyCode::Char('A') if st.choose_scope => {
                 self.modal = Modal::Compare(st);
-                self.compare_start_upload(crate::ssh::compare::UploadScope::All);
+                self.compare_start_upload();
                 return None;
             }
             // 경고 상세 — 업로드 여부와 관계없이 읽지 못한 모든 경로와 원인을 보여 준다.

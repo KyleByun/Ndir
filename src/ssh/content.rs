@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt;
 
-use super::compare::{CompareProgress, CompareResult, CompareState, WalkSide, WalkWarning};
+use super::compare::{
+    CompareProgress, CompareResult, CompareRow, CompareState, WalkSide, WalkWarning,
+};
 use super::connect::Connection;
 use super::{remote_join, sftp, SshError};
 
@@ -422,9 +424,10 @@ struct Pair {
     right_mtime: Option<u64>,
 }
 
-/// 비교 결과에서 내용을 견줄 줄을 뽑는다. (26-12-31)
-fn pairs_of(result: &CompareResult) -> Vec<Pair> {
+/// 비교 결과에서 내용을 견줄 줄(`wanted`)을 뽑는다. (26-12-31)
+fn pairs_of(result: &CompareResult, wanted: &dyn Fn(&CompareRow) -> bool) -> Vec<Pair> {
     let rows = result.rows.iter().enumerate();
+    let rows = rows.filter(|(_, r)| wanted(r));
     rows.filter_map(|(row, r)| match (&r.local, &r.remote) {
         (Some(l), Some(m)) if !l.is_dir && !m.is_dir => Some(Pair {
             row,
@@ -462,7 +465,7 @@ pub fn compare_local(
     cancel: &AtomicBool,
     progress: &SharedProgress,
 ) {
-    let pairs = pairs_of(result);
+    let pairs = pairs_of(result, &|_| true);
     let bytes = pairs.iter().map(|p| p.left_size + p.right_size).sum();
     begin_phase(progress, "Comparing contents", pairs.len() as u64, bytes);
     for p in &pairs {
@@ -489,19 +492,21 @@ pub fn compare_local(
 
 /// 로컬 폴더와 서버 폴더의 파일 내용을 견준다. 인덱스에 있는(바뀌지 않은) 파일은 읽지 않고,
 /// 로컬을 먼저 읽어 크기만으로 다른 것이 확실하면 서버 파일은 내려받지 않는다. 파일 하나를
-/// 못 읽으면 경고로 남기고 계속하며, 연결이 끊겼으면 오류로 끝낸다. (26-12-31)
+/// 못 읽으면 경고로 남기고 계속하며, 연결이 끊겼으면 오류로 끝낸다. `wanted` 인 파일만
+/// 견준다. (26-12-31)
 #[allow(clippy::too_many_arguments)]
 pub fn compare_remote(
     conn: &Connection,
     session: &Arc<SftpSession>,
     local_root: &Path,
     remote_root: &str,
+    wanted: &dyn Fn(&CompareRow) -> bool,
     result: &mut CompareResult,
     index: &mut CompareIndex,
     cancel: &Arc<AtomicBool>,
     progress: &SharedProgress,
 ) -> Result<(), SshError> {
-    let pairs = pairs_of(result);
+    let pairs = pairs_of(result, wanted);
     let bytes = pairs.iter().map(|p| p.left_size).sum();
     begin_phase(progress, "Reading local", pairs.len() as u64, bytes);
     // 읽는 동안에도 연결이 살아 있게(응답을 처리하게) 다른 스레드에서 읽는다.

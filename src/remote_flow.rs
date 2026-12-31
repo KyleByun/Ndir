@@ -3,6 +3,7 @@
 //! 상태 기계는 `App` 의 필드(`net`, `net_conn`, `remote`, `compare_job`, `compare_pick`,
 //! `compare_ctx`)에 있고, 여기에는 그 전이를 다루는 메서드만 둔다(App 의 다른 모듈과 같은 방식).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::app::{App, ConfirmAction, ConfirmState, Modal};
@@ -12,7 +13,7 @@ use crate::remote_ui::{
     ServerAuthState, ServerPickState,
 };
 use crate::servers::{AuthKind, ServerDef};
-use crate::ssh::compare::{CompareOptions, UploadScope};
+use crate::ssh::compare::CompareOptions;
 use crate::ssh::connect::{Credentials, Secret, Target, DEFAULT_TIMEOUT_MS};
 use crate::ssh::session::{RemoteEvent, RemoteSession};
 use crate::ssh::transfer::{
@@ -1229,13 +1230,25 @@ impl App {
     }
 
     /// 두 폴더를 비교한다(로컬 폴더 ↔ 원격 폴더). `names` 가 있으면 그 이름의 파일·폴더만
-    /// 비교한다. 결과 창에서 c/a 로 올릴 수도 있다. (26-12-30)
+    /// 비교한다. 결과 창에서 a 로 올릴 수도 있다. (26-12-30)
     pub fn begin_compare_names(
         &mut self,
         local_dir: PathBuf,
         remote_dir: String,
         names: Option<Vec<String>>,
         opts: CompareOptions,
+    ) {
+        self.start_compare_names(local_dir, remote_dir, names, opts, HashSet::new());
+    }
+
+    /// `begin_compare_names` 와 같고, `viewed` 의 파일은 늘 내용으로 비교한다. (26-12-31)
+    fn start_compare_names(
+        &mut self,
+        local_dir: PathBuf,
+        remote_dir: String,
+        names: Option<Vec<String>>,
+        opts: CompareOptions,
+        viewed: HashSet<String>,
     ) {
         let Some(auth) = self.remote_auth() else {
             return;
@@ -1270,12 +1283,14 @@ impl App {
             right_local: None,
             title,
             refresh: None,
+            checked: None,
         });
         let req = CompareRequest {
             local_root: local_dir,
             remote_root: remote_dir,
             names,
             opts,
+            viewed,
             index_root: crate::ssh::content::index_root(),
         };
         self.compare_job = Some(spawn_compare(auth, req));
@@ -1416,7 +1431,8 @@ impl App {
         left_target: Option<crate::diff::DiffSideTarget>,
         right_target: Option<crate::diff::DiffSideTarget>,
     ) {
-        if left.contains(&0) || right.contains(&0) {
+        let binary = left.contains(&0) || right.contains(&0);
+        if binary {
             let msg = if left == right {
                 format!(
                     "{left_name} ↔ {right_name}\nBinary files are identical ({} bytes)",
@@ -1429,7 +1445,16 @@ impl App {
                     right.len()
                 )
             };
-            self.open_message("Compare", &msg);
+            // 폴더 비교에서 열었으면 안내를 닫을 때 그 화면으로 돌아간다.
+            match self.compare_back.take() {
+                Some(mut back) => {
+                    if let Some(rel) = back.current_rel() {
+                        back.set_viewed(&rel, left == right);
+                    }
+                    self.open_message_over("Compare", &msg, Modal::Compare(*back));
+                }
+                None => self.open_message("Compare", &msg),
+            }
             return;
         }
         // 손실 없는 바이트 비교 — 줄 끝·마지막 개행·잘못된 UTF-8 도 그대로 견준다.
@@ -1437,6 +1462,12 @@ impl App {
         let mut st = crate::diff::DiffState::new(left_name, right_name, left, right);
         st.left_target = left_target;
         st.right_target = right_target;
+        // 폴더 비교에서 열었으면 본 결과를 그 줄에 적어 둔다 — 닫으면 바로 보인다. (26-12-31)
+        if let Some(back) = self.compare_back.as_mut() {
+            if let Some(rel) = back.current_rel() {
+                back.set_viewed(&rel, st.diff.hunks.is_empty());
+            }
+        }
         self.modal = Modal::FileDiff(st);
     }
 
@@ -1519,6 +1550,7 @@ impl App {
             right_local: Some(right.clone()),
             title,
             refresh: None,
+            checked: None,
         });
         self.compare_job = Some(spawn_local_compare(left, right));
     }
@@ -1568,10 +1600,17 @@ impl App {
                     pane.busy = pane.pending.is_some() || pane.refresh_path.is_some();
                     pane.status.clear();
                 }
-                if let Some(summary) = ctx.refresh {
+                if let Some(mut summary) = ctx.refresh {
+                    if let Some(checked) = &ctx.checked {
+                        summary = checked_summary(&result, checked);
+                    }
                     // 열려 있는 창의 내용만 바꾼다. 그사이 닫혔으면 다시 열지 않는다.
                     if let Some(st) = self.open_compare_mut() {
                         st.replace_result(result);
+                        if let Some(upload) = st.upload.as_mut() {
+                            // `c` 로 비교한 뒤에는 복사 뒤 새로 고침도 같은 방법으로 한다.
+                            upload.opts = ctx.opts;
+                        }
                     }
                     self.status = summary;
                     return true;
@@ -1658,19 +1697,16 @@ impl App {
         }
     }
 
-    /// 비교 창에서 복사할 항목들의 옛 해시를 인덱스에서 지운다(내용 비교일 때만). (26-12-31)
+    /// 비교 창에서 복사할 항목들의 옛 해시를 인덱스에서 지운다. (26-12-31)
     fn forget_compared<'a>(
         upload: &CompareUpload,
         auth: &UploadAuth,
         rels: impl Iterator<Item = &'a str>,
     ) {
-        if upload.opts.contents {
-            let root = crate::ssh::content::index_root();
-            let (remote, local) = (&upload.remote_root, &upload.local_root);
-            let mut index =
-                crate::ssh::content::CompareIndex::open(&root, &auth.target, remote, local);
-            index.forget(&rels.collect());
-        }
+        let root = crate::ssh::content::index_root();
+        let (remote, local) = (&upload.remote_root, &upload.local_root);
+        let mut index = crate::ssh::content::CompareIndex::open(&root, &auth.target, remote, local);
+        index.forget(&rels.collect());
     }
 
     /// 비교 창에서 시작한 작업이 끝났을 때 창을 닫지 않고 다시 비교한다. 요약은 창 아래 줄에,
@@ -1679,6 +1715,7 @@ impl App {
         let Modal::Compare(st) = &self.modal else {
             return;
         };
+        let viewed = st.viewed.clone();
         let summary = std::mem::take(&mut self.status);
         if let (Some(left), Some(right)) = (st.left_root.clone(), st.right_local.clone()) {
             self.begin_local_compare(left, right);
@@ -1689,11 +1726,12 @@ impl App {
             // 비교 창을 닫았을 때 원격 목록에도 새 파일이 보이게 함께 다시 읽는다.
             if let Some(path) = self.net.as_ref().map(|p| p.path.clone()) {
                 self.remote_list(&path);
-                self.begin_compare_names(
+                self.start_compare_names(
                     upload.local_root,
                     upload.remote_root,
                     upload.names,
                     upload.opts,
+                    viewed,
                 );
             }
             match self.compare_ctx.as_mut() {
@@ -1956,17 +1994,55 @@ impl App {
     /// 파일 비교 저장을 마무리한다 — 저장하기로 한 쪽을 쓰고, 확인창 아래 화면으로 돌아간다.
     fn finish_diff_save(&mut self, flow: DiffSaveFlow) {
         let st = flow.st;
-        if flow.save_left {
-            if let Some(target) = st.left_target.clone() {
-                self.save_diff_side(&target, &st.left_bytes(), &st.left_title);
-            }
+        let (mut left_saved, mut right_saved) = (false, false);
+        if let Some(target) = st.left_target.as_ref().filter(|_| flow.save_left) {
+            left_saved = self.save_diff_side(target, &st.left_bytes(), &st.left_title);
         }
-        if flow.save_right {
-            if let Some(target) = st.right_target.clone() {
-                self.save_diff_side(&target, &st.right_bytes(), &st.right_title);
-            }
+        if let Some(target) = st.right_target.as_ref().filter(|_| flow.save_right) {
+            right_saved = self.save_diff_side(target, &st.right_bytes(), &st.right_title);
         }
         self.close_file_diff();
+        self.show_saved_diff(&st, left_saved, right_saved);
+    }
+
+    /// 파일 비교에서 저장한 결과를 돌아온 폴더 비교의 그 줄에 반영한다. 서버로 올리는 중이면
+    /// 작업이 끝난 뒤 새로 고치면서 내용으로 다시 비교한다. (26-12-31)
+    fn show_saved_diff(&mut self, st: &crate::diff::DiffState, left: bool, right: bool) {
+        if !(left || right) || self.task.is_some() {
+            return;
+        }
+        let Modal::Compare(back) = &mut self.modal else {
+            return;
+        };
+        let Some(rel) = back.current_rel() else {
+            return;
+        };
+        let mut rows = back.result.rows.iter_mut();
+        let Some(row) = rows.find(|r| r.rel == rel && r.on_both_as_files()) else {
+            // 한쪽에만 있던 파일이 새로 생겼다 — 위 폴더까지 바뀔 수 있어 다시 비교한다.
+            self.refresh_compare("");
+            return;
+        };
+        let sides = [
+            (left, &st.left_target, &mut row.local),
+            (right, &st.right_target, &mut row.remote),
+        ];
+        for (saved, target, entry) in sides {
+            if let (true, Some(crate::diff::DiffSideTarget::Local(path)), Some(entry)) =
+                (saved, target, entry)
+            {
+                if let Ok(md) = std::fs::metadata(path) {
+                    entry.size = md.len();
+                    let since = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH);
+                    entry.mtime = md
+                        .modified()
+                        .ok()
+                        .and_then(|t| since(t).ok())
+                        .map(|d| d.as_secs());
+                }
+            }
+        }
+        back.set_viewed(&rel, st.same_after_save(left, right));
     }
 
     /// 파일 비교를 닫는다 — 폴더 비교에서 열었으면 그 화면으로 돌아간다.
@@ -1979,20 +2055,28 @@ impl App {
     }
 
     /// 파일 비교의 한쪽 내용을 저장 대상에 쓴다(로컬은 바로, 원격은 임시 파일로 올린다).
-    fn save_diff_side(&mut self, target: &crate::diff::DiffSideTarget, bytes: &[u8], name: &str) {
+    /// 썼거나 올리기 시작했으면 true.
+    fn save_diff_side(
+        &mut self,
+        target: &crate::diff::DiffSideTarget,
+        bytes: &[u8],
+        name: &str,
+    ) -> bool {
         match target {
             crate::diff::DiffSideTarget::Local(path) => {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                match std::fs::write(path, bytes) {
-                    Ok(()) => self.status = format!("Saved {}", path.display()),
-                    Err(e) => self.status = format!("Save failed: {path:?}: {e}"),
-                }
+                let wrote = std::fs::write(path, bytes);
+                self.status = match &wrote {
+                    Ok(()) => format!("Saved {}", path.display()),
+                    Err(e) => format!("Save failed: {path:?}: {e}"),
+                };
+                wrote.is_ok()
             }
             crate::diff::DiffSideTarget::Remote { dir, name: file } => {
                 let Some(auth) = self.remote_auth() else {
-                    return;
+                    return false;
                 };
                 let temp_root = std::env::temp_dir().join(format!(
                     "ndir-diffsave-{}-{}",
@@ -2008,7 +2092,7 @@ impl App {
                     .and_then(|_| std::fs::write(&temp_file, bytes));
                 if let Err(e) = wrote {
                     self.status = format!("Save failed: {name}: {e}");
-                    return;
+                    return false;
                 }
                 let plan = UploadPlan {
                     local_root: temp_root,
@@ -2029,6 +2113,7 @@ impl App {
                 self.net_refresh = true;
                 self.status = format!("Uploading {file} to {dir}");
                 self.task = Some(spawn_upload(auth, plan));
+                true
             }
         }
     }
@@ -2164,12 +2249,57 @@ impl App {
         }
     }
 
-    /// compare 창에서 범위를 골라 업로드를 시작한다(비교할 때의 스냅샷 그대로 올린다).
-    pub fn compare_start_upload(&mut self, scope: UploadScope) {
+    /// 비교 창의 `c` — 크기나 날짜가 다른 파일을 모두 내용으로 비교해 그 자리에서 결과를 바꾼다.
+    /// 내용이 같으면 `=`, 다르면 `≠` 가 된다. 아무것도 복사하지 않는다. (26-12-31)
+    pub fn compare_changed_contents(&mut self) {
+        let Modal::Compare(st) = &self.modal else {
+            return;
+        };
+        let Some(upload) = st.upload.clone().filter(|_| self.compare_job.is_none()) else {
+            return;
+        };
+        if upload.opts.contents {
+            self.status = "Already compared by contents".to_string();
+            return;
+        }
+        let checked = st.changed_files();
+        let viewed = st.viewed.clone();
+        if checked.is_empty() {
+            self.status = "No file on both sides differs in size or date".to_string();
+            return;
+        }
+        let opts = CompareOptions {
+            changed_contents: true,
+            ..upload.opts
+        };
+        self.start_compare_names(
+            upload.local_root,
+            upload.remote_root,
+            upload.names,
+            opts,
+            viewed,
+        );
+        if let Some(ctx) = self.compare_ctx.as_mut() {
+            ctx.refresh = Some(String::new());
+            ctx.checked = Some(checked);
+        }
+    }
+
+    /// `c` 로 시작한 내용 비교가 도는 중인지. (26-12-31)
+    pub fn checking_contents(&self) -> bool {
+        self.compare_job.is_some()
+            && self
+                .compare_ctx
+                .as_ref()
+                .is_some_and(|c| c.checked.is_some())
+    }
+
+    /// compare 창에서 모든 로컬 파일의 업로드를 시작한다(비교할 때의 스냅샷 그대로 올린다).
+    pub fn compare_start_upload(&mut self) {
         let (files, dirs, warnings, upload) = match &self.modal {
             // 새로 고치는 중이면 결과가 바뀔 수 있으므로 시작하지 않는다.
             Modal::Compare(st) if self.compare_job.is_none() => {
-                let (f, d) = st.result.upload_plan(scope);
+                let (f, d) = st.result.upload_plan();
                 let warn: Vec<String> = st
                     .result
                     .warnings
@@ -2455,6 +2585,26 @@ pub struct PendingCompareDiff {
     /// 양쪽 저장 대상(줄 복사 뒤 Esc 로 저장).
     pub left_target: Option<crate::diff::DiffSideTarget>,
     pub right_target: Option<crate::diff::DiffSideTarget>,
+}
+
+/// `c` 로 비교한 파일들의 결과 요약. (26-12-31)
+fn checked_summary(
+    result: &crate::ssh::compare::CompareResult,
+    checked: &HashSet<String>,
+) -> String {
+    let rows = result.rows.iter();
+    let rows: Vec<_> = rows
+        .filter(|r| checked.contains(&r.rel) && r.on_both_as_files())
+        .collect();
+    let same = rows
+        .iter()
+        .filter(|r| r.state == crate::ssh::compare::CompareState::Same)
+        .count();
+    format!(
+        "Contents of {} file(s) compared: {same} same, {} different",
+        rows.len(),
+        rows.len() - same
+    )
 }
 
 /// 비교 화면에서 여는 로컬 파일을 읽는다 — 너무 크면 오류 문구를 돌려준다.

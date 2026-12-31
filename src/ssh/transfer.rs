@@ -1793,6 +1793,8 @@ pub struct CompareRequest {
     /// 비교할 이름들(None = 폴더 전체).
     pub names: Option<Vec<String>>,
     pub opts: CompareOptions,
+    /// 옵션과 관계없이 내용을 비교할 파일들(비교 창에서 열어 본 것).
+    pub viewed: std::collections::HashSet<String>,
     /// 내용 비교의 인덱스를 두는 폴더(`content::index_root`).
     pub index_root: PathBuf,
 }
@@ -1853,6 +1855,7 @@ fn run_compare(
         remote_root,
         names,
         opts,
+        viewed,
         index_root,
     } = req;
     let set_phase = |phase: &'static str, done: u64, total: u64| {
@@ -1934,15 +1937,20 @@ fn run_compare(
     let mut result = super::compare::compare_trees(&local, &remote);
     result.warnings = warnings;
     let mut read = Ok(());
-    if opts.contents && !cancel.load(Ordering::Relaxed) {
+    if (opts.reads_contents() || !viewed.is_empty()) && !cancel.load(Ordering::Relaxed) {
         let mut index = CompareIndex::open(&index_root, &auth.target, &remote_root, &local_root);
         let complete = names.is_none() && result.warnings.is_empty();
+        let wanted = |row: &super::compare::CompareRow| {
+            let changed = row.state != super::compare::CompareState::Same;
+            opts.contents || (opts.changed_contents && changed) || viewed.contains(&row.rel)
+        };
         let session = Arc::new(session);
         read = super::content::compare_remote(
             &conn,
             &session,
             &local_root,
             &remote_root,
+            &wanted,
             &mut result,
             &mut index,
             &cancel,
@@ -2197,6 +2205,7 @@ mod tests {
                 remote_root: "/".to_string(),
                 names: None,
                 opts: CompareOptions::default(),
+                viewed: Default::default(),
                 index_root: local.join("index"),
             },
             cancel,
@@ -2217,6 +2226,7 @@ mod tests {
                 remote_root: "/".to_string(),
                 names: None,
                 opts: CompareOptions::default(),
+                viewed: Default::default(),
                 index_root: local.join("index"),
             },
             Arc::new(AtomicBool::new(false)),

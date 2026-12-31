@@ -1758,10 +1758,10 @@ pub struct CompareState {
     pub result: CompareResult,
     /// 보이는 줄 목록에서의 선택 위치.
     pub sel: usize,
-    /// 폴더 비교면 c(변경분)/a(전체) 업로드 선택을 기다린다.
+    /// 서버와의 폴더 비교면 a(전체 업로드)를 기다린다.
     pub choose_scope: bool,
     pub title: String,
-    /// c/a 업로드에 쓸 스냅샷 — 그 비교를 시작할 때의 원본·목적지(중간에 바뀌지 않는다).
+    /// c(내용 비교)·a(업로드)·복사에 쓸 스냅샷 — 그 비교를 시작할 때의 원본·목적지(중간에 바뀌지 않는다).
     pub upload: Option<CompareUpload>,
     /// 숨김 항목 표시 — 기본은 감춤(false), `.` 로 토글한다.
     pub hidden: bool,
@@ -1780,6 +1780,8 @@ pub struct CompareState {
     /// 키보드 포커스가 오른쪽(원격) 칸에 있는지 — 기본은 왼쪽(로컬). Tab 으로 뒤집는다.
     /// 포커스가 있는 쪽은 선택 막대가 밝게(현재 선택 색), 없는 쪽은 어두운 빨강으로 그린다.
     pub focus_right: bool,
+    /// Enter 로 열어 내용을 본 파일들 — 새로 고칠 때도 크기·시각이 아니라 내용으로 비교한다.
+    pub viewed: HashSet<String>,
 }
 
 impl CompareState {
@@ -1799,6 +1801,7 @@ impl CompareState {
             page: 10,
             marked: HashSet::new(),
             focus_right: false,
+            viewed: HashSet::new(),
         }
     }
 
@@ -1900,6 +1903,37 @@ impl CompareState {
         let n = self.visible_rows().len();
         self.sel = self.sel.min(n.saturating_sub(1));
         self.adjust_top();
+    }
+
+    /// `c` 로 내용을 비교할 파일들 — 양쪽에 있고 크기나 날짜가 다른 것. (26-12-31)
+    pub fn changed_files(&self) -> HashSet<String> {
+        let rows = self.result.rows.iter();
+        rows.filter(|r| r.state != crate::ssh::compare::CompareState::Same && r.on_both_as_files())
+            .map(|r| r.rel.clone())
+            .collect()
+    }
+
+    /// 커서 항목의 상대 경로. (26-12-31)
+    pub fn current_rel(&self) -> Option<String> {
+        let visible = self.visible_rows();
+        let row = visible.get(self.sel)?.row;
+        Some(self.result.rows[row].rel.clone())
+    }
+
+    /// 파일 비교로 본 결과를 그 줄에 적는다 — 내용이 같으면 `=`, 다르면 `≠`. 한쪽에만 있는
+    /// 파일의 상태는 그대로다. 같아진 파일의 표시는 지운다. (26-12-31)
+    pub fn set_viewed(&mut self, rel: &str, same: bool) {
+        use crate::ssh::compare::CompareState as State;
+        self.viewed.insert(rel.to_string());
+        let mut rows = self.result.rows.iter_mut();
+        let Some(row) = rows.find(|r| r.rel == rel && r.on_both_as_files()) else {
+            return;
+        };
+        if same && row.state.is_different() {
+            self.marked.remove(rel);
+        }
+        row.state = if same { State::Same } else { State::Differs };
+        self.result.recount();
     }
 
     /// 새 비교 결과로 바꾼다. 커서는 같은 항목에 두고, 이제 같아진 항목의 표시는 지운다.
@@ -2075,6 +2109,8 @@ pub struct CompareCtx {
     pub title: String,
     /// 이미 열린 비교 창을 새로 고치는 중이면 끝난 뒤 보여 줄 작업 결과.
     pub refresh: Option<String>,
+    /// 비교 창의 `c` 로 내용을 비교하는 중이면 그 파일들.
+    pub checked: Option<HashSet<String>>,
 }
 
 /// 연결에 쓰는 서버 정보(비밀번호 포함 — 메모리에만 둔다).

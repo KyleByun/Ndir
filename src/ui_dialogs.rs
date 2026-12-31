@@ -3043,13 +3043,14 @@ fn help_lines() -> Vec<String> {
             .to_string(),
         "  Colours: red folder = unchanged, bright red = changed contents, blue = added, red file = newer"
             .to_string(),
-        "  Enter on a file opens the file compare, Esc returns to the folder compare (F3/F4 next/prev diff)"
+        "  Enter on a file opens the file compare; Esc returns and the row shows the result, = or ≠ (F3/F4 next/prev diff)"
             .to_string(),
         "  Folder compare: Space selects a file (even an identical one) so its copy arrows appear; ←/→ confirms over the compare"
             .to_string(),
         "  Folder compare focus: Tab moves the keyboard focus between sides — focused cursor bar is bright, the other dark red"
             .to_string(),
-        "  Compare: c uploads changed files only, a uploads every file, Esc closes".to_string(),
+        "  Server folder compare: c compares the contents of every file that differs in size or date (= / ≠)".to_string(),
+        "  Server folder compare: a uploads every file, Esc closes (or stops the contents compare)".to_string(),
         "  Two local folders are compared by contents (CR line ends ignored); Esc cancels".to_string(),
         "  Server folder compare asks first: skip log/logs and tmp/temp folders, *.log, *.txt; compare contents (Space on/off, Enter start)"
             .to_string(),
@@ -5190,9 +5191,11 @@ fn draw_compare(
     let rect = popup_rect(area, w, h);
     clear_padded(frame, app, rect);
     let mut keys: Vec<(&str, &str)> = Vec::new();
+    if st.upload.as_ref().is_some_and(|u| !u.opts.contents) {
+        keys.push(("c", "compare contents"));
+    }
     if st.choose_scope {
-        keys.push(("c", "changed only"));
-        keys.push(("a", "all"));
+        keys.push(("a", "upload all"));
     }
     if !st.result.warnings.is_empty() {
         keys.push(("w", "warnings"));
@@ -5367,11 +5370,11 @@ fn draw_compare(
             Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
         );
     }
-    // 상태줄은 이 창에 가려지므로 작업 결과·안내가 있으면 키 설명 대신 여기에 보여 준다.
-    let note = if app.status.is_empty() {
-        "Space select  Ctrl-C copy  Tab side  →/← copy  Alt+→/← folder  . hidden  Enter compare  Esc close"
+    // 상태줄은 이 창에 가려지므로 작업 결과·안내가 있으면 키 설명 대신, 잘리지 않게 맨 앞에 쓴다.
+    let (result, keys) = if app.status.is_empty() {
+        (String::new(), "Space select  Ctrl-C copy  Tab side  →/← copy  Alt+→/← folder  . hidden  Enter compare  Esc close")
     } else {
-        app.status.as_str()
+        (format!(" {}  ", app.status), "")
     };
     let marks = if st.marked.is_empty() {
         String::new()
@@ -5384,10 +5387,22 @@ fn draw_compare(
         Some(s) if !s.is_empty() => format!("   without {s}"),
         _ => String::new(),
     };
-    let by_contents = st.upload.as_ref().is_none_or(|u| u.opts.contents);
-    let how = if by_contents { "contents" } else { "size/time" };
+    let how = match st.upload.as_ref().map(|u| u.opts) {
+        Some(o) if o.changed_contents => "size/time, then contents",
+        Some(o) if !o.contents => "size/time",
+        _ => "contents",
+    };
+    let foot_y = inner.y + inner.height - 1;
+    if app.checking_contents() {
+        // `c` 로 내용을 비교하는 중 — 요약 대신 진행 바를 보여 준다.
+        if let Some(job) = &app.compare_job {
+            let progress = job.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            draw_compare_progress(app, frame, inner.x, foot_y, inner.width, &progress);
+        }
+        return;
+    }
     let foot = format!(
-        " {} changed, {} same, {} remote only   by {how}{scope}   row {}/{}{marks}   {note} ",
+        "{result} {} changed, {} same, {} remote only   by {how}{scope}   row {}/{}{marks}   {keys} ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,

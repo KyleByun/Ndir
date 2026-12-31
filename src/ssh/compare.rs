@@ -127,6 +127,8 @@ pub struct CompareOptions {
     pub skip_txt_files: bool,
     /// 크기·시각 대신 파일 내용을 비교한다.
     pub contents: bool,
+    /// 크기·시각으로 비교한 뒤, 다르게 나온 파일만 내용을 비교한다(비교 창의 `c`).
+    pub changed_contents: bool,
 }
 
 impl CompareOptions {
@@ -138,7 +140,13 @@ impl CompareOptions {
             skip_log_files: true,
             skip_txt_files: true,
             contents: false,
+            changed_contents: false,
         }
+    }
+
+    /// 파일 내용을 읽는 비교인지 — 옵션만 본다. (26-12-31)
+    pub fn reads_contents(&self) -> bool {
+        self.contents || self.changed_contents
     }
 
     /// 이 이름의 항목을 비교에서 빼는지(대소문자 무시). (26-12-31)
@@ -198,6 +206,14 @@ pub struct CompareRow {
     pub remote: Option<TreeEntry>,
 }
 
+impl CompareRow {
+    /// 양쪽에 모두 파일로 있는지. (26-12-31)
+    pub fn on_both_as_files(&self) -> bool {
+        let is_file = |e: &Option<TreeEntry>| e.as_ref().is_some_and(|e| !e.is_dir);
+        is_file(&self.local) && is_file(&self.remote)
+    }
+}
+
 /// 어느 쪽 트리를 읽다 실패했는지.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkSide {
@@ -252,13 +268,6 @@ pub struct CompareResult {
     pub warnings: Vec<WalkWarning>,
 }
 
-/// 복사 범위 — 변경된 것만, 또는 모든 로컬 파일.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UploadScope {
-    Changed,
-    All,
-}
-
 /// 전송할 파일 하나.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadFile {
@@ -283,43 +292,22 @@ impl CompareResult {
         }
     }
 
-    /// 이 비교 결과에서 전송 목록과 만들 폴더 목록을 뽑는다.
-    pub fn upload_plan(&self, scope: UploadScope) -> (Vec<UploadFile>, Vec<String>) {
+    /// 이 비교 결과의 모든 로컬 파일을 올릴 전송 목록과 만들 폴더 목록을 뽑는다.
+    pub fn upload_plan(&self) -> (Vec<UploadFile>, Vec<String>) {
         let mut files: Vec<UploadFile> = Vec::new();
         let mut dirs: Vec<String> = Vec::new();
         for row in &self.rows {
             let Some(local) = &row.local else { continue };
             if local.is_dir {
-                // 바뀐 범위에서 새로 생긴 폴더(LocalOnly)와 모든 폴더(All)를 만든다.
-                if scope == UploadScope::All || row.state == CompareState::LocalOnly {
-                    dirs.push(row.rel.clone());
-                }
+                dirs.push(row.rel.clone());
                 continue;
             }
-            let take = match scope {
-                UploadScope::All => true,
-                UploadScope::Changed => {
-                    row.state.is_change() && row.state != CompareState::TypeDiffers
-                }
-            };
-            if take {
-                files.push(UploadFile {
-                    rel: row.rel.clone(),
-                    size: local.size,
-                    mtime: local.mtime,
-                    local: None,
-                });
-            }
-        }
-        // 바뀐 것만 보낼 때는 파일이 있는 폴더도 만들어야 한다.
-        if scope == UploadScope::Changed {
-            for f in &files {
-                for parent in parent_dirs(&f.rel) {
-                    if !dirs.contains(&parent) {
-                        dirs.push(parent);
-                    }
-                }
-            }
+            files.push(UploadFile {
+                rel: row.rel.clone(),
+                size: local.size,
+                mtime: local.mtime,
+                local: None,
+            });
         }
         dirs.sort();
         dirs.dedup();
@@ -1066,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_plan_changed_only_picks_changes_and_parent_dirs() {
+    fn upload_plan_picks_every_local_file_and_folder() {
         let local = vec![
             dir("sub"),
             file("sub/changed.txt", 5, 300),
@@ -1080,11 +1068,7 @@ mod tests {
             file("top.txt", 5, 100),
         ];
         let res = compare_trees(&local, &remote);
-        let (files, dirs) = res.upload_plan(UploadScope::Changed);
-        let names: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-        assert_eq!(names, vec!["sub/changed.txt"]);
-        assert!(dirs.contains(&"sub".to_string()), "부모 폴더를 만든다");
-        let (all_files, all_dirs) = res.upload_plan(UploadScope::All);
+        let (all_files, all_dirs) = res.upload_plan();
         assert_eq!(all_files.len(), 3, "모두 보낼 때는 모든 로컬 파일");
         assert!(all_dirs.contains(&"sub".to_string()));
         assert!(!all_dirs.contains(&"top.txt".to_string()));

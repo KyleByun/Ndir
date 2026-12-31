@@ -709,6 +709,7 @@ fn compare_reports_local_and_remote_differences() {
             remote_root: remote.to_string_lossy().to_string(),
             names: None,
             opts: Default::default(),
+            viewed: Default::default(),
             index_root: super::content::index_root(),
         },
     );
@@ -727,9 +728,7 @@ fn compare_reports_local_and_remote_differences() {
         Some(super::compare::CompareState::RemoteOnly)
     );
     assert_eq!(state("same.txt"), Some(super::compare::CompareState::Same));
-    let (files, _dirs) = result.upload_plan(super::compare::UploadScope::Changed);
-    let names: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-    assert_eq!(names, vec!["local.txt"]);
+    assert_eq!((result.changed, result.remote_only), (1, 1));
 }
 
 /// 원격의 읽을 수 없는 하위 폴더는 비교에서 조용히 빠지지 않고 경고로 남는다.
@@ -760,6 +759,7 @@ fn compare_reports_unreadable_remote_folders() {
             remote_root: remote.to_string_lossy().to_string(),
             names: None,
             opts: Default::default(),
+            viewed: Default::default(),
             index_root: super::content::index_root(),
         },
     );
@@ -809,6 +809,7 @@ fn compare_keeps_base_folder_errors_for_a_selected_name() {
             remote_root: remote.to_string_lossy().to_string(),
             names: Some(vec!["a.txt".to_string()]),
             opts: Default::default(),
+            viewed: Default::default(),
             index_root: super::content::index_root(),
         },
     );
@@ -855,7 +856,7 @@ fn walk_local_and_compare_trees_agree_with_the_upload_plan() {
     assert!(warnings.is_empty(), "읽을 수 있는 트리: {warnings:?}");
     let res = compare_trees(&entries, &[]);
     assert_eq!(res.changed, 2, "sub 와 sub/x.txt");
-    let (files, dirs) = res.upload_plan(super::compare::UploadScope::All);
+    let (files, dirs) = res.upload_plan();
     assert_eq!(files.len(), 1);
     assert!(dirs.contains(&"sub".to_string()));
 }

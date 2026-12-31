@@ -482,7 +482,7 @@ pub enum Modal {
     CompareAsk(crate::remote_ui::CompareAsk),
     /// 로컬 폴더끼리 비교하는 동안의 진행 창(Esc 취소).
     Comparing,
-    /// 로컬/원격 compare 결과(네트워크 창 흐름이면 c/a 선택).
+    /// 로컬/원격 compare 결과(서버 비교면 c 내용 비교, a 업로드).
     Compare(crate::remote_ui::CompareState),
     /// 서버 창 Shift-D — 서버 드라이브/볼륨 목록.
     RemoteDrives(crate::remote_ui::RemoteDrivesState),
