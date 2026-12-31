@@ -1838,9 +1838,38 @@ const DIFF_UNCERTAIN_CURRENT_BG: Color = Color::Indexed(246);
 const DIFF_CURSOR_LEFT_BG: Color = Color::Indexed(25);
 const DIFF_CURSOR_RIGHT_BG: Color = Color::Indexed(91);
 
+/// 차이 화면 한 칸 — (줄 번호, 표시할 글). 반대쪽에만 있는 줄이면 None.
+type DiffCell = Option<(usize, String)>;
+
+/// 글자마다 뷰어와 같은 색을 입힌 스팬. `runs` 가 모자라면 나머지는 `back` 그대로다. (26-12-31)
+fn colored_spans(text: &str, runs: &[(usize, Style)], back: Style) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    for (n, style) in runs {
+        if rest.is_empty() {
+            break;
+        }
+        let cut = rest.char_indices().nth(*n).map_or(rest.len(), |(at, _)| at);
+        let style = if back.bg == Some(DIFF_UNCERTAIN_CURRENT_BG) {
+            // 밝은 회색 바탕에서는 옅은 색이 묻히므로 흰 글자로 둔다.
+            back
+        } else if back.bg.is_some() {
+            crate::diff_color::on_background(*style, back)
+        } else {
+            *style
+        };
+        out.push(Span::styled(rest[..cut].to_string(), style));
+        rest = &rest[cut..];
+    }
+    if !rest.is_empty() {
+        out.push(Span::styled(rest.to_string(), back));
+    }
+    out
+}
+
 /// 차이 화면 한쪽(왼쪽 또는 오른쪽)의 한 줄 스팬 — 줄 번호와 내용, 폭을 꼭 채운다.
 fn diff_side_spans(
-    cell: &Option<(usize, String)>,
+    (cell, runs): (&DiffCell, &[(usize, Style)]),
     width: usize,
     gutter: usize,
     kind: crate::diff::RowKind,
@@ -1895,7 +1924,7 @@ fn diff_side_spans(
     out.push(Span::styled(num, style));
     let tw = text.width();
     if tw > 0 {
-        out.push(Span::styled(text, style));
+        out.extend(colored_spans(&text, runs, style));
     }
     let pad = text_w.saturating_sub(tw);
     if pad > 0 {
@@ -1997,6 +2026,11 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
         off = sel + 1 - body_h;
     }
     st.top = off;
+    st.prepare_colors(off, body_h);
+    let runs_of = |cell: &DiffCell, left: bool| {
+        cell.as_ref()
+            .map_or_else(Vec::new, |(n, _)| st.line_runs(left, *n))
+    };
     let (lmax, rmax) = st.diff.max_lines();
     let ldig = lmax.max(1).to_string().len().max(3);
     let rdig = rmax.max(1).to_string().len().max(3);
@@ -2034,7 +2068,7 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
         let current = changed && i >= cur_start && i < cur_end;
         let selected = i == sel;
         let mut spans = diff_side_spans(
-            &row.left,
+            (&row.left, &runs_of(&row.left, true)),
             left_w,
             lgut,
             row.kind,
@@ -2101,7 +2135,7 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
             ));
         }
         spans.extend(diff_side_spans(
-            &row.right,
+            (&row.right, &runs_of(&row.right, false)),
             right_w,
             rgut,
             row.kind,
@@ -2165,9 +2199,13 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
             let text = cell.map(|(_, t)| t.as_str()).unwrap_or("");
             let line = trunc(&format!(" {mark} {text}"), width);
             let pad = width.saturating_sub(line.width());
+            // 앞의 표시 세 칸은 막대 색 그대로 둔다.
+            let mut runs = vec![(3, Style::default().fg(Color::White))];
+            runs.extend(cell.map_or_else(Vec::new, |(n, _)| st.line_runs(mark == "◀", *n)));
+            let mut spans = colored_spans(&line, &runs, style);
+            spans.push(Span::styled(" ".repeat(pad), style));
             frame.render_widget(
-                Paragraph::new(Span::styled(format!("{line}{}", " ".repeat(pad)), style))
-                    .style(popup_style(app)),
+                Paragraph::new(Line::from(spans)).style(popup_style(app)),
                 Rect::new(inner.x, y, inner.width, 1),
             );
         };
@@ -2998,6 +3036,7 @@ fn help_lines() -> Vec<String> {
         "  Middle strip (3 cells between lines): → copy right, =/≠ same or different, ← copy left; click an arrow or use keys"
             .to_string(),
         "  Arrows/≠ appear only for truly different items (one side, size, type); mtime-only newer files get colour only".to_string(),
+        "  File compare colors code, JSON and Markdown (source lines) like the F2 viewer".to_string(),
         "  File compare arrows show only on different lines; Esc asks to save the changed side(s), left then right"
             .to_string(),
         "  Folder compare (LOCAL | REMOTE): folder tree (Enter/Right expand, Left collapse), . hidden toggle"
@@ -7768,6 +7807,36 @@ mod json_and_code_viewer_tests {
             row,
             modifiers: KeyModifiers::NONE,
         });
+    }
+
+    /// 파일 비교에서 같은 줄은 뷰어와 같은 색, 바뀐 줄과 커서 줄은 바탕색 위의 옅은 색이다. (26-12-31)
+    #[test]
+    fn the_file_compare_colours_code_like_the_viewer() {
+        let mut app = App::new(Config::default(), Some(std::env::temp_dir()));
+        let (left, right) = (
+            b"let x = 1;\nlet cursor = 2;\nlet same = 3;\nlet a = \"left\";\n",
+            b"let x = 1;\nlet cursor = 2;\nlet same = 3;\nlet a = \"other\";\n",
+        );
+        let mut st = crate::diff::DiffState::new("a.rs", "b.rs", left, right);
+        st.sel = 1;
+        app.modal = Modal::FileDiff(st);
+        let buf = draw(&mut app);
+        let at = |text: &str, skip: u16| {
+            let (x, y) = find(&buf, text).unwrap_or_else(|| panic!("{text}"));
+            &buf[(x + skip, y)]
+        };
+        assert_eq!(at("let same", 0).fg, Color::LightMagenta);
+        assert_eq!(at("same = 3", 7).fg, Color::LightRed);
+        // 커서 줄과 맨 아래 두 줄.
+        assert_eq!(at("let cursor", 0).fg, Color::Indexed(225));
+        assert_eq!(at("let cursor", 0).bg, super::DIFF_CURSOR_LEFT_BG);
+        assert_eq!(at("▶ let cursor", 2).fg, Color::Indexed(225));
+        assert_eq!(at("▶ let cursor", 0).fg, Color::White);
+        // 바뀐 줄의 바탕색은 그대로다.
+        for text in ["\"left\"", "\"other\""] {
+            assert_eq!(at(text, 1).fg, Color::Indexed(157), "{text}");
+            assert_eq!(at(text, 1).bg, super::DIFF_CURRENT_BG, "{text}");
+        }
     }
 
     /// JSON 은 트리로 열려 화살표와 클릭으로 열고 닫고, F2 로 원문을 본다. (2026-12-23)

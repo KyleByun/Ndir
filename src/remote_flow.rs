@@ -2050,7 +2050,7 @@ impl App {
         let row = &st.result.rows[v.row];
         let rel = row.rel.clone();
         let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
-        let missing = "(missing)".to_string();
+        let missing = crate::diff::MISSING_TITLE.to_string();
 
         // 로컬끼리 비교 — 양쪽 로컬 파일을 읽어 바로 차이 화면으로.
         if let (Some(lroot), Some(rroot)) = (st.left_root.clone(), st.right_local.clone()) {

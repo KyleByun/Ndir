@@ -11,6 +11,10 @@
 
 use std::collections::HashMap;
 
+use ratatui::style::Style;
+
+use crate::diff_color::SideColors;
+
 /// 줄 맞추기 연산 예산(안쪽 후보 비교 횟수). 넘으면 남은 구간을 Uncertain 으로 둔다.
 const MATCH_BUDGET: i64 = 8_000_000;
 
@@ -303,6 +307,25 @@ fn push_visible(out: &mut String, s: &str) {
     }
 }
 
+/// 없는 파일 쪽의 제목. (26-12-31)
+pub const MISSING_TITLE: &str = "(missing)";
+
+/// 색을 고를 파일 이름 — 없는 파일이면 반대쪽 이름을 쓴다(줄을 복사해 넣을 수 있다). (26-12-31)
+fn name_of<'a>(title: &'a str, other: &'a str) -> &'a str {
+    if title == MISSING_TITLE {
+        other
+    } else {
+        title
+    }
+}
+
+/// 한 글자가 비교 화면에서 차지하는 글자 수(이스케이프하면 늘어난다). (26-12-31)
+pub fn shown_width(c: char) -> usize {
+    let mut out = String::new();
+    push_visible(&mut out, c.encode_utf8(&mut [0; 4]));
+    out.chars().count()
+}
+
 /// 차이 계산의 한 단계. `uncertain` 은 예산 초과로 정확히 가리지 못한 구간의 지움/끼움이다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -477,7 +500,7 @@ pub enum DiffSideTarget {
 }
 
 /// 비교 화면(모달) 상태 — 좌우 분할 diff.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DiffState {
     /// 왼쪽(로컬) 파일 이름.
     pub left_title: String,
@@ -499,24 +522,62 @@ pub struct DiffState {
     /// 저장 대상(폴더 비교·Alt-P 에서 연 파일만 있다). 없으면 고쳐도 저장할 수 없다.
     pub left_target: Option<DiffSideTarget>,
     pub right_target: Option<DiffSideTarget>,
+    /// 뷰어와 같은 글자 색(색을 입히지 않는 파일이면 None).
+    left_colors: Option<SideColors>,
+    right_colors: Option<SideColors>,
 }
 
 impl DiffState {
     /// 두 파일의 **바이트**로 차이 화면 상태를 만든다(줄 끝·개행·잘못된 UTF-8 도 보존).
     pub fn new(left_title: &str, right_title: &str, left: &[u8], right: &[u8]) -> DiffState {
+        let left_lines = split_lines_owned(left);
+        let right_lines = split_lines_owned(right);
         DiffState {
             left_title: left_title.to_string(),
             right_title: right_title.to_string(),
+            left_colors: SideColors::new(name_of(left_title, right_title), left, &left_lines),
+            right_colors: SideColors::new(name_of(right_title, left_title), right, &right_lines),
             diff: FileDiff::build_bytes(left, right),
             top: 0,
             sel: 0,
             cur_hunk: 0,
-            left_lines: split_lines_owned(left),
-            right_lines: split_lines_owned(right),
+            left_lines,
+            right_lines,
             orig_left: left.to_vec(),
             orig_right: right.to_vec(),
             left_target: None,
             right_target: None,
+        }
+    }
+
+    /// 화면에 보일 행(`top` 부터 `height` 개)과 커서 행의 색을 계산할 준비를 한다. (26-12-31)
+    pub fn prepare_colors(&mut self, top: usize, height: usize) {
+        let shown = self.diff.rows.iter().skip(top).take(height);
+        let (mut left, mut right) = (0, 0);
+        for row in shown.chain(self.diff.rows.get(self.sel)) {
+            left = left.max(row.left.as_ref().map_or(0, |(n, _)| n + 1));
+            right = right.max(row.right.as_ref().map_or(0, |(n, _)| n + 1));
+        }
+        for (colors, end) in [
+            (&mut self.left_colors, left),
+            (&mut self.right_colors, right),
+        ] {
+            if let Some(colors) = colors {
+                colors.prepare(end);
+            }
+        }
+    }
+
+    /// 한쪽 `line` 번째 줄의 (문자 수, 스타일) 구간. 색이 없으면 비어 있다. (26-12-31)
+    pub fn line_runs(&self, left: bool, line: usize) -> Vec<(usize, Style)> {
+        let (colors, lines) = if left {
+            (&self.left_colors, &self.left_lines)
+        } else {
+            (&self.right_colors, &self.right_lines)
+        };
+        match (colors, lines.get(line)) {
+            (Some(colors), Some(raw)) => colors.line_runs(line, raw),
+            _ => Vec::new(),
         }
     }
 
@@ -589,7 +650,7 @@ impl DiffState {
                 }
             }
         }
-        self.rebuild_diff(page);
+        self.rebuild_diff(to_right, page);
         true
     }
 
@@ -620,9 +681,18 @@ impl DiffState {
         len
     }
 
-    /// 고친 문서로 차이를 다시 계산하고 커서·스크롤을 범위 안으로 맞춘다.
-    fn rebuild_diff(&mut self, page: usize) {
-        self.diff = FileDiff::build_bytes(&self.left_bytes(), &self.right_bytes());
+    /// 고친 문서로 차이와 줄을 받은 쪽의 색을 다시 계산하고 커서·스크롤을 범위 안으로 맞춘다.
+    fn rebuild_diff(&mut self, to_right: bool, page: usize) {
+        let (left, right) = (self.left_bytes(), self.right_bytes());
+        self.diff = FileDiff::build_bytes(&left, &right);
+        let (left_name, right_name) = (&self.left_title, &self.right_title);
+        if to_right {
+            let name = name_of(right_name, left_name);
+            self.right_colors = SideColors::new(name, &right, &self.right_lines);
+        } else {
+            let name = name_of(left_name, right_name);
+            self.left_colors = SideColors::new(name, &left, &self.left_lines);
+        }
         self.cur_hunk = 0;
         self.sel = self.sel.min(self.diff.rows.len().saturating_sub(1));
         self.adjust_top_for(page);

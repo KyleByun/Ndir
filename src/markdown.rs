@@ -129,20 +129,7 @@ impl Budget {
 /// 원문 줄(탭은 미리 공백으로 바꾼 것)을 폭에 맞춰 정리한다. 2026-12-22
 /// 결과는 비어 있지 않다. 출력이 너무 커지는 문서면 None.
 pub fn render(source: &[String], width: usize) -> Option<Vec<MdLine>> {
-    let mut lines: Vec<SrcLine> = source
-        .iter()
-        .enumerate()
-        .map(|(n, line)| (n, line.clone(), line.chars().count()))
-        .collect();
-    // 메모장이 붙이는 BOM 이 남아 있으면 첫 줄 제목을 알아보지 못한다.
-    if let Some(rest) = lines.first().and_then(|l| l.1.strip_prefix('\u{FEFF}')) {
-        lines[0].1 = rest.to_string();
-    }
-    let mut budget = Budget(CELL_BUDGET);
-    let mut rows = render_blocks(&lines, width.max(MIN_WIDTH), 0, &mut budget);
-    if budget.0 == 0 {
-        return None;
-    }
+    let mut rows = layout(source, width)?;
     if rows.is_empty() {
         rows.push(blank(0));
     }
@@ -153,6 +140,86 @@ pub fn render(source: &[String], width: usize) -> Option<Vec<MdLine>> {
         row.src = last;
     }
     Some(rows.into_iter().map(finish).collect())
+}
+
+/// 정리한 화면의 색을 원문의 같은 글자에 입힌다 — 원문 줄마다 (문자 수, 스타일) 구간. (26-12-31)
+/// 정리하면 사라지는 기호는 흐리게(제목·글머리는 그 색으로) 칠한다. 너무 큰 문서면 None.
+pub fn source_styles(source: &[String]) -> Option<Vec<Vec<(usize, Style)>>> {
+    // 원문 줄마다 (시작, 길이, 스타일).
+    let mut found: Vec<Vec<(usize, usize, Style)>> = vec![Vec::new(); source.len()];
+    for row in layout(source, 80)? {
+        for (_, style, at) in row.cells {
+            let Some(line) = found.get_mut(at.0 as usize).filter(|_| at != DECORATION) else {
+                continue;
+            };
+            let column = at.1 as usize;
+            match line.last_mut() {
+                Some((from, n, last)) if *last == style && *from + *n == column => *n += 1,
+                _ => line.push((column, 1, style)),
+            }
+        }
+    }
+    let runs = source.iter().zip(found).map(|(text, mut line)| {
+        line.sort_by_key(|part| part.0);
+        let marks = mark_styles(text, line.first().map(|part| part.2));
+        let mut out: Vec<(usize, Style)> = Vec::new();
+        let mut at = 0;
+        let end = (text.chars().count(), 0, base());
+        for (from, n, style) in line.into_iter().chain([end]) {
+            // 기호 자리 — 글머리까지와 그 뒤의 색이 다를 수 있다.
+            for (until, mark) in marks {
+                let stop = until.min(from);
+                if stop > at {
+                    out.push((stop - at, mark));
+                    at = stop;
+                }
+            }
+            let stop = from + n;
+            if stop > at {
+                out.push((stop - at, style));
+                at = stop;
+            }
+        }
+        out
+    });
+    Some(runs.collect())
+}
+
+/// 원문 줄에서 정리하면 사라지는 기호의 색 — (어디까지, 스타일) 두 구간. (26-12-31)
+fn mark_styles(text: &str, first: Option<Style>) -> [(usize, Style); 2] {
+    let all = usize::MAX;
+    if let (Some(style), Some(_)) = (first, heading(text)) {
+        return [(all, style); 2];
+    }
+    if let Some((_, color)) = quote_text(text).and_then(callout) {
+        return [(all, Style::default().fg(color)); 2];
+    }
+    match list_marker(text).filter(|_| !is_rule(text)) {
+        Some(marker) => {
+            let bullet = text[..marker.content].chars().count();
+            [
+                (bullet, Style::default().fg(Color::LightCyan)),
+                (all, dim()),
+            ]
+        }
+        None => [(all, dim()); 2],
+    }
+}
+
+/// 원문을 블록으로 나눠 폭에 맞춰 배치한다. 출력이 너무 커지면 None. (26-12-31)
+fn layout(source: &[String], width: usize) -> Option<Vec<Row>> {
+    let mut lines: Vec<SrcLine> = source
+        .iter()
+        .enumerate()
+        .map(|(n, line)| (n, line.clone(), line.chars().count()))
+        .collect();
+    // 메모장이 붙이는 BOM 이 남아 있으면 첫 줄 제목을 알아보지 못한다.
+    if let Some(rest) = lines.first().and_then(|l| l.1.strip_prefix('\u{FEFF}')) {
+        lines[0].1 = rest.to_string();
+    }
+    let mut budget = Budget(CELL_BUDGET);
+    let rows = render_blocks(&lines, width.max(MIN_WIDTH), 0, &mut budget);
+    (budget.0 > 0).then_some(rows)
 }
 
 /// 배치한 줄을 글자와 스타일 구간으로 나눈다. 2026-12-22

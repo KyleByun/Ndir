@@ -474,6 +474,8 @@ million items, opens as text with the reason at the bottom.
 | Variables (`$x`, node paths) | light blue |
 
 The language is chosen by the file name, or by the `#!` line when there is no extension.
+The file compare (`Alt-P`) uses the same colors, for Markdown too; Markdown keeps its source
+lines there. On highlighted lines the colors are paler so they stay readable.
 Coloring is based on the text alone, so unusual syntax can be colored wrong. Lines over
 20,000 bytes are left plain. The exact shades depend on your terminal's palette.
 
@@ -1317,6 +1319,9 @@ JSON 파일(`.json`, `.jsonc`, `.geojson`, `.webmanifest`, `.ipynb`, 줄마다 �
 | 숫자와 상수 | 밝은 빨간색 |
 | 데코레이터, 매크로, 전처리기 | 어두운 노란색 |
 | 변수(`$x`, 노드 경로) | 밝은 파란색 |
+
+파일 비교(`Alt-P`)에서도 같은 색을 입힙니다. 마크다운도 칠하되 줄은 원문 그대로 보여 줍니다.
+바탕색이 있는 줄에서는 글자가 잘 보이게 옅은 색을 씁니다.
 
 언어는 파일 이름으로, 확장자가 없으면 `#!` 줄로 알아봅니다. 글자만 보고 칠하므로 드문
 문법은 색이 틀릴 수 있습니다. 20,000바이트를 넘는 줄은 색 없이 보여 줍니다. 실제 색감은

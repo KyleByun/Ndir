@@ -109,6 +109,7 @@ struct State {
 }
 
 /// 뷰어가 들고 있는 색칠 상태.
+#[derive(Clone)]
 pub struct CodeView {
     lang: &'static Lang,
     /// 해석을 마친 줄마다 시작 상태. 필요한 줄까지만 늘린다.

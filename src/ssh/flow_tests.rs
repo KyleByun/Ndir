@@ -1304,8 +1304,8 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
     let local = std::env::temp_dir().join(format!("ndir_ctrlp_file_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&local);
     std::fs::create_dir_all(&local).unwrap();
-    std::fs::write(local.join("a.txt"), b"12345").unwrap();
-    std::fs::write(sshd.dir.join("b.txt"), b"123").unwrap();
+    std::fs::write(local.join("a.rs"), b"let a").unwrap();
+    std::fs::write(sshd.dir.join("b.md"), b"# T").unwrap();
 
     let mut app = setup(&sshd, &local);
     app.open_net_window();
@@ -1313,13 +1313,13 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
     wait_for(&mut app, |a| a.net.is_some(), "network window");
     wait_for(&mut app, net_ready, "root listing");
 
-    // 로컬 목록(Tab)에서 a.txt 를 고르고 Alt-P → 원격 창이 고르기 모드로 바뀐다.
+    // 로컬 목록(Tab)에서 a.rs 를 고르고 Alt-P → 원격 창이 고르기 모드로 바뀐다.
     press(
         &mut app,
         crossterm::event::KeyCode::Tab,
         crossterm::event::KeyModifiers::NONE,
     );
-    select(&mut app, "a.txt");
+    select(&mut app, "a.rs");
     press(
         &mut app,
         crossterm::event::KeyCode::Char('p'),
@@ -1351,8 +1351,8 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
         net_status(&app)
     );
 
-    // b.txt 를 고르고 Enter → 두 파일을 좌우 분할 차이 화면으로 비교한다.
-    select_remote(&mut app, "b.txt");
+    // b.md 를 고르고 Enter → 두 파일을 좌우 분할 차이 화면으로 비교한다.
+    select_remote(&mut app, "b.md");
     press(
         &mut app,
         crossterm::event::KeyCode::Enter,
@@ -1373,7 +1373,13 @@ fn ctrl_p_compares_two_files_after_picking_the_other_side() {
         ),
         _ => unreachable!(),
     };
-    assert_eq!((left.as_str(), right.as_str()), ("a.txt", "b.txt"));
+    assert_eq!((left.as_str(), right.as_str()), ("a.rs", "b.md"));
+    // 로컬 코드와 원격 마크다운 모두 뷰어와 같은 색을 입힌다. (26-12-31)
+    if let Modal::FileDiff(st) = &mut app.modal {
+        st.prepare_colors(0, 10);
+        assert_eq!(st.line_runs(true, 0)[0].0, 3, "키워드 let");
+        assert!(!st.line_runs(false, 0).is_empty(), "원격 쪽 색");
+    }
     assert_eq!(hunks, 1, "한 줄이 다르다");
     assert_eq!(rows, 1, "한 줄짜리 파일 두 개");
     // Esc 로 닫고 다시 Enter — 고르기 모드가 아니라 창이 유지된다(복사가 다시 시작되지 않는다).
@@ -5754,6 +5760,48 @@ fn open_remote_compare(app: &mut App, local: &Path, remote: &Path) {
     wait_for(app, net_ready, "root listing");
     app.begin_compare_folders(local.to_path_buf(), remote.to_string_lossy().to_string());
     wait_for(app, |a| matches!(a.modal, Modal::Compare(_)), "compare");
+}
+
+/// 서버와의 폴더 비교에서 연 파일은 양쪽 모두, 서버에만 있는 파일도 색이 있다. (26-12-31)
+#[test]
+fn files_opened_from_a_server_folder_compare_are_coloured() {
+    let Some(sshd) = TestSshd::start() else {
+        return;
+    };
+    let local = std::env::temp_dir().join(format!("ndir_cmpcolor_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(&local).unwrap();
+    let remote = sshd.dir.join("colors");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::write(local.join("a.rs"), b"let a = 1;\n").unwrap();
+    std::fs::write(remote.join("a.rs"), b"let abc = 1;\n").unwrap();
+    std::fs::write(remote.join("b.rs"), b"let b = 1;\n").unwrap();
+    for (row, name) in ["a.rs", "b.rs"].into_iter().enumerate() {
+        let mut app = setup(&sshd, &local);
+        open_remote_compare(&mut app, &local, &remote);
+        let keys = [crossterm::event::KeyCode::Down].repeat(row);
+        for key in keys.into_iter().chain([crossterm::event::KeyCode::Enter]) {
+            press(&mut app, key, crossterm::event::KeyModifiers::NONE);
+        }
+        wait_for(
+            &mut app,
+            |a| matches!(a.modal, Modal::FileDiff(_)),
+            "file diff",
+        );
+        let Modal::FileDiff(st) = &mut app.modal else {
+            unreachable!()
+        };
+        assert_eq!(st.right_title, name);
+        if row == 1 {
+            // 로컬에는 없던 파일 — 줄을 받아 와도 색이 있다.
+            assert!(st.copy_row(false, 10));
+        }
+        st.prepare_colors(0, 10);
+        for left in [true, false] {
+            assert_eq!(st.line_runs(left, 0)[0].0, 3, "{name} left={left}: let");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&local);
 }
 
 /// 작업과 새로 고침이 끝날 때까지 돌리며 **매번** 비교 창이 열려 있는지 본다.

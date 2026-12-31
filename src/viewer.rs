@@ -602,7 +602,7 @@ impl ViewState {
 }
 
 /// 이진 파일로 볼지 판단한다. NUL, 제어문자 비율, 깨진 UTF-8 을 함께 본다.
-fn looks_binary(bytes: &[u8]) -> bool {
+pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(8192)];
     if sample.contains(&0) {
         return true;

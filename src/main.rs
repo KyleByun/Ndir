@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod diff;
+mod diff_color;
 mod fileops;
 mod find;
 mod fsutil;
