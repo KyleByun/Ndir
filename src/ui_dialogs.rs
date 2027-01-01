@@ -2041,9 +2041,24 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
         ),
         rect,
     );
-    let inner = inner_of(rect);
+    let mut inner = inner_of(rect);
     if inner.width == 0 || inner.height == 0 {
         return;
+    }
+    // 맨 위 한 줄 — 양쪽이 언제 것인지(git 비교).
+    if let Some((left, right)) = st.heads.as_ref().filter(|_| inner.height >= 7) {
+        let body_w = (inner.width as usize).saturating_sub(CMP_SEP_W);
+        let left_w = body_w / 2;
+        let left = pad_name(&trunc(&format!(" {left}"), left_w), left_w + CMP_SEP_W);
+        let right = trunc(right, body_w - left_w);
+        let style = Style::default().fg(color(app.cfg.theme.fkey_key));
+        let style = style.add_modifier(Modifier::BOLD);
+        frame.render_widget(
+            Paragraph::new(Span::styled(format!("{left}{right}"), style)).style(popup_style(app)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        inner.y += 1;
+        inner.height -= 1;
     }
     // 맨 아래 두 줄(커서 줄의 왼쪽·오른쪽 문자열) + 그 위 요약 줄 + (한도 경고) 를 떼고 본문 높이.
     let detail_h: u16 = if inner.height >= 5 { 2 } else { 0 };
@@ -6640,23 +6655,37 @@ mod c26_ui_tests {
             key(app, KeyCode::Enter);
             draw_to_rows(app, 120, 20).join("\n")
         };
-        // 왼쪽은 커밋, 오른쪽은 지금 파일. 커밋 쪽은 고칠 수 없다.
+        // 왼쪽은 지금 파일, 오른쪽은 커밋. 맨 위에 언제 것인지 보인다. 커밋 쪽은 고칠 수 없다.
         let text = open(&mut app, "a.txt");
-        for want in ["last commit: a.txt", "two", "TWO", "1 difference"] {
+        let today = chrono::Local::now().format("%Y-%m-");
+        for want in [
+            "a.txt ↔ last commit: a.txt",
+            &format!("Local  modified {today}"),
+            &format!("Last commit  {today}"),
+            "  first",
+            "1 difference",
+        ] {
             assert!(text.contains(want), "{want}:\n{text}");
         }
+        let row = text.lines().find(|l| l.contains("TWO")).unwrap();
+        assert!(row.find("TWO") < row.find("two"), "{row}");
         key(&mut app, KeyCode::F(3));
-        key(&mut app, KeyCode::Down);
-        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Right);
         assert!(matches!(&app.modal, Modal::FileDiff(st) if !st.changed()));
-        assert!(app.hits.copy_arrows.iter().all(|(_, hit)| hit.to_right));
+        // 화살표 누르는 자리는 그 줄의 `←` 글자와 같다.
+        let [(rect, hit)] = app.hits.copy_arrows[..] else {
+            panic!("화살표는 하나여야 한다");
+        };
+        assert!(!hit.to_right);
+        let line = text.lines().nth(rect.y as usize).unwrap();
+        assert!(line.contains("TWO") && line.contains('←'), "{line}");
         key(&mut app, KeyCode::Esc);
         assert!(matches!(&app.modal, Modal::ModifiedResults(st) if st.files.len() == 4));
         assert!(app.modified_back.is_none());
 
         // 새 파일과 지운 파일은 한쪽이 비어 있다. 마우스 오른쪽으로 닫아도 목록이다.
         let text = open(&mut app, "new.txt");
-        assert!(text.contains("last commit: (missing)"), "{text}");
+        assert!(text.contains("↔ last commit: (missing)"), "{text}");
         app.handle_mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
             column: 5,
@@ -6666,10 +6695,11 @@ mod c26_ui_tests {
         assert!(matches!(app.modal, Modal::ModifiedResults(_)));
         let text = open(&mut app, "gone.txt");
         assert!(
-            text.contains("↔ (missing)") && text.contains("bye"),
+            text.contains("(missing) ↔") && text.contains("bye"),
             "{text}"
         );
-        key(&mut app, KeyCode::Right);
+        assert!(text.contains("Local  deleted"), "{text}");
+        key(&mut app, KeyCode::Left);
         assert!(matches!(&app.modal, Modal::FileDiff(st) if !st.changed()));
         key(&mut app, KeyCode::Esc);
         // 바이너리는 안내만 하고 목록으로 돌아온다.
@@ -6684,7 +6714,7 @@ mod c26_ui_tests {
             panic!("비교 화면이어야 한다");
         };
         st.sel = st.diff.hunks[0];
-        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Left);
         key(&mut app, KeyCode::Esc);
         assert!(matches!(app.modal, Modal::Confirm(_)));
         key(&mut app, KeyCode::Char('y'));

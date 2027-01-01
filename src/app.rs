@@ -1581,7 +1581,7 @@ impl App {
         self.modal = Modal::ModifiedResults(st);
     }
 
-    /// 고른 파일을 마지막 커밋(왼쪽)과 나란히 비교한다. 닫으면 이 목록으로 돌아온다. (27-01-01)
+    /// 고른 파일(왼쪽)을 마지막 커밋(오른쪽)과 나란히 비교한다. 닫으면 이 목록으로 돌아온다. (27-01-01)
     pub fn open_git_diff(&mut self, st: crate::modified::ModifiedState) {
         let Some(file) = st.files.get(st.sel).cloned() else {
             self.modal = Modal::ModifiedResults(st);
@@ -2029,7 +2029,7 @@ impl App {
     }
 }
 
-/// 커밋의 내용(왼쪽, 고칠 수 없음)과 지금 파일(오른쪽)의 비교 화면. 안 되면 까닭을 준다. (27-01-01)
+/// 지금 파일(왼쪽)과 커밋의 내용(오른쪽, 고칠 수 없음)의 비교 화면. 안 되면 까닭을 준다. (27-01-01)
 fn git_diff_state(
     file: &crate::modified::ModFile,
     name: &str,
@@ -2046,7 +2046,18 @@ fn git_diff_state(
     };
     let path = file.dir.join(&file.name);
     let mut editable = false;
-    let new = match std::fs::symlink_metadata(&path) {
+    let found = std::fs::symlink_metadata(&path);
+    let when = |t: chrono::DateTime<chrono::Local>| t.format("%Y-%m-%d %H:%M").to_string();
+    let local_head = match found.as_ref().map(|md| md.modified()) {
+        Ok(Ok(time)) => format!("Local  modified {}", when(time.into())),
+        Ok(Err(_)) => "Local".to_string(),
+        Err(_) => "Local  deleted".to_string(),
+    };
+    let commit = &git.commit;
+    let at = chrono::DateTime::from_timestamp(commit.time, 0);
+    let at = at.map_or_else(|| "-".to_string(), |t| when(t.into()));
+    let commit_head = format!("Last commit  {at}  {}", commit.subject);
+    let new = match found {
         Ok(md) if md.is_symlink() => {
             // git 은 링크가 가리키는 경로를 내용으로 적는다.
             let to = std::fs::read_link(&path).map_err(|e| e.to_string())?;
@@ -2085,13 +2096,14 @@ fn git_diff_state(
         Some(_) => name.to_string(),
         None => MISSING_TITLE.to_string(),
     };
-    let (left, right) = (title(&old), title(&new));
+    let (left, right) = (title(&new), title(&old));
     let bytes = |side: Option<Vec<u8>>| side.unwrap_or_default();
-    let mut st = DiffState::new(&left, &right, &bytes(old), &bytes(new));
-    // 색은 파일 이름으로 정했으니 제목만 바꾼다(왼쪽은 고치지 않아 다시 칠하지 않는다).
-    st.left_title = format!("last commit: {left}");
-    st.locked = (true, !editable);
-    st.right_target = editable.then_some(DiffSideTarget::Local(path));
+    let mut st = DiffState::new(&left, &right, &bytes(new), &bytes(old));
+    // 색은 파일 이름으로 정했으니 제목만 바꾼다(오른쪽은 고치지 않아 다시 칠하지 않는다).
+    st.right_title = format!("last commit: {right}");
+    st.heads = Some((local_head, commit_head));
+    st.locked = (!editable, true);
+    st.left_target = editable.then_some(DiffSideTarget::Local(path));
     Ok(st)
 }
 

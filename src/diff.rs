@@ -524,6 +524,8 @@ pub struct DiffState {
     pub right_target: Option<DiffSideTarget>,
     /// 줄을 복사해 넣을 수 없는 쪽(커밋의 내용처럼 고칠 수 없는 것) — (왼쪽, 오른쪽).
     pub locked: (bool, bool),
+    /// 화면 맨 위에 적을 양쪽의 설명(언제 것인지) — (왼쪽, 오른쪽).
+    pub heads: Option<(String, String)>,
     /// 뷰어와 같은 글자 색(색을 입히지 않는 파일이면 None).
     left_colors: Option<SideColors>,
     right_colors: Option<SideColors>,
@@ -550,6 +552,7 @@ impl DiffState {
             left_target: None,
             right_target: None,
             locked: (false, false),
+            heads: None,
         }
     }
 

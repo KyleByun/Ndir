@@ -408,9 +408,10 @@ folder picker appears, `Enter` extracts, `Esc` returns to the file list.
   `git check` on or off. When it is on, the period is ignored and the result lists the files that
   **differ from the last commit**: `M` changed, `A` added, `D` deleted, `R` renamed, `?` new (not yet
   added). Files ignored by `.gitignore` are left out. When it cannot be used, the reason is shown instead.
-  - `Enter` compares the file side by side: the last commit on the left, the file as it is now on the
-    right. `F3` / `F4` go to the next / previous difference and `Esc` returns to the list.
-  - The commit side cannot be changed. `→` puts a line of the commit back into the file, and `Esc`
+  - `Enter` compares the file side by side: the local file as it is now on the left, the last commit on the
+    right. The top line shows when the local file was modified, and when the commit was made with the first
+    line of its message. `F3` / `F4` go to the next / previous difference and `Esc` returns to the list.
+  - The commit side cannot be changed. `←` puts a line of the commit back into the file, and `Esc`
     asks before saving.
 
 ### Viewer
@@ -1304,9 +1305,9 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   끕니다. 켜면 기간은 쓰지 않고 **마지막 커밋과 달라진 파일**을 보여 줍니다: `M` 고침, `A` 추가, `D` 지움,
   `R` 이름 바뀜, `?` 새 파일(아직 git 에 넣지 않음). `.gitignore` 에 적힌 파일은 빠집니다. 쓸 수 없으면
   그 까닭이 대신 보입니다.
-  - `Enter` 로 나란히 비교합니다. 왼쪽이 마지막 커밋, 오른쪽이 지금 파일입니다. `F3` / `F4` 로 다음 / 이전
-    차이로 가고, `Esc` 로 목록에 돌아옵니다.
-  - 커밋 쪽은 고칠 수 없습니다. `→` 는 커밋의 줄을 지금 파일로 되돌리며, `Esc` 를 누르면 저장할지 묻습니다.
+  - `Enter` 로 나란히 비교합니다. 왼쪽이 지금 로컬 파일, 오른쪽이 마지막 커밋입니다. 맨 윗줄에 로컬 파일의
+    수정 시각과, 커밋한 시각·커밋할 때 적은 내용의 첫 줄이 보입니다. `F3` / `F4` 로 다음 / 이전 차이로 가고, `Esc` 로 목록에 돌아옵니다.
+  - 커밋 쪽은 고칠 수 없습니다. `←` 는 커밋의 줄을 지금 파일로 되돌리며, `Esc` 를 누르면 저장할지 묻습니다.
 
 ### 뷰어
 

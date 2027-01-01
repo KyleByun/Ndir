@@ -22,6 +22,16 @@ pub struct Change {
     pub submodule: bool,
 }
 
+/// 비교한 커밋.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub id: String,
+    /// 커밋한 시각(1970년부터의 초).
+    pub time: i64,
+    /// 커밋할 때 적은 내용의 첫 줄.
+    pub subject: String,
+}
+
 /// `dir` 에서 실행할 git 명령. 바깥에서 물려받은 저장소 지정은 지운다. (27-01-01)
 fn command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
@@ -114,12 +124,31 @@ pub fn check(roots: &[PathBuf]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `root` 아래에서 마지막 커밋과 다른 파일들(`.gitignore` 에 적힌 새 파일은 뺀다). (27-01-01)
-pub fn changes(root: &Path, cancel: &AtomicBool) -> Result<Vec<Change>, String> {
+/// 마지막 커밋의 번호·시각·적은 내용. (27-01-01)
+pub fn last_commit(root: &Path, cancel: &AtomicBool) -> Result<Commit, String> {
+    let mut cmd = command(root);
+    cmd.args(["log", "-1", "--no-show-signature", "--no-color"])
+        .args(["--encoding=UTF-8", "--format=%H%x00%ct%x00%s", "HEAD"]);
+    let out = run(cmd, cancel)?;
+    let text = String::from_utf8_lossy(&out);
+    let odd = || "unexpected git output".to_string();
+    let mut parts = text.trim_end_matches('\n').splitn(3, '\0');
+    let mut next = || parts.next().ok_or_else(odd);
+    let (id, time, subject) = (next()?, next()?, next()?);
+    Ok(Commit {
+        id: id.to_string(),
+        time: time.parse().map_err(|_| odd())?,
+        // 화면을 흐트러뜨릴 제어 문자는 공백으로 바꾼다.
+        subject: subject.replace(char::is_control, " "),
+    })
+}
+
+/// `root` 아래에서 `commit` 과 다른 파일들(`.gitignore` 에 적힌 새 파일은 뺀다). (27-01-01)
+pub fn changes(root: &Path, commit: &str, cancel: &AtomicBool) -> Result<Vec<Change>, String> {
     let mut diff = command(root);
     diff.args(["diff", "--raw", "-z", "--no-abbrev", "--relative", "-M"])
         .args(["--no-ext-diff", "--no-textconv", "--no-color"])
-        .args(["--ignore-submodules=dirty", "HEAD", "--", "."]);
+        .args(["--ignore-submodules=dirty", commit, "--", "."]);
     let mut list = parse_raw(&run(diff, cancel)?)?;
     let mut others = command(root);
     others.args([
@@ -272,7 +301,11 @@ mod tests {
         test_git(&top, &["commit", "-q", "-m", "first"]);
         let never = AtomicBool::new(false);
         assert_eq!(check(std::slice::from_ref(&root)), Ok(()));
-        assert_eq!(changes(&root, &never), Ok(vec![]));
+        let commit = last_commit(&root, &never).unwrap();
+        assert_eq!((commit.id.len(), commit.subject.as_str()), (40, "first"));
+        let now = chrono::Utc::now().timestamp();
+        assert!((now - 60..=now).contains(&commit.time));
+        assert_eq!(changes(&root, &commit.id, &never), Ok(vec![]));
 
         write("deep/edit.txt", "changed\n");
         fs::remove_file(root.join("gone.txt")).unwrap();
@@ -289,7 +322,7 @@ mod tests {
         write("new file.txt", "new\n");
         write("skip.log", "log\n");
         fs::write(top.join("outside.txt"), "b").unwrap();
-        let list = changes(&root, &never).unwrap();
+        let list = changes(&root, &commit.id, &never).unwrap();
         let mut got: Vec<(char, String)> = list
             .iter()
             .map(|c| (c.kind, c.path.display().to_string().replace('\\', "/")))
@@ -318,7 +351,7 @@ mod tests {
         assert_eq!((id("added.txt"), id("new file.txt")), (None, None));
 
         // 취소하면 결과 대신 오류로 끝난다.
-        assert!(changes(&root, &AtomicBool::new(true)).is_err());
+        assert!(changes(&root, "HEAD", &AtomicBool::new(true)).is_err());
         let _ = fs::remove_dir_all(&top);
     }
 

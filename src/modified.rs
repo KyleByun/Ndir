@@ -97,6 +97,8 @@ pub struct ModFile {
 pub struct GitFile {
     /// 찾기 시작한 폴더.
     pub root: PathBuf,
+    /// 비교한 커밋.
+    pub commit: Arc<crate::git::Commit>,
     pub change: crate::git::Change,
 }
 
@@ -333,12 +335,15 @@ fn sort_files(files: &mut [ModFile]) {
 fn scan_git(roots: &[PathBuf], cancel: &AtomicBool) -> Option<Found> {
     let mut out = Found::default();
     for root in roots {
-        let changes = crate::git::changes(root, cancel);
+        let changes = crate::git::last_commit(root, cancel).and_then(|commit| {
+            let list = crate::git::changes(root, &commit.id, cancel)?;
+            Ok((Arc::new(commit), list))
+        });
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let changes = match changes {
-            Ok(changes) => changes,
+        let (commit, changes) = match changes {
+            Ok(found) => found,
             Err(e) => {
                 out.error = Some(e);
                 continue;
@@ -363,6 +368,7 @@ fn scan_git(roots: &[PathBuf], cancel: &AtomicBool) -> Option<Found> {
                 created: md.as_ref().and_then(|m| created(&path, m)),
                 git: Some(GitFile {
                     root: root.clone(),
+                    commit: Arc::clone(&commit),
                     change,
                 }),
             });
