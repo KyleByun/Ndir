@@ -35,6 +35,10 @@ zeroize = "1"
 # 폴더 비교의 내용 해시.
 sha2 = "0.11"
 
+# 파일을 만든 시각(statx) — musl 빌드의 표준 라이브러리는 지원하지 않는다.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [profile.release]
 opt-level = 3
 lto = true

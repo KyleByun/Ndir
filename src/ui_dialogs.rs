@@ -29,6 +29,9 @@ fn sel_style(app: &App) -> Style {
 /// 짝 고르기(Pick counterpart) 선택 목적지 커서 배경 — 테마 설정과 무관하게 항상 노란색 고정.
 pub(crate) const PICK_CURSOR_BG: Color = Color::LightYellow;
 
+/// 포커스가 없는 창의 커서 바 — 검정에 가까운 어두운 색. (27-01-01)
+pub(crate) const BLUR_CURSOR_BG: Color = Color::Indexed(236);
+
 /// 짝 고르기 커서 스타일 — 고정 노란 배경 + 검은 글씨.
 /// 테마의 색을 바꿔도 원본 빨간 선택과 구분되고 글자가 사라지지 않는다.
 pub(crate) fn pick_cursor_style() -> Style {
@@ -280,6 +283,15 @@ pub fn draw_modal(app: &mut App, frame: &mut Frame) {
         Modal::FindHistory(st) => {
             draw_find_history(app, frame, area, &st);
             app.modal = Modal::FindHistory(st);
+        }
+        Modal::ModifiedAsk(st) => {
+            draw_modified_ask(app, frame, area, &st);
+            app.modal = Modal::ModifiedAsk(st);
+        }
+        Modal::ModifiedResults(mut st) => {
+            st.pump();
+            draw_modified_results(app, frame, area, &mut st);
+            app.modal = Modal::ModifiedResults(st);
         }
         Modal::ServerEdit(st) => {
             draw_server_edit(app, frame, area, &st);
@@ -1552,7 +1564,9 @@ fn draw_compare_progress(
 
 /// 서버와 폴더를 비교하기 전에 묻는 옵션 창. (26-12-31)
 fn draw_compare_ask(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote_ui::CompareAsk) {
-    let rect = popup_rect(area, 66.min(area.width), 12.min(area.height));
+    let items = st.items();
+    let rows = items.len() as u16 + 7;
+    let rect = popup_rect(area, 72.min(area.width), rows.min(area.height));
     clear_padded(frame, app, rect);
     let keys = [("Enter", "compare"), ("Space", "on/off"), ("Esc", "cancel")];
     frame.render_widget(
@@ -1567,8 +1581,14 @@ fn draw_compare_ask(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote
     );
     let width = inner.width as usize;
     let dim = Style::default().fg(Color::Gray);
-    let mut lines = vec![Line::from("")];
-    for (i, (label, on)) in st.items().into_iter().enumerate() {
+    // 낮은 화면에서는 커서 줄이 보이게 목록을 민다. 아래 네 줄은 안내 자리다.
+    let shown = (inner.height as usize).saturating_sub(4).max(1);
+    let first = (st.sel + 1).saturating_sub(shown);
+    let more =
+        |on: bool, text: &'static str| Line::from(Span::styled(if on { text } else { "" }, dim));
+    let below = first + shown < items.len();
+    let mut lines = vec![more(first > 0, " ↑ more")];
+    for (i, (label, on)) in items.into_iter().enumerate().skip(first).take(shown) {
         let text = format!(" [{}] {label}", if on { "x" } else { " " });
         let style = if i == st.sel {
             sel_style(app)
@@ -1580,18 +1600,31 @@ fn draw_compare_ask(app: &App, frame: &mut Frame, area: Rect, st: &crate::remote
             style,
         )));
     }
-    lines.push(Line::from(""));
+    lines.push(more(below, " ↓ more"));
     // 내용 비교는 서버 파일을 내려받으므로 처음에는 오래 걸린다고 알린다.
-    let notes = if st.opts.contents {
+    let notes = if let Some(dirs) = st.build_dirs() {
+        // 줄에서 잘린 폴더 이름까지 모두 보이게 두 줄에 나눠 쓴다.
+        let mut notes = [String::new(), String::new()];
+        let mut at = 0;
+        for (i, dir) in dirs.iter().enumerate() {
+            let part = format!("{dir}{} ", if i + 1 < dirs.len() { "," } else { "" });
+            if at == 0 && notes[0].width() + part.width() > width {
+                at = 1;
+            }
+            notes[at].push_str(&part);
+        }
+        notes.map(|n| n.trim_end().to_string())
+    } else if st.opts.contents {
         [
-            "Contents: server files are downloaded and read (slow at first).",
-            "Files unchanged since the last compare are not read again.",
+            "Contents: server files are downloaded and read (slow at first).".to_string(),
+            "Files unchanged since the last compare are not read again.".to_string(),
         ]
     } else {
-        ["Files are compared by size and modified time.", ""]
+        let note = "Files are compared by size and modified time.";
+        [note.to_string(), String::new()]
     };
     for note in notes {
-        lines.push(Line::from(Span::styled(trunc(note, width), dim)));
+        lines.push(Line::from(Span::styled(trunc(&note, width), dim)));
     }
     frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
 }
@@ -2922,6 +2955,8 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-Z  Compress marked (or current) into a .zip (name is editable)".to_string(),
         "  Ctrl-E  Extract the selected .zip (pick the target folder)".to_string(),
         "  Ctrl-F  Find files below this folder (name and text)".to_string(),
+        "  Menu > File > Find modified files: files changed today / 1-2 weeks / 1-2 months, by folder".to_string(),
+        "    searches the marked folders, else the folder under the cursor, else this folder; Enter views".to_string(),
         #[cfg(target_os = "macos")]
         "  Ctrl-L (same as Alt-N)  Network window (SFTP): server -> right/bottom pane; Tab switches focus"
             .to_string(),
@@ -3052,7 +3087,7 @@ fn help_lines() -> Vec<String> {
         "  Folder compare: c compares contents (= / ≠) - of the selected files and folders, or of every file that is not the same".to_string(),
         "  Server folder compare: a uploads every file, Esc closes (or stops the contents compare)".to_string(),
         "  Two local folders are compared by contents (CR line ends ignored); Esc cancels".to_string(),
-        "  Server folder compare asks first: skip log/logs and tmp/temp folders, *.log, *.txt; compare contents (Space on/off, Enter start)"
+        "  Server folder compare asks first: skip log/logs and tmp/temp folders, *.log, *.txt, build folders per language (node_modules, target, ...); compare contents (Space on/off, Enter start)"
             .to_string(),
         "  Uploads write .name.ndir-part and swap in only when complete (resumable)".to_string(),
         String::new(),
@@ -4100,6 +4135,167 @@ fn draw_find_results(app: &App, frame: &mut Frame, area: Rect, st: &crate::find:
     );
 }
 
+/// 최근 수정된 파일 찾기 — 기간을 고르는 창. (27-01-01)
+fn draw_modified_ask(app: &App, frame: &mut Frame, area: Rect, st: &crate::modified::ModifiedAsk) {
+    use crate::modified::PERIODS;
+    let rows = PERIODS.len() as u16 + 7;
+    let rect = popup_rect(area, 66.min(area.width), rows.min(area.height));
+    clear_padded(frame, app, rect);
+    let keys = [("Enter", "find"), ("Esc", "cancel")];
+    let title = popup_title("Find modified files", &keys);
+    frame.render_widget(frame_block(app, &title), rect);
+    let inner = inner_of(rect);
+    let width = inner.width as usize;
+    let dim = Style::default().fg(Color::Gray);
+    let folder = match st.roots.as_slice() {
+        [one] => crate::fsutil::short_path(one),
+        many => format!("{} marked folders", many.len()),
+    };
+    let now = chrono::Local::now();
+    let mut lines = vec![
+        Line::from(trunc(&format!(" Folder: {folder}"), width)),
+        Line::from(""),
+    ];
+    for (i, (label, period)) in PERIODS.iter().enumerate() {
+        let since = period.since(now).format("%Y-%m-%d");
+        let text = pad_name(&format!(" {label:<16}since {since}"), width);
+        let style = if i == st.sel {
+            sel_style(app)
+        } else {
+            popup_style(app)
+        };
+        lines.push(Line::from(Span::styled(text, style)));
+    }
+    lines.push(Line::from(""));
+    let skip = format!(
+        " [{}] Space: skip .git, node_modules, target, Python caches",
+        if st.skip_build { "x" } else { " " }
+    );
+    lines.push(Line::from(trunc(&skip, width)));
+    let note = " Searches every folder below.";
+    lines.push(Line::from(Span::styled(trunc(note, width), dim)));
+    frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
+}
+
+/// 최근 수정된 파일 목록 — 폴더 줄 아래에 파일의 크기·수정일·생성일. (27-01-01)
+fn draw_modified_results(
+    app: &mut App,
+    frame: &mut Frame,
+    area: Rect,
+    st: &mut crate::modified::ModifiedState,
+) {
+    use crate::modified::Row;
+    clear_padded(frame, app, area);
+    let title = format!(
+        " Modified files: {} (since {})  {} found{} ",
+        st.label,
+        st.since.format("%Y-%m-%d"),
+        st.found,
+        if st.done { "" } else { ", searching..." }
+    );
+    let title = trunc(&title, area.width as usize);
+    let block = frame_block(app, &title);
+    frame.render_widget(block, area);
+    let inner = inner_of(area);
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+    let width = inner.width as usize;
+    let dim = Style::default().fg(Color::Gray);
+    let time = |t: Option<std::time::SystemTime>| match t {
+        Some(t) => {
+            let t: chrono::DateTime<chrono::Local> = t.into();
+            t.format("%Y-%m-%d %H:%M").to_string()
+        }
+        None => "-".to_string(),
+    };
+    // 이름 | 크기 | 수정일 | 생성일 — 아주 좁으면 생성일을 뺀다.
+    let wide = width >= 56;
+    let name_w = width.saturating_sub(if wide { 45 } else { 28 });
+    let line = |name: &str, size: &str, modified: &str, created: &str| {
+        let name = pad_name(&trunc(name, name_w), name_w);
+        let mut text = format!("{name} {} {modified:<16}", pad_left(size, NET_SIZE_W));
+        if wide {
+            text.push_str(&format!("  {created:<16}"));
+        }
+        pad_name(&trunc(&text, width), width)
+    };
+    let head = Style::default()
+        .fg(color(app.cfg.theme.fkey_key))
+        .add_modifier(Modifier::BOLD);
+    let mut lines = vec![Line::from(Span::styled(
+        line(" Name", "Size", "Modified", "Created"),
+        head,
+    ))];
+    let h = (inner.height as usize).saturating_sub(3).max(1);
+    app.hits.list_height = h as u16;
+    // 첫 파일을 고르면 그 위의 폴더 줄까지 보이게 한다.
+    let at = st.rows.iter().position(|r| *r == Row::File(st.sel));
+    let at = at.unwrap_or(0);
+    adjust_offset(at, &mut st.offset, h);
+    if h > 1 && at == st.offset && at > 0 && matches!(st.rows[at - 1], Row::Dir(..)) {
+        st.offset -= 1;
+    }
+    for row in st.rows.iter().skip(st.offset).take(h) {
+        lines.push(match *row {
+            Row::Dir(first, count) => {
+                let dir = st.dir_label(&st.files[first].dir);
+                let text = trunc(
+                    &format!("{dir}{}  ({count})", std::path::MAIN_SEPARATOR),
+                    width,
+                );
+                let style = Style::default().fg(color(app.cfg.theme.dir));
+                Line::from(Span::styled(text, style.add_modifier(Modifier::BOLD)))
+            }
+            Row::File(i) => {
+                let f = &st.files[i];
+                let text = line(
+                    &format!("  {}", f.name),
+                    &crate::fsutil::size_with_unit(f.size),
+                    &time(Some(f.modified)),
+                    &time(f.created),
+                );
+                let style = if i == st.sel {
+                    sel_style(app)
+                } else {
+                    popup_style(app)
+                };
+                Line::from(Span::styled(text, style))
+            }
+        });
+    }
+    let list = Rect::new(inner.x, inner.y, inner.width, inner.height - 2);
+    frame.render_widget(Paragraph::new(lines).style(popup_style(app)), list);
+    let mut summary = if !st.done {
+        format!(" searching... {} entries scanned", st.scanned)
+    } else if st.files.is_empty() {
+        format!(" no modified file  ({} scanned)", st.scanned)
+    } else {
+        format!(
+            " {} / {}  ({} scanned)",
+            st.sel + 1,
+            st.files.len(),
+            st.scanned
+        )
+    };
+    if st.skip_build {
+        summary.push_str("  without .git and build folders");
+    }
+    if st.truncated {
+        summary.push_str("  list truncated - some files are missing");
+    }
+    if st.unreadable > 0 {
+        summary.push_str(&format!("  {} folder(s) could not be read", st.unreadable));
+    }
+    let hint = " Enter view   Up/Down PgUp/PgDn move   Esc close";
+    let foot = vec![
+        Line::from(Span::styled(trunc(&summary, width), dim)),
+        Line::from(Span::styled(trunc(hint, width), dim)),
+    ];
+    let rect = Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 2);
+    frame.render_widget(Paragraph::new(foot).style(popup_style(app)), rect);
+}
+
 /// Alt-F: 최근 찾기 기록 목록.
 fn draw_find_history(app: &App, frame: &mut Frame, area: Rect, st: &crate::app::FindHistoryState) {
     let w = area.width.saturating_sub(6).clamp(40, 96).min(area.width);
@@ -4810,19 +5006,25 @@ fn net_row_line(
     } else {
         spans.push(Span::styled(pad_name(&trunc(&name, width), width), fg));
     }
+    // 포커스가 있는 쪽이 빨강 — 짝 고르기 중이면 원본도 빨강 그대로 둔다.
+    let red = app.net_focus || app.compare_pick.is_some();
     let style = if selected {
         let cursor = if pick_cursor {
             pick_cursor_style()
-        } else {
+        } else if red {
             sel_style(app)
+        } else {
+            Style::default().bg(BLUR_CURSOR_BG).fg(Color::Gray)
         };
         for s in spans.iter_mut() {
             *s = Span::styled(s.content.to_string(), cursor);
         }
         let bg = if pick_cursor {
             PICK_CURSOR_BG
-        } else {
+        } else if red {
             color(app.cfg.theme.sel_bg)
+        } else {
+            BLUR_CURSOR_BG
         };
         Style::default().bg(bg)
     } else {
@@ -5402,7 +5604,7 @@ fn draw_compare(
         return;
     }
     let foot = format!(
-        "{result} {} changed, {} same, {} remote only   by {how}{scope}   row {}/{}{marks}   {keys} ",
+        "{result} {} changed, {} same, {} remote only   by {how}   row {}/{}{marks}{scope}   {keys} ",
         st.result.changed,
         st.result.same,
         st.result.remote_only,
@@ -6167,6 +6369,161 @@ mod c26_ui_tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    /// 메뉴 → 기간 고르기 → 결과 → Enter 로 보기 → Esc 로 결과 → Esc 로 바깥. 찾는 폴더는
+    /// 커서가 파일이면 현재 폴더, 폴더면 그 폴더, 표시한 폴더가 있으면 그 폴더들이다. (27-01-01)
+    #[test]
+    fn find_modified_lists_views_and_returns() {
+        use crate::app::MenuAction;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = std::env::temp_dir().join(format!("ndir_modui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (rel, text) in [
+            ("top.txt", "top!"),
+            ("aa/in.txt", "inside"),
+            ("bb/x.txt", "x"),
+        ] {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let old = std::fs::File::options();
+        let old = old.clone().write(true).open(dir.join("bb/x.txt")).unwrap();
+        let days = std::time::Duration::from_secs(10 * 86400);
+        old.set_modified(std::time::SystemTime::now() - days)
+            .unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        let key = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let select = |app: &mut App, name: &str| {
+            let found = app.view.iter().position(|i| app.all[*i].name == name);
+            app.sel = found.unwrap();
+        };
+        // 창을 열고 아래로 `down` 번 내려 찾은 뒤, 끝날 때까지 그린다.
+        let find = |app: &mut App, down: usize| -> String {
+            app.execute_menu_action(MenuAction::FindModified);
+            let ask = draw_to_rows(app, 100, 20).join("\n");
+            for want in [
+                "Today",
+                "Last 1 week",
+                "Last 2 weeks",
+                "Last 1 month",
+                "Last 2 months",
+            ] {
+                assert!(ask.contains(want), "{ask}");
+            }
+            for _ in 0..down {
+                key(app, KeyCode::Down);
+            }
+            key(app, KeyCode::Enter);
+            let start = std::time::Instant::now();
+            loop {
+                let text = draw_to_rows(app, 100, 20).join("\n");
+                if !app.find_running() {
+                    return text;
+                }
+                assert!(start.elapsed().as_secs() < 10, "{text}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let files = |app: &App| -> Vec<String> {
+            let Modal::ModifiedResults(st) = &app.modal else {
+                panic!("결과 창이어야 한다");
+            };
+            st.files.iter().map(|f| f.name.clone()).collect()
+        };
+
+        // 커서가 파일 위 → 현재 폴더 아래 전부. 오늘은 둘, 2주일은 셋.
+        select(&mut app, "top.txt");
+        let text = find(&mut app, 2);
+        assert_eq!(files(&app), ["top.txt", "in.txt", "x.txt"]);
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None), "{text}");
+        let text = find(&mut app, 0);
+        assert_eq!(files(&app), ["top.txt", "in.txt"]);
+        for want in [
+            "Size", "Modified", "Created", "aa/  (1)", "  in.txt", " 6 20",
+        ] {
+            let want = want.replace('/', std::path::MAIN_SEPARATOR_STR);
+            assert!(text.contains(&want), "{want}:\n{text}");
+        }
+
+        // 두 번째 파일을 보고 Esc — 같은 자리로 돌아온다. 뷰어의 검색창을 거쳐도 같다.
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.modal, Modal::View(v) if v.lines[0] == "inside"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(&app.modal, Modal::ModifiedResults(st) if st.sel == 1));
+        // 지워진 파일은 안내를 닫으면 목록으로 돌아온다.
+        std::fs::remove_file(dir.join("aa/in.txt")).unwrap();
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(app.modal, Modal::Message(_)));
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(files(&app).len(), 2);
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
+
+        // 커서가 폴더 위 → 그 폴더만. 표시한 폴더가 있으면 그것이 먼저다.
+        select(&mut app, "bb");
+        find(&mut app, 2);
+        assert_eq!(files(&app), ["x.txt"]);
+        key(&mut app, KeyCode::Esc);
+        std::fs::write(dir.join("aa/two.txt"), "2").unwrap();
+        app.marked.insert(dir.join("aa"));
+        find(&mut app, 2);
+        assert_eq!(files(&app), ["two.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 네트워크 창이 열리면 포커스가 있는 쪽의 커서만 빨갛고, 다른 쪽은 어둡다. (27-01-01)
+    #[test]
+    fn only_the_focused_pane_has_a_red_cursor() {
+        use ratatui::style::Color;
+        let dir = std::env::temp_dir().join(format!("ndir_focus_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        let bars = |app: &mut App| -> Vec<Color> {
+            let mut terminal = Terminal::new(TestBackend::new(160, 20)).unwrap();
+            terminal.draw(|f| crate::ui::draw(app, f)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let list = app.hits.list;
+            let bar = |xs: std::ops::Range<u16>| {
+                let cells =
+                    (list.y..list.y + list.height).flat_map(|y| xs.clone().map(move |x| (x, y)));
+                let mut bg = cells.map(|at| buf[at].bg);
+                bg.find(|c| [Color::Red, super::BLUR_CURSOR_BG, super::PICK_CURSOR_BG].contains(c))
+            };
+            let split = list.x + list.width;
+            [bar(list.x..split), bar(split..160)]
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        app.net_focus = true;
+        assert_eq!(bars(&mut app), [Color::Red], "네트워크 창이 없으면 늘 빨강");
+        app.net = Some(net_pane());
+        assert_eq!(bars(&mut app), [super::BLUR_CURSOR_BG, Color::Red]);
+        app.net_focus = false;
+        assert_eq!(bars(&mut app), [Color::Red, super::BLUR_CURSOR_BG]);
+        // 짝 고르기 — 원본은 포커스가 없어도 빨강, 고르는 쪽은 노랑.
+        for from_local in [true, false] {
+            app.net_focus = from_local;
+            app.compare_pick = Some(crate::remote_ui::ComparePick {
+                want_dir: false,
+                source_name: "a.txt".to_string(),
+                source_path: "/a.txt".to_string(),
+                from_local,
+            });
+            let mut want = [Color::Red, super::PICK_CURSOR_BG];
+            if !from_local {
+                want.reverse();
+            }
+            assert_eq!(bars(&mut app), want, "from_local {from_local}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn net_pane() -> crate::remote_ui::RemotePaneState {
@@ -6960,15 +7317,32 @@ mod c26_ui_tests {
             remote_root: "/b".to_string(),
             names: None,
             opts: CompareOptions::preset(),
-            sel: 4,
+            sel: 0,
         });
         for (w, h) in [(120, 30), (60, 16)] {
-            let text = draw_to_rows(&mut app, w, h).join("\n");
+            // 낮은 화면에서는 목록을 밀어야 보이는 줄이 있다 — 처음과 끝을 함께 본다.
+            let mut text = String::new();
+            for sel in [0, 13] {
+                if let Modal::CompareAsk(st) = &mut app.modal {
+                    st.sel = sel;
+                }
+                text += &draw_to_rows(&mut app, w, h).join("\n");
+            }
+            assert_eq!(text.contains("↓ more"), h == 16, "{text}");
             for want in [
                 "[x] Skip log folders: log, logs",
                 "[x] Skip temp folders: tmp, temp",
                 "[x] Skip *.log files",
                 "[x] Skip *.txt files",
+                "[x] Skip Node folders: node_modules, .next",
+                "[x] Skip Rust folders: target",
+                "[x] Skip Python folders: __pycache__",
+                "[ ] Skip Node/Python output folders: dist, build",
+                "[ ] Skip Java/Kotlin folders: build",
+                "[ ] Skip C/C++ folders: build",
+                "[ ] Skip C# folders: bin, obj",
+                "[ ] Skip Dart/Flutter folders: build",
+                "[ ] Skip Godot folders: .godot, .import",
                 "[ ] Compare file contents",
                 "size and modified time",
             ] {
@@ -6981,6 +7355,18 @@ mod c26_ui_tests {
         let text = draw_to_rows(&mut app, 120, 30).join("\n");
         assert!(text.contains("[x] Compare file contents"), "{text}");
         assert!(text.contains("downloaded and read"), "{text}");
+
+        // 언어 줄에서는 그 언어의 폴더 이름이 좁은 화면에서도 모두 보인다.
+        for (i, build) in crate::ssh::compare::BUILD_DIRS.iter().enumerate() {
+            if let Modal::CompareAsk(st) = &mut app.modal {
+                st.sel = 4 + i;
+            }
+            let rows = draw_to_rows(&mut app, 60, 16);
+            let notes = rows[rows.len() - 3..].join("\n");
+            for dir in build.dirs {
+                assert!(notes.contains(dir), "{} {dir}:\n{notes}", build.lang);
+            }
+        }
 
         app.local_compare_folders("/nonexistent/one".into(), "/nonexistent/two".into());
         let job = app.compare_job.as_ref().unwrap();

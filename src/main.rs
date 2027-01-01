@@ -9,6 +9,7 @@ mod input;
 mod json_view;
 mod markdown;
 mod mcd;
+mod modified;
 mod remote_flow;
 mod remote_ui;
 mod secret;

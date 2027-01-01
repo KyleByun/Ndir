@@ -389,6 +389,21 @@ folder picker appears, `Enter` extracts, `Esc` returns to the file list.
   `Option` may not arrive as `Alt`, `Ctrl+H` is the one shown in `File > Find history`).
   The same dialog opens from **`F12` > File > Find history**.
 
+### Find modified files
+
+**`F12` > File > Find modified files** lists the files changed recently below a folder.
+
+- **Where**: the folders marked with `Space`; with none marked, the folder under the cursor; with the
+  cursor on a file (or on `..`), the current folder. Every folder below is searched.
+- **Period**: `Today`, `Last 1 week`, `Last 2 weeks`, `Last 1 month` or `Last 2 months`. Each starts at
+  00:00 of the day shown beside it.
+- `Space` in that window switches skipping of `.git`, `node_modules`, `target` and Python cache folders
+  (on at first).
+- The result shows each folder with its files below it, newest first, with **size, modified and created
+  time**. Created is `-` where the file system does not record it.
+- `Enter` views the file and `Esc` in the viewer returns to the list; `Esc` in the list closes it.
+- Local folders only. Symbolic links are not followed, and the list stops at 20,000 files.
+
 ### Viewer
 
 `F2` (fixed) or `Ctrl+V` opens the built-in viewer; `Enter` opens text files in it as
@@ -547,7 +562,21 @@ counterpart in the server pane and press `Enter`. For folders an options window 
 | Skip temp folders: tmp, temp | on | the same for folders named `tmp` or `temp` |
 | Skip `*.log` files | on | |
 | Skip `*.txt` files | on | |
+| Skip Node folders | on | `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` |
+| Skip Rust folders | on | `target` |
+| Skip Python folders | on | `__pycache__`, `.venv`, `venv`, `site-packages`, `.tox`, `.nox`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache` |
+| Skip Node/Python output folders | off | `dist`, `build` |
+| Skip Java/Kotlin folders | off | `build`, `target`, `out`, `.gradle` |
+| Skip C/C++ folders | off | `build`, `cmake-build-debug`, `cmake-build-release`, `CMakeFiles` |
+| Skip C# folders | off | `bin`, `obj` |
+| Skip Dart/Flutter folders | off | `build`, `.dart_tool` |
+| Skip Godot folders | off | `.godot`, `.import` |
 | Compare file contents | off | off: size and modified time only. On: contents, as for two local folders |
+
+The build folders are the ones each language creates when it builds, runs or installs packages. They
+are matched by name only, so any other folder named `target` is left out too: switch that line off to
+compare it. Names that are often your own folders, such as `dist`, `build` and `bin`, are off at first.
+A name listed in two lines is skipped when either is on.
 
 Upper and lower case are the same (`LOG`, `a.TXT`). Items you marked yourself are never skipped,
 only what is inside marked folders. Skipped files are also left out when you copy a folder from
@@ -607,7 +636,8 @@ The details:
   stays visible and usable. A server that is **this machine** (`localhost`, a loopback
   address, this computer's name or one of its own addresses) is refused with a `Same
   machine — … (already in the local list, not connected)` notice — no connection is made,
-  because both panes would show the very same files. `Tab` switches the keyboard focus between the local list and
+  because both panes would show the very same files. The pane with the focus has a red cursor bar, the
+  other one a nearly black bar. `Tab` switches the keyboard focus between the local list and
   the network window (`Alt-N` also focuses the window). The window is a **remote file list**
   in the same style as the local one (name, size, time, and the same 2–4 column layout —
   `Ctrl-Left`/`Ctrl-Right` changes both panes). It uses the **same keys as the local list**,
@@ -1247,6 +1277,20 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   않는 터미널이 있어 `File > Find history` 에 `Ctrl+H` 로 표시됩니다).
   **`F12` > File > Find history** 메뉴로도 열립니다.
 
+### 최근 수정된 파일 찾기
+
+**`F12` > File > Find modified files** 는 폴더 아래에서 최근에 바뀐 파일을 찾습니다.
+
+- **찾는 곳**: `Space` 로 표시한 폴더들. 표시가 없으면 커서가 있는 폴더, 커서가 파일(또는 `..`) 위에 있으면
+  현재 폴더입니다. 그 아래 폴더를 모두 찾습니다.
+- **기간**: `Today`(오늘), `Last 1 week`(1주일), `Last 2 weeks`(2주일), `Last 1 month`(1달),
+  `Last 2 months`(2달). 옆에 보이는 날짜의 0시부터입니다.
+- 그 창에서 `Space` 는 `.git`, `node_modules`, `target`, Python 캐시 폴더를 건너뛸지 정합니다(처음에는 켜짐).
+- 결과는 폴더와 그 아래 파일을 최근 것부터 보여 주며, **크기·수정일·생성일**이 나옵니다. 파일 시스템이
+  생성일을 기록하지 않으면 `-` 입니다.
+- `Enter` 로 내용을 보고, 뷰어에서 `Esc` 를 누르면 목록으로, 목록에서 `Esc` 를 누르면 바깥으로 나옵니다.
+- 로컬 폴더에서만 찾습니다. 심볼릭 링크는 따라가지 않고, 파일 20,000개에서 멈춥니다.
+
 ### 뷰어
 
 `F2`(고정) 또는 `Ctrl+V` 로 내장 뷰어를 엽니다. `Enter` 도 텍스트 파일은 뷰어로
@@ -1402,7 +1446,20 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
 | Skip temp folders: tmp, temp | 켜짐 | 이름이 `tmp`, `temp` 인 폴더도 같은 방식으로 뺌 |
 | Skip `*.log` files | 켜짐 | |
 | Skip `*.txt` files | 켜짐 | |
+| Skip Node folders | 켜짐 | `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` |
+| Skip Rust folders | 켜짐 | `target` |
+| Skip Python folders | 켜짐 | `__pycache__`, `.venv`, `venv`, `site-packages`, `.tox`, `.nox`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache` |
+| Skip Node/Python output folders | 꺼짐 | `dist`, `build` |
+| Skip Java/Kotlin folders | 꺼짐 | `build`, `target`, `out`, `.gradle` |
+| Skip C/C++ folders | 꺼짐 | `build`, `cmake-build-debug`, `cmake-build-release`, `CMakeFiles` |
+| Skip C# folders | 꺼짐 | `bin`, `obj` |
+| Skip Dart/Flutter folders | 꺼짐 | `build`, `.dart_tool` |
+| Skip Godot folders | 꺼짐 | `.godot`, `.import` |
 | Compare file contents | 꺼짐 | 끄면 크기와 수정 시각만 비교. 켜면 로컬 폴더끼리처럼 내용을 비교 |
+
+빌드 폴더는 언어마다 빌드하거나 실행하거나 패키지를 설치할 때 생기는 폴더입니다. 이름만 보고 빼므로
+빌드와 관계없는 `target` 폴더도 빠집니다. 비교하려면 그 줄을 끄세요. `dist`, `build`, `bin` 처럼 직접
+만든 폴더일 수 있는 이름은 처음에 꺼져 있습니다. 두 줄에 함께 있는 이름은 하나만 켜져 있어도 빠집니다.
 
 대소문자는 가리지 않습니다(`LOG`, `a.TXT`). 직접 표시한 항목은 빼지 않고, 표시한 폴더의 안쪽에만
 적용합니다. 뺀 파일은 비교 창에서 폴더를 복사할 때도 빠지며, 창 맨 아래 줄에 무엇을 뺐는지 보여
@@ -1459,7 +1516,8 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   이름·주소)으로 지정한 서버는 `Same machine — … (already in the local list, not
   connected)` 안내와 함께 **연결하지 않습니다** — 두 창이 같은 파일을 보여 주게 되기
   때문입니다. `Tab` 으로 로컬 목록과 네트워크 창 사이에서 키 포커스를
-  오갑니다(`Alt-N` 도 창으로 포커스를 준다). 창은 로컬 목록과 **같은 모양의 원격 파일
+  오갑니다(`Alt-N` 도 창으로 포커스를 준다). 포커스가 있는 창의 커서는 붉은색 바, 없는 창의 커서는
+  검정에 가까운 어두운 바로 보입니다. 창은 로컬 목록과 **같은 모양의 원격 파일
   목록**입니다(이름·크기·시각, 열 수도 같은 2~4열 — `Ctrl-Left`/`Ctrl-Right` 로 두 창이
   함께 바뀝니다). **로컬 목록과 같은 키**를 원격 폴더에 대해 씁니다: 폴더에서 `Enter`
   로 들어가고(파일에서는 보기), `Backspace` 또는 `..` 행으로 올라가면 방금 나온 폴더에

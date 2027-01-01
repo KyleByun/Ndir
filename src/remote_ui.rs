@@ -898,8 +898,8 @@ mod tests {
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::ssh::compare::CompareOptions;
 use crate::ssh::compare::CompareResult;
+use crate::ssh::compare::{CompareOptions, BUILD_DIRS};
 use crate::ssh::sftp::RemoteEntry;
 
 /// Alt-N: 서버 선택 창 상태.
@@ -2051,30 +2051,49 @@ pub struct CompareAsk {
     pub remote_root: String,
     pub names: Option<Vec<String>>,
     pub opts: CompareOptions,
-    /// 커서가 있는 줄(0~4).
+    /// 커서가 있는 줄(`items` 의 순서).
     pub sel: usize,
 }
 
 impl CompareAsk {
-    /// 각 줄의 이름과 켜져 있는지. (26-12-31)
-    pub fn items(&self) -> [(&'static str, bool); 5] {
-        [
-            ("Skip log folders: log, logs", self.opts.skip_log_dirs),
-            ("Skip temp folders: tmp, temp", self.opts.skip_temp_dirs),
-            ("Skip *.log files", self.opts.skip_log_files),
-            ("Skip *.txt files", self.opts.skip_txt_files),
-            ("Compare file contents", self.opts.contents),
-        ]
+    /// 언어별 빌드 폴더 줄이 시작하는 자리.
+    const BUILD_ROW: usize = 4;
+
+    /// 각 줄의 이름과 켜져 있는지 — 언어별 빌드 폴더는 `BUILD_DIRS` 순서대로. (27-01-01)
+    pub fn items(&self) -> Vec<(String, bool)> {
+        let o = &self.opts;
+        let mut items = vec![
+            ("Skip log folders: log, logs".to_string(), o.skip_log_dirs),
+            ("Skip temp folders: tmp, temp".to_string(), o.skip_temp_dirs),
+            ("Skip *.log files".to_string(), o.skip_log_files),
+            ("Skip *.txt files".to_string(), o.skip_txt_files),
+        ];
+        for (build, on) in BUILD_DIRS.iter().zip(o.skip_build) {
+            let dirs = build.dirs.join(", ");
+            items.push((format!("Skip {} folders: {dirs}", build.lang), on));
+        }
+        items.push(("Compare file contents".to_string(), o.contents));
+        items
+    }
+
+    /// 커서 줄이 언어별 빌드 폴더면 그 폴더 이름들. (27-01-01)
+    pub fn build_dirs(&self) -> Option<&'static [&'static str]> {
+        let i = self.sel.checked_sub(Self::BUILD_ROW)?;
+        BUILD_DIRS.get(i).map(|b| b.dirs)
     }
 
     /// 커서 줄을 켜거나 끈다. (26-12-31)
     pub fn toggle(&mut self) {
+        let o = &mut self.opts;
         let flag = match self.sel {
-            0 => &mut self.opts.skip_log_dirs,
-            1 => &mut self.opts.skip_temp_dirs,
-            2 => &mut self.opts.skip_log_files,
-            3 => &mut self.opts.skip_txt_files,
-            _ => &mut self.opts.contents,
+            0 => &mut o.skip_log_dirs,
+            1 => &mut o.skip_temp_dirs,
+            2 => &mut o.skip_log_files,
+            3 => &mut o.skip_txt_files,
+            n => match o.skip_build.get_mut(n - Self::BUILD_ROW) {
+                Some(build) => build,
+                None => &mut o.contents,
+            },
         };
         *flag = !*flag;
     }

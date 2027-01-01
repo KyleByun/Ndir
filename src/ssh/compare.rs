@@ -114,6 +114,94 @@ impl CompareState {
     }
 }
 
+/// `BUILD_DIRS` 의 언어 수.
+const LANGS: usize = 9;
+
+/// 언어별로 빌드·실행·패키지 설치 때 생기는 폴더. (27-01-01)
+pub struct BuildDirs {
+    pub lang: &'static str,
+    pub dirs: &'static [&'static str],
+    /// 옵션 창에서 처음부터 켜 두는지.
+    preset: bool,
+}
+
+/// `build`·`bin` 처럼 직접 만든 폴더와 이름이 겹치기 쉬운 줄은 꺼 둔다.
+pub static BUILD_DIRS: [BuildDirs; LANGS] = [
+    BuildDirs {
+        lang: "Node",
+        dirs: &[
+            "node_modules",
+            ".next",
+            ".nuxt",
+            ".svelte-kit",
+            ".turbo",
+            ".parcel-cache",
+        ],
+        preset: true,
+    },
+    BuildDirs {
+        lang: "Rust",
+        dirs: &["target"],
+        preset: true,
+    },
+    BuildDirs {
+        lang: "Python",
+        dirs: &[
+            "__pycache__",
+            ".venv",
+            "venv",
+            "site-packages",
+            ".tox",
+            ".nox",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+        ],
+        preset: true,
+    },
+    BuildDirs {
+        lang: "Node/Python output",
+        dirs: &["dist", "build"],
+        preset: false,
+    },
+    BuildDirs {
+        lang: "Java/Kotlin",
+        dirs: &["build", "target", "out", ".gradle"],
+        preset: false,
+    },
+    BuildDirs {
+        lang: "C/C++",
+        dirs: &[
+            "build",
+            "cmake-build-debug",
+            "cmake-build-release",
+            "CMakeFiles",
+        ],
+        preset: false,
+    },
+    BuildDirs {
+        lang: "C#",
+        dirs: &["bin", "obj"],
+        preset: false,
+    },
+    BuildDirs {
+        lang: "Dart/Flutter",
+        dirs: &["build", ".dart_tool"],
+        preset: false,
+    },
+    BuildDirs {
+        lang: "Godot",
+        dirs: &[".godot", ".import"],
+        preset: false,
+    },
+];
+
+/// 처음부터 켜 두는 언어의 빌드·캐시 폴더 이름인지(대소문자 무시). (27-01-01)
+pub fn is_generated_dir(name: &str) -> bool {
+    let mut dirs = BUILD_DIRS.iter().filter(|b| b.preset).flat_map(|b| b.dirs);
+    dirs.any(|d| d.eq_ignore_ascii_case(name))
+}
+
 /// 폴더 비교에서 뺄 것과 비교 방법. 기본값은 아무것도 빼지 않고 크기·시각만 본다. (26-12-31)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompareOptions {
@@ -125,6 +213,8 @@ pub struct CompareOptions {
     pub skip_log_files: bool,
     /// `*.txt` 파일을 뺀다.
     pub skip_txt_files: bool,
+    /// `BUILD_DIRS` 의 언어마다 그 폴더를 통째로 빼는지.
+    pub skip_build: [bool; LANGS],
     /// 크기·시각 대신 파일 내용을 비교한다.
     pub contents: bool,
     /// 크기·시각으로 비교한 뒤, 다르게 나온 파일만 내용을 비교한다(비교 창의 `c`).
@@ -139,6 +229,7 @@ impl CompareOptions {
             skip_temp_dirs: true,
             skip_log_files: true,
             skip_txt_files: true,
+            skip_build: std::array::from_fn(|i| BUILD_DIRS[i].preset),
             contents: false,
             changed_contents: false,
         }
@@ -152,15 +243,22 @@ impl CompareOptions {
     /// 이 이름의 항목을 비교에서 빼는지(대소문자 무시). (26-12-31)
     pub fn skips(&self, name: &str, is_dir: bool) -> bool {
         if is_dir {
-            let is = |names: [&str; 2]| names.iter().any(|n| name.eq_ignore_ascii_case(n));
-            return (self.skip_log_dirs && is(["log", "logs"]))
-                || (self.skip_temp_dirs && is(["tmp", "temp"]));
+            let is = |names: &[&str]| names.iter().any(|n| name.eq_ignore_ascii_case(n));
+            return (self.skip_log_dirs && is(&["log", "logs"]))
+                || (self.skip_temp_dirs && is(&["tmp", "temp"]))
+                || self.build_dirs().any(|b| is(b.dirs));
         }
         let ext = name.rsplit_once('.').map(|(_, ext)| ext);
         ext.is_some_and(|ext| {
             (self.skip_log_files && ext.eq_ignore_ascii_case("log"))
                 || (self.skip_txt_files && ext.eq_ignore_ascii_case("txt"))
         })
+    }
+
+    /// 빌드 폴더를 빼기로 한 언어들. (27-01-01)
+    fn build_dirs(&self) -> impl Iterator<Item = &'static BuildDirs> + '_ {
+        let on = BUILD_DIRS.iter().zip(self.skip_build);
+        on.filter(|(_, on)| *on).map(|(b, _)| b)
     }
 
     /// 상대 경로의 파일이 빠지는지 — 위 폴더가 빠지는 경우도 포함한다. (26-12-31)
@@ -183,7 +281,12 @@ impl CompareOptions {
             (self.skip_log_files, "*.log"),
             (self.skip_txt_files, "*.txt"),
         ];
-        let on: Vec<&str> = all.iter().filter(|(on, _)| *on).map(|(_, s)| *s).collect();
+        let on = all.iter().filter(|(on, _)| *on).map(|(_, s)| s.to_string());
+        let mut on: Vec<String> = on.collect();
+        let langs: Vec<&str> = self.build_dirs().map(|b| b.lang).collect();
+        if !langs.is_empty() {
+            on.push(format!("build folders ({})", langs.join(", ")));
+        }
         on.join(", ")
     }
 }

@@ -180,6 +180,7 @@ pub enum MenuAction {
     Compress,
     Extract,
     Find,
+    FindModified,
     FindHistory,
     Filter,
     Mcd,
@@ -224,6 +225,7 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
             (MenuAction::Mkdir, "New directory (Ctrl-N)"),
             (MenuAction::NewFile, "New file (Ctrl-T)"),
             (MenuAction::Find, "Find files (Ctrl-F)"),
+            (MenuAction::FindModified, "Find modified files"),
             (MenuAction::FindHistory, FIND_HISTORY_LABEL),
             (MenuAction::Filter, "Filter (?)"),
             (MenuAction::Command, "Run command (/)"),
@@ -472,6 +474,10 @@ pub enum Modal {
     FindResults(FindResultsState),
     /// Alt-F: 최근 찾기 기록.
     FindHistory(FindHistoryState),
+    /// 최근 수정된 파일 찾기 — 기간 고르기.
+    ModifiedAsk(crate::modified::ModifiedAsk),
+    /// 최근 수정된 파일 찾기 — 결과 목록.
+    ModifiedResults(crate::modified::ModifiedState),
     /// Settings > Network 에서 연 서버 편집 팝업.
     ServerEdit(crate::remote_ui::ServerEditState),
     /// Alt-N: 서버 선택.
@@ -592,6 +598,8 @@ pub struct App {
     pub pending_diff: Option<crate::remote_flow::PendingDiff>,
     /// 폴더 비교에서 연 파일 비교(또는 메시지)를 닫으면 돌아갈 비교 화면.
     pub compare_back: Option<Box<crate::remote_ui::CompareState>>,
+    /// 최근 수정된 파일 목록에서 연 뷰어를 닫으면 돌아갈 그 목록.
+    pub modified_back: Option<Box<crate::modified::ModifiedState>>,
     /// 폴더 비교에서 Enter 로 연 원격 파일의 차이를 읽어 오는 동안 보관하는 정보.
     pub pending_compare_diff: Option<crate::remote_flow::PendingCompareDiff>,
     /// 폴더 비교 화면에서 확인을 기다리는 항목 복사 요청(→/←).
@@ -699,6 +707,7 @@ impl App {
             pending_net_upload: None,
             pending_diff: None,
             compare_back: None,
+            modified_back: None,
             pending_compare_diff: None,
             compare_copy: None,
             pending_diff_save: None,
@@ -1540,6 +1549,49 @@ impl App {
         changed
     }
 
+    /// File > Find modified files — 기간을 고르는 창을 연다. (27-01-01)
+    pub fn open_find_modified(&mut self) {
+        self.modified_back = None;
+        self.modal = Modal::ModifiedAsk(crate::modified::ModifiedAsk {
+            roots: self.modified_roots(),
+            sel: 0,
+            skip_build: true,
+        });
+    }
+
+    /// 찾을 폴더 — 이 목록에서 표시한 폴더들, 없으면 커서의 폴더, 파일 위면 현재 폴더. (27-01-01)
+    fn modified_roots(&self) -> Vec<PathBuf> {
+        let dirs = self.all.iter().filter(|e| e.is_dir && !e.is_parent);
+        let marked = dirs.filter(|e| self.marked.contains(&e.path));
+        let roots: Vec<PathBuf> = marked.map(|e| e.path.clone()).collect();
+        if !roots.is_empty() {
+            return roots;
+        }
+        match self.current_entry() {
+            Some(e) if e.is_dir && !e.is_parent => vec![e.path.clone()],
+            _ => vec![self.cwd.clone()],
+        }
+    }
+
+    /// 고른 기간으로 찾기를 시작하고 결과 창을 연다. (27-01-01)
+    pub fn start_find_modified(&mut self, ask: &crate::modified::ModifiedAsk) {
+        let base = match ask.roots.as_slice() {
+            [one] => one.clone(),
+            _ => self.cwd.clone(),
+        };
+        let st = crate::modified::ModifiedState::start(ask, base);
+        self.modal = Modal::ModifiedResults(st);
+    }
+
+    /// 최근 수정된 파일 목록에서 연 뷰어를 닫고 목록으로 돌아간다. 아니면 false. (27-01-01)
+    pub fn restore_modified(&mut self) -> bool {
+        let Some(back) = self.modified_back.take() else {
+            return false;
+        };
+        self.modal = Modal::ModifiedResults(*back);
+        true
+    }
+
     /// Alt-F: 최근 찾기 기록 10건을 보여 준다.
     pub fn open_find_history(&mut self) {
         if self.cfg.find_history.is_empty() {
@@ -1762,6 +1814,7 @@ impl App {
     pub fn find_running(&self) -> bool {
         match &self.modal {
             Modal::FindResults(st) => !st.done,
+            Modal::ModifiedResults(st) => !st.done,
             _ => false,
         }
     }

@@ -276,6 +276,8 @@ impl App {
             Modal::Find(st) => self.key_find(st, key),
             Modal::FindResults(st) => self.key_find_results(st, key),
             Modal::FindHistory(st) => self.key_find_history(st, key),
+            Modal::ModifiedAsk(st) => self.key_modified_ask(st, key),
+            Modal::ModifiedResults(st) => self.key_modified_results(st, key),
             Modal::ServerEdit(st) => self.key_server_edit(st, key),
             Modal::ServerPick(st) => self.key_server_pick(st, key),
             Modal::ServerAuth(st) => self.key_server_auth(st, key),
@@ -920,6 +922,9 @@ impl App {
         match view_key_action(&mut st, key, h) {
             ViewKeyResult::Stay => Some(Modal::View(st)),
             ViewKeyResult::Close => {
+                if self.restore_modified() {
+                    return None;
+                }
                 // 폴더 비교에서 연 화면이면 그 비교 화면으로 돌아간다.
                 if let Some(back) = self.compare_back.take() {
                     self.modal = Modal::Compare(*back);
@@ -2580,6 +2585,68 @@ impl App {
         }
     }
 
+    /// 최근 수정된 파일 — 기간 고르기. Enter 시작, Space 빌드 폴더 건너뛰기, Esc 취소. (27-01-01)
+    fn key_modified_ask(
+        &mut self,
+        mut st: crate::modified::ModifiedAsk,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        let last = crate::modified::PERIODS.len() - 1;
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Enter => {
+                self.start_find_modified(&st);
+                return None;
+            }
+            KeyCode::Up | KeyCode::BackTab => st.sel = st.sel.checked_sub(1).unwrap_or(last),
+            KeyCode::Down | KeyCode::Tab => st.sel = if st.sel >= last { 0 } else { st.sel + 1 },
+            KeyCode::Home => st.sel = 0,
+            KeyCode::End => st.sel = last,
+            KeyCode::Char(' ') => st.skip_build = !st.skip_build,
+            _ => {}
+        }
+        Some(Modal::ModifiedAsk(st))
+    }
+
+    /// 최근 수정된 파일 목록 — Enter 로 내용을 보고, 뷰어의 Esc 로 이 목록에 돌아온다. (27-01-01)
+    fn key_modified_results(
+        &mut self,
+        mut st: crate::modified::ModifiedState,
+        key: KeyEvent,
+    ) -> Option<Modal> {
+        let page = self.hits.list_height.max(1) as isize;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                st.stop();
+                return None;
+            }
+            KeyCode::Up => st.move_sel(-1),
+            KeyCode::Down => st.move_sel(1),
+            KeyCode::PageUp => st.move_sel(-page),
+            KeyCode::PageDown => st.move_sel(page),
+            KeyCode::Home => st.move_sel(isize::MIN),
+            KeyCode::End => st.move_sel(isize::MAX),
+            KeyCode::Enter => {
+                let Some(path) = st.selected_path() else {
+                    return Some(Modal::ModifiedResults(st));
+                };
+                match ViewState::from_file(&path) {
+                    Ok(view) => {
+                        self.modified_back = Some(Box::new(st));
+                        self.modal = Modal::View(view);
+                    }
+                    Err(e) => {
+                        let back = Modal::ModifiedResults(st);
+                        self.open_message_over("Cannot view", &e.to_string(), back);
+                    }
+                }
+                return None;
+            }
+            _ => {}
+        }
+        Some(Modal::ModifiedResults(st))
+    }
+
     /// 찾기 기록 목록 — Enter 로 그 조건을 다시 실행한다.
     fn key_find_history(
         &mut self,
@@ -2695,6 +2762,14 @@ impl App {
         if !matches!(self.modal, Modal::None) {
             if ev.kind == MouseEventKind::Down(MouseButton::Right) {
                 self.cancel_modal();
+                return;
+            }
+            if let Modal::ModifiedResults(st) = &mut self.modal {
+                match ev.kind {
+                    MouseEventKind::ScrollDown => st.move_sel(WHEEL_LINES as isize),
+                    MouseEventKind::ScrollUp => st.move_sel(-WHEEL_LINES as isize),
+                    _ => {}
+                }
                 return;
             }
             // 메시지 창(About 등)의 링크 줄은 클릭해서 연다.
@@ -2925,6 +3000,10 @@ impl App {
                 }
             }
             Modal::Settings(_) => self.close_settings(),
+            Modal::ModifiedResults(st) => st.stop(),
+            Modal::View(_) => {
+                self.restore_modified();
+            }
             // 메시지 창을 마우스 오른쪽으로 닫아도 Esc 와 같이 아래 화면으로 돌아간다.
             Modal::Message(_) => self.restore_return_modal(),
             _ => {}

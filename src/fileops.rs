@@ -768,6 +768,7 @@ impl App {
             MenuAction::ToggleLower => self.toggle_lowercase(),
             MenuAction::Columns(n) => self.set_columns(n),
             MenuAction::Find => self.open_find(),
+            MenuAction::FindModified => self.open_find_modified(),
             MenuAction::FindHistory => self.open_find_history(),
             MenuAction::Filter => {
                 let text = self.filter.clone().unwrap_or_default();

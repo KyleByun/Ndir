@@ -6823,12 +6823,14 @@ fn the_remote_compare_asks_what_to_skip_and_copies_only_that() {
         "d/in/Logs/y.bin",
         "d/tmp/z.bin",
         "d/in/temp/z.bin",
+        "d/node_modules/m/i.js",
+        "d/in/Target/o.bin",
+        "d/in/__pycache__/c.pyc",
+        "d/.venv/lib/s.py",
     ];
     for (root, text) in [(&local, "local side"), (&remote, "remote")] {
-        for dir in ["d/log", "d/in/Logs", "d/tmp", "d/in/temp"] {
-            std::fs::create_dir_all(root.join(dir)).unwrap();
-        }
         for name in skipped.iter().chain(&["d/logs.md", "d/in/c.rs", "top.txt"]) {
+            std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
             std::fs::write(root.join(name), text).unwrap();
         }
     }
@@ -6847,8 +6849,8 @@ fn the_remote_compare_asks_what_to_skip_and_copies_only_that() {
     match &app.modal {
         Modal::CompareAsk(st) => {
             assert_eq!(
-                st.items().map(|(_, on)| on),
-                [true, true, true, true, false]
+                st.items().iter().map(|(_, on)| *on).collect::<Vec<_>>(),
+                [[true; 7].as_slice(), &[false; 7]].concat()
             );
         }
         other => panic!("옵션 창이어야 한다: {}", modal_name(other)),
@@ -6856,7 +6858,7 @@ fn the_remote_compare_asks_what_to_skip_and_copies_only_that() {
     key(&mut app, KeyCode::Esc);
     assert!(matches!(app.modal, Modal::None) && app.compare_job.is_none());
 
-    // 처음 값 그대로 — log·logs·tmp·temp 폴더, *.log, *.txt 가 빠진다. 직접 표시한 파일은 빼지 않는다.
+    // 처음 값 그대로 — log·logs·tmp·temp 폴더, Node·Rust·Python 빌드 폴더, *.log, *.txt 가 빠진다. 직접 표시한 파일은 빼지 않는다.
     press(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
     key(&mut app, KeyCode::Enter);
     wait_for(&mut app, |a| matches!(a.modal, Modal::Compare(_)), "result");
@@ -6877,7 +6879,7 @@ fn the_remote_compare_asks_what_to_skip_and_copies_only_that() {
                 st.message.contains("Not copied")
                     && st
                         .message
-                        .contains("log/, logs/, tmp/, temp/, *.log, *.txt"),
+                        .contains("log/, logs/, tmp/, temp/, *.log, *.txt, build folders (Node, Rust, Python)"),
                 "{}",
                 st.message
             ),
@@ -6897,7 +6899,7 @@ fn the_remote_compare_asks_what_to_skip_and_copies_only_that() {
 
     // 옵션을 끄면 모두 비교한다.
     press(&mut app, KeyCode::Char('p'), KeyModifiers::ALT);
-    for _ in 0..4 {
+    for _ in 0..7 {
         key(&mut app, KeyCode::Char(' '));
         key(&mut app, KeyCode::Down);
     }

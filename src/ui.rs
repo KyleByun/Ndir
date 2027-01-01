@@ -178,10 +178,14 @@ pub fn entry_line(app: &App, e: &Entry, width: usize, selected: bool) -> Line<'s
             .compare_pick
             .as_ref()
             .is_some_and(|p| p.picker_is_local());
+    // 키가 네트워크 창으로 가는 동안 이 목록의 커서는 어둡게 그린다(짝 고르기의 원본은 빨강 그대로).
+    let blurred = app.net_focus && app.net.is_some() && app.compare_pick.is_none();
     let style = if selected {
         let bg = if pick_cursor {
             // 고정 노란색 — 테마 색과 무관하게 원본(빨간 선택)과 구분된다.
             crate::ui_dialogs::PICK_CURSOR_BG
+        } else if blurred {
+            crate::ui_dialogs::BLUR_CURSOR_BG
         } else {
             color(app.cfg.theme.sel_bg)
         };
@@ -192,6 +196,8 @@ pub fn entry_line(app: &App, e: &Entry, width: usize, selected: bool) -> Line<'s
     if selected {
         let span_style = if pick_cursor {
             crate::ui_dialogs::pick_cursor_style()
+        } else if blurred {
+            Style::default().fg(Color::Gray)
         } else {
             Style::default()
                 .fg(Color::White)
