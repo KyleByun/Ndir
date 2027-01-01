@@ -2017,6 +2017,18 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
         area.height.saturating_sub(1).max(10).min(area.height),
     );
     clear_padded(frame, app, rect);
+    let copy_keys = match st.locked {
+        (true, true) => "",
+        (true, false) => "→",
+        (false, true) => "←",
+        (false, false) => "→/←",
+    };
+    let keys = [
+        (copy_keys, "copy line"),
+        ("F3", "next"),
+        ("F4", "prev"),
+        ("Esc", "close"),
+    ];
     let title = format!(
         "Compare {} ↔ {}",
         trunc(&st.left_title, 30),
@@ -2025,15 +2037,7 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
     frame.render_widget(
         frame_block(
             app,
-            &popup_title(
-                &title,
-                &[
-                    ("→/←", "copy line"),
-                    ("F3", "next"),
-                    ("F4", "prev"),
-                    ("Esc", "close"),
-                ],
-            ),
+            &popup_title(&title, &keys[usize::from(copy_keys.is_empty())..]),
         ),
         rect,
     );
@@ -2114,8 +2118,8 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
         // 막대 색으로 칠한다.
         use crate::diff::RowKind;
         let changed_row = row.kind.is_diff();
-        let to_right = changed_row && row.left.is_some();
-        let to_left = changed_row && row.right.is_some();
+        let to_right = changed_row && row.left.is_some() && !st.locked.1;
+        let to_left = changed_row && row.right.is_some() && !st.locked.0;
         let eq = match row.kind {
             RowKind::Same => "=",
             RowKind::Uncertain => "?",
@@ -2200,16 +2204,22 @@ fn draw_filediff(app: &mut App, frame: &mut Frame, area: Rect, st: &mut crate::d
     } else {
         ""
     };
+    let copy = match st.locked {
+        (true, true) => "",
+        (true, false) => "→ copy right  ",
+        (false, true) => "← copy left  ",
+        (false, false) => "→ copy right  ← copy left  ",
+    };
     let foot = if diffs == 0 {
         let same = if st.diff.cr_only {
             "same text — only CR line ends differ"
         } else {
             "identical — no differences"
         };
-        format!(" {same}   Up/Down PgUp/PgDn  →/← copy line  Esc close{dirty}")
+        format!(" {same}   Up/Down PgUp/PgDn  Esc close{dirty}")
     } else {
         format!(
-            " {diffs} difference(s)   hunk {}/{}   row {}/{total}   → copy right  ← copy left  F3 next  F4 prev  Esc close{dirty}",
+            " {diffs} difference(s)   hunk {}/{}   row {}/{total}   {copy}F3 next  F4 prev  Esc close{dirty}",
             st.cur_hunk + 1,
             diffs,
             if total == 0 { 0 } else { sel + 1 },
@@ -2956,6 +2966,7 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-E  Extract the selected .zip (pick the target folder)".to_string(),
         "  Ctrl-F  Find files below this folder (name and text)".to_string(),
         "  Alt-M  Find modified files: changed today / 1-2 weeks / 1-2 months, by folder (Menu > File)".to_string(),
+        "         G there: git check - files changed since the last commit, Enter compares side by side".to_string(),
         "    searches the marked folders, else the folder under the cursor, else this folder; Enter views".to_string(),
         #[cfg(target_os = "macos")]
         "  Ctrl-L (same as Alt-N)  Network window (SFTP): server -> right/bottom pane; Tab switches focus"
@@ -4138,7 +4149,7 @@ fn draw_find_results(app: &App, frame: &mut Frame, area: Rect, st: &crate::find:
 /// 최근 수정된 파일 찾기 — 기간을 고르는 창. (27-01-01)
 fn draw_modified_ask(app: &App, frame: &mut Frame, area: Rect, st: &crate::modified::ModifiedAsk) {
     use crate::modified::PERIODS;
-    let rows = PERIODS.len() as u16 + 7;
+    let rows = PERIODS.len() as u16 + 8;
     let rect = popup_rect(area, 66.min(area.width), rows.min(area.height));
     clear_padded(frame, app, rect);
     let keys = [("Enter", "find"), ("Esc", "cancel")];
@@ -4159,7 +4170,10 @@ fn draw_modified_ask(app: &App, frame: &mut Frame, area: Rect, st: &crate::modif
     for (i, (label, period)) in PERIODS.iter().enumerate() {
         let since = period.since(now).format("%Y-%m-%d");
         let text = pad_name(&format!(" {label:<16}since {since}"), width);
-        let style = if i == st.sel {
+        // 마지막 커밋과 비교하면 기간은 쓰지 않는다.
+        let style = if st.git {
+            dim
+        } else if i == st.sel {
             sel_style(app)
         } else {
             popup_style(app)
@@ -4171,8 +4185,20 @@ fn draw_modified_ask(app: &App, frame: &mut Frame, area: Rect, st: &crate::modif
         " [{}] Space: skip .git, node_modules, target, Python caches",
         if st.skip_build { "x" } else { " " }
     );
-    lines.push(Line::from(trunc(&skip, width)));
-    let note = if st.skip_build {
+    let skip_style = if st.git { dim } else { popup_style(app) };
+    lines.push(Line::from(Span::styled(trunc(&skip, width), skip_style)));
+    let (git, git_style) = match st.git_ready {
+        Ok(()) => {
+            let mark = if st.git { "x" } else { " " };
+            let text = format!(" [{mark}] G: git check - changed since the last commit");
+            (text, popup_style(app))
+        }
+        Err(why) => (format!(" [-] git check: {why}"), dim),
+    };
+    lines.push(Line::from(Span::styled(trunc(&git, width), git_style)));
+    let note = if st.git {
+        " Lists the files that differ from the last commit."
+    } else if st.skip_build {
         " Searches the folders below, except the skipped ones."
     } else {
         " Searches every folder below."
@@ -4190,13 +4216,14 @@ fn draw_modified_results(
 ) {
     use crate::modified::Row;
     clear_padded(frame, app, area);
-    let title = format!(
-        " Modified files: {} (since {})  {} found{} ",
-        st.label,
-        st.since.format("%Y-%m-%d"),
-        st.found,
-        if st.done { "" } else { ", searching..." }
-    );
+    let what = if st.ask.git {
+        "Changed since the last commit".to_string()
+    } else {
+        let since = st.since.format("%Y-%m-%d");
+        format!("Modified files: {} (since {since})", st.label)
+    };
+    let wait = if st.done { "" } else { ", searching..." };
+    let title = format!(" {what}  {} found{wait} ", st.found);
     let title = trunc(&title, area.width as usize);
     let block = frame_block(app, &title);
     frame.render_widget(block, area);
@@ -4253,10 +4280,15 @@ fn draw_modified_results(
             }
             Row::File(i) => {
                 let f = &st.files[i];
+                let mark = f.git.as_ref().map(|g| format!("{} ", g.change.kind));
+                let size = match f.modified {
+                    Some(_) => crate::fsutil::size_with_unit(f.size),
+                    None => "-".to_string(),
+                };
                 let text = line(
-                    &format!("  {}", f.name.to_string_lossy()),
-                    &crate::fsutil::size_with_unit(f.size),
-                    &time(Some(f.modified)),
+                    &format!("  {}{}", mark.unwrap_or_default(), f.name.to_string_lossy()),
+                    &size,
+                    &time(f.modified),
                     &time(f.created),
                 );
                 let style = if i == st.sel {
@@ -4270,7 +4302,16 @@ fn draw_modified_results(
     }
     let list = Rect::new(inner.x, inner.y, inner.width, inner.height - 2);
     frame.render_widget(Paragraph::new(lines).style(popup_style(app)), list);
-    let mut summary = if !st.done {
+    let mut summary = if let Some(error) = &st.error {
+        format!(" git failed: {error}")
+    } else if st.ask.git && !st.done {
+        " asking git...".to_string()
+    } else if st.ask.git && st.files.is_empty() {
+        " nothing changed since the last commit".to_string()
+    } else if st.ask.git {
+        let at = format!(" {} / {}", st.sel + 1, st.files.len());
+        format!("{at}   M changed  A added  D deleted  R renamed  ? new")
+    } else if !st.done {
         format!(" searching... {} entries scanned", st.scanned)
     } else if st.files.is_empty() {
         format!(" no modified file  ({} scanned)", st.scanned)
@@ -4282,7 +4323,7 @@ fn draw_modified_results(
             st.scanned
         )
     };
-    if st.skip_build {
+    if st.ask.skip_build && !st.ask.git {
         summary.push_str("  without .git and build folders");
     }
     if st.truncated {
@@ -4291,7 +4332,11 @@ fn draw_modified_results(
     if st.unreadable > 0 {
         summary.push_str(&format!("  {} folder(s) could not be read", st.unreadable));
     }
-    let hint = " Enter view   Up/Down PgUp/PgDn move   Esc close";
+    let hint = if st.ask.git {
+        " Enter compare with the last commit   Up/Down PgUp/PgDn move   Esc close"
+    } else {
+        " Enter view   Up/Down PgUp/PgDn move   Esc close"
+    };
     let foot = vec![
         Line::from(Span::styled(trunc(&summary, width), dim)),
         Line::from(Span::styled(trunc(hint, width), dim)),
@@ -6519,6 +6564,138 @@ mod c26_ui_tests {
             key(&mut app, KeyCode::Enter);
             assert!(matches!(&app.modal, Modal::View(v) if v.lines[0] == "raw name"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Alt-M 의 git check — 바뀐 파일 목록, 커밋과 나란히 비교, 목록으로 돌아오기. (27-01-01)
+    #[test]
+    fn git_check_lists_changes_and_compares_with_the_last_commit() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = std::env::temp_dir().join(format!("ndir_gitcheck_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |rel: &str, text: &[u8]| std::fs::write(dir.join(rel), text).unwrap();
+        let mut app = App::new(Config::default(), Some(dir.clone()));
+        let key = |app: &mut App, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let alt_m = |app: &mut App| {
+            app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+            draw_to_rows(app, 120, 20).join("\n")
+        };
+        let wait = |app: &mut App| -> String {
+            let start = std::time::Instant::now();
+            loop {
+                let text = draw_to_rows(app, 120, 20).join("\n");
+                if !app.find_running() {
+                    return text;
+                }
+                assert!(start.elapsed().as_secs() < 10, "{text}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        // 저장소가 아니면 켤 수 없고 까닭이 보인다.
+        let text = alt_m(&mut app);
+        assert!(text.contains("[-] git check: "), "{text}");
+        key(&mut app, KeyCode::Char('g'));
+        assert!(matches!(&app.modal, Modal::ModifiedAsk(st) if !st.git));
+        key(&mut app, KeyCode::Esc);
+        if !crate::git::test_git(&dir, &["init", "-q"]) {
+            return;
+        }
+        write("a.txt", b"one\ntwo\n");
+        write("gone.txt", b"bye\n");
+        write("bin.dat", b"a\0b");
+        write("same.txt", b"same\n");
+        crate::git::test_git(&dir, &["add", "-A"]);
+        crate::git::test_git(&dir, &["commit", "-q", "-m", "first"]);
+        write("a.txt", b"one\nTWO\n");
+        write("bin.dat", b"a\0c");
+        write("new.txt", b"new\n");
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        app.refresh();
+
+        // 껐다 켤 수 있다. 켜고 찾으면 바뀐 것만 나온다.
+        let text = alt_m(&mut app);
+        assert!(text.contains("[ ] G: git check"), "{text}");
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Char('g'));
+        }
+        let text = draw_to_rows(&mut app, 120, 20).join("\n");
+        assert!(text.contains("[x] G: git check"), "{text}");
+        key(&mut app, KeyCode::Enter);
+        let text = wait(&mut app);
+        for want in ["  M a.txt", "  M bin.dat", "  ? new.txt", "  D gone.txt"] {
+            assert!(text.contains(want), "{want}:\n{text}");
+        }
+        assert!(
+            !text.contains("same.txt") && text.contains("4 found"),
+            "{text}"
+        );
+
+        let open = |app: &mut App, name: &str| {
+            let Modal::ModifiedResults(st) = &mut app.modal else {
+                panic!("결과 창이어야 한다");
+            };
+            st.sel = st.files.iter().position(|f| f.name == name).unwrap();
+            key(app, KeyCode::Enter);
+            draw_to_rows(app, 120, 20).join("\n")
+        };
+        // 왼쪽은 커밋, 오른쪽은 지금 파일. 커밋 쪽은 고칠 수 없다.
+        let text = open(&mut app, "a.txt");
+        for want in ["last commit: a.txt", "two", "TWO", "1 difference"] {
+            assert!(text.contains(want), "{want}:\n{text}");
+        }
+        key(&mut app, KeyCode::F(3));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Left);
+        assert!(matches!(&app.modal, Modal::FileDiff(st) if !st.changed()));
+        assert!(app.hits.copy_arrows.iter().all(|(_, hit)| hit.to_right));
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(&app.modal, Modal::ModifiedResults(st) if st.files.len() == 4));
+        assert!(app.modified_back.is_none());
+
+        // 새 파일과 지운 파일은 한쪽이 비어 있다. 마우스 오른쪽으로 닫아도 목록이다.
+        let text = open(&mut app, "new.txt");
+        assert!(text.contains("last commit: (missing)"), "{text}");
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.modal, Modal::ModifiedResults(_)));
+        let text = open(&mut app, "gone.txt");
+        assert!(
+            text.contains("↔ (missing)") && text.contains("bye"),
+            "{text}"
+        );
+        key(&mut app, KeyCode::Right);
+        assert!(matches!(&app.modal, Modal::FileDiff(st) if !st.changed()));
+        key(&mut app, KeyCode::Esc);
+        // 바이너리는 안내만 하고 목록으로 돌아온다.
+        let text = open(&mut app, "bin.dat");
+        assert!(text.contains("Binary file differs"), "{text}");
+        key(&mut app, KeyCode::Esc);
+
+        // 커밋의 줄로 되돌려 저장하면 목록에서 빠진다.
+        open(&mut app, "a.txt");
+        key(&mut app, KeyCode::F(3));
+        let Modal::FileDiff(st) = &mut app.modal else {
+            panic!("비교 화면이어야 한다");
+        };
+        st.sel = st.diff.hunks[0];
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::Confirm(_)));
+        key(&mut app, KeyCode::Char('y'));
+        let text = wait(&mut app);
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"one\ntwo\n");
+        assert!(
+            text.contains("3 found") && !text.contains("a.txt"),
+            "{text}"
+        );
+        key(&mut app, KeyCode::Esc);
+        assert!(matches!(app.modal, Modal::None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1552,11 +1552,8 @@ impl App {
     /// Alt-M(File > Find modified files) — 기간을 고르는 창을 연다. (27-01-01)
     pub fn open_find_modified(&mut self) {
         self.modified_back = None;
-        self.modal = Modal::ModifiedAsk(crate::modified::ModifiedAsk {
-            roots: self.modified_roots(),
-            sel: 0,
-            skip_build: true,
-        });
+        let ask = crate::modified::ModifiedAsk::new(self.modified_roots());
+        self.modal = Modal::ModifiedAsk(ask);
     }
 
     /// 찾을 폴더 — 이 목록에서 표시한 폴더들, 없으면 커서의 폴더, 파일 위면 현재 폴더. (27-01-01)
@@ -1584,7 +1581,27 @@ impl App {
         self.modal = Modal::ModifiedResults(st);
     }
 
-    /// 최근 수정된 파일 목록에서 연 뷰어를 닫고 목록으로 돌아간다. 아니면 false. (27-01-01)
+    /// 고른 파일을 마지막 커밋(왼쪽)과 나란히 비교한다. 닫으면 이 목록으로 돌아온다. (27-01-01)
+    pub fn open_git_diff(&mut self, st: crate::modified::ModifiedState) {
+        let Some(file) = st.files.get(st.sel).cloned() else {
+            self.modal = Modal::ModifiedResults(st);
+            return;
+        };
+        let name = file.name.to_string_lossy().to_string();
+        match git_diff_state(&file, &name) {
+            Ok(diff) => {
+                self.status.clear();
+                self.modified_back = Some(Box::new(st));
+                self.modal = Modal::FileDiff(diff);
+            }
+            Err(msg) => {
+                let body = format!("{name}\n{msg}");
+                self.open_message_over("Compare", &body, Modal::ModifiedResults(st));
+            }
+        }
+    }
+
+    /// 최근 수정된 파일 목록에서 연 뷰어나 비교 화면을 닫고 목록으로 돌아간다. 아니면 false. (27-01-01)
     pub fn restore_modified(&mut self) -> bool {
         let Some(back) = self.modified_back.take() else {
             return false;
@@ -2010,6 +2027,72 @@ impl App {
         let recent = self.cfg.recent_dest.clone();
         Config::patch(move |c| c.recent_dest = recent);
     }
+}
+
+/// 커밋의 내용(왼쪽, 고칠 수 없음)과 지금 파일(오른쪽)의 비교 화면. 안 되면 까닭을 준다. (27-01-01)
+fn git_diff_state(
+    file: &crate::modified::ModFile,
+    name: &str,
+) -> Result<crate::diff::DiffState, String> {
+    use crate::diff::{DiffSideTarget, DiffState, MISSING_TITLE};
+    let limit = crate::viewer::VIEW_LIMIT;
+    let git = file.git.as_ref().ok_or("not compared with git")?;
+    if git.change.submodule {
+        return Err("A submodule (another repository) cannot be compared as a file".to_string());
+    }
+    let old = match &git.change.blob {
+        Some(id) => Some(crate::git::blob(&git.root, id, limit)?),
+        None => None,
+    };
+    let path = file.dir.join(&file.name);
+    let mut editable = false;
+    let new = match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.is_symlink() => {
+            // git 은 링크가 가리키는 경로를 내용으로 적는다.
+            let to = std::fs::read_link(&path).map_err(|e| e.to_string())?;
+            Some(to.to_string_lossy().into_owned().into_bytes())
+        }
+        Ok(md) if !md.is_file() => return Err("Not a regular file now".to_string()),
+        Ok(md) if md.len() > limit => {
+            return Err(format!("file too large ({} bytes)", md.len()));
+        }
+        Ok(_) => {
+            editable = true;
+            Some(std::fs::read(&path).map_err(|e| e.to_string())?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let size = |side: &Option<Vec<u8>>| match side {
+        Some(bytes) => format!("{} bytes", bytes.len()),
+        None => "missing".to_string(),
+    };
+    if [&old, &new]
+        .iter()
+        .any(|s| s.as_ref().is_some_and(|b| b.contains(&0)))
+    {
+        let what = if old == new {
+            "is identical"
+        } else {
+            "differs"
+        };
+        let (old, new) = (size(&old), size(&new));
+        return Err(format!(
+            "Binary file {what} (last commit: {old}, now: {new})"
+        ));
+    }
+    let title = |side: &Option<Vec<u8>>| match side {
+        Some(_) => name.to_string(),
+        None => MISSING_TITLE.to_string(),
+    };
+    let (left, right) = (title(&old), title(&new));
+    let bytes = |side: Option<Vec<u8>>| side.unwrap_or_default();
+    let mut st = DiffState::new(&left, &right, &bytes(old), &bytes(new));
+    // 색은 파일 이름으로 정했으니 제목만 바꾼다(왼쪽은 고치지 않아 다시 칠하지 않는다).
+    st.left_title = format!("last commit: {left}");
+    st.locked = (true, !editable);
+    st.right_target = editable.then_some(DiffSideTarget::Local(path));
+    Ok(st)
 }
 
 #[cfg(test)]

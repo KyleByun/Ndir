@@ -522,6 +522,8 @@ pub struct DiffState {
     /// 저장 대상(폴더 비교·Alt-P 에서 연 파일만 있다). 없으면 고쳐도 저장할 수 없다.
     pub left_target: Option<DiffSideTarget>,
     pub right_target: Option<DiffSideTarget>,
+    /// 줄을 복사해 넣을 수 없는 쪽(커밋의 내용처럼 고칠 수 없는 것) — (왼쪽, 오른쪽).
+    pub locked: (bool, bool),
     /// 뷰어와 같은 글자 색(색을 입히지 않는 파일이면 None).
     left_colors: Option<SideColors>,
     right_colors: Option<SideColors>,
@@ -547,6 +549,7 @@ impl DiffState {
             orig_right: right.to_vec(),
             left_target: None,
             right_target: None,
+            locked: (false, false),
         }
     }
 
@@ -618,11 +621,23 @@ impl DiffState {
         self.left_changed() || self.right_changed()
     }
 
+    /// 그 방향으로는 줄을 복사할 수 없는지(받는 쪽을 고칠 수 없다). (27-01-01)
+    pub fn copy_locked(&self, to_right: bool) -> bool {
+        if to_right {
+            self.locked.1
+        } else {
+            self.locked.0
+        }
+    }
+
     /// 커서가 놓인 줄의 문자열을 반대쪽으로 복사한다(→: 왼쪽 → 오른쪽, ←: 오른쪽 → 왼쪽).
     ///
     /// 한쪽에만 있는 줄(왼쪽만/오른쪽만)이면 반대쪽에 그 줄을 끼워 넣는다. 줄 끝은
     /// 받는 파일에 맞추고(`fit_line_end`) 차이를 다시 계산한다. 복사할 줄이 없으면 false.
     pub fn copy_row(&mut self, to_right: bool, page: usize) -> bool {
+        if self.copy_locked(to_right) {
+            return false;
+        }
         let Some(row) = self.diff.rows.get(self.sel).cloned() else {
             return false;
         };

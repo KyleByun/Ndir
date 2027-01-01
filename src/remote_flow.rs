@@ -2009,6 +2009,9 @@ impl App {
             right_saved = self.save_diff_side(target, &st.right_bytes(), &st.right_title);
         }
         self.close_file_diff();
+        if let (true, Modal::ModifiedResults(list)) = (right_saved, &mut self.modal) {
+            list.refresh();
+        }
         self.show_saved_diff(&st, left_saved, right_saved);
     }
 
@@ -2052,8 +2055,11 @@ impl App {
         back.set_viewed(&rel, st.same_after_save(left, right));
     }
 
-    /// 파일 비교를 닫는다 — 폴더 비교에서 열었으면 그 화면으로 돌아간다.
-    fn close_file_diff(&mut self) {
+    /// 파일 비교를 닫는다 — 폴더 비교나 바뀐 파일 목록에서 열었으면 그 화면으로 돌아간다.
+    pub fn close_file_diff(&mut self) {
+        if self.restore_modified() {
+            return;
+        }
         if let Some(back) = self.compare_back.take() {
             self.modal = Modal::Compare(*back);
         } else {

@@ -404,6 +404,14 @@ folder picker appears, `Enter` extracts, `Esc` returns to the file list.
   time**. Created is `-` where the file system does not record it.
 - `Enter` views the file and `Esc` in the viewer returns to the list; `Esc` in the list closes it.
 - Local folders only. Symbolic links are not followed, and the list stops at 20,000 files.
+- **git check**: when `git` is installed and the folder is in a git repository, `G` in that window turns
+  `git check` on or off. When it is on, the period is ignored and the result lists the files that
+  **differ from the last commit**: `M` changed, `A` added, `D` deleted, `R` renamed, `?` new (not yet
+  added). Files ignored by `.gitignore` are left out. When it cannot be used, the reason is shown instead.
+  - `Enter` compares the file side by side: the last commit on the left, the file as it is now on the
+    right. `F3` / `F4` go to the next / previous difference and `Esc` returns to the list.
+  - The commit side cannot be changed. `→` puts a line of the commit back into the file, and `Esc`
+    asks before saving.
 
 ### Viewer
 
@@ -1292,6 +1300,13 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   생성일을 기록하지 않으면 `-` 입니다.
 - `Enter` 로 내용을 보고, 뷰어에서 `Esc` 를 누르면 목록으로, 목록에서 `Esc` 를 누르면 바깥으로 나옵니다.
 - 로컬 폴더에서만 찾습니다. 심볼릭 링크는 따라가지 않고, 파일 20,000개에서 멈춥니다.
+- **git check**: `git` 이 설치되어 있고 그 폴더가 git 저장소 안이면, 그 창에서 `G` 로 `git check` 를 켜고
+  끕니다. 켜면 기간은 쓰지 않고 **마지막 커밋과 달라진 파일**을 보여 줍니다: `M` 고침, `A` 추가, `D` 지움,
+  `R` 이름 바뀜, `?` 새 파일(아직 git 에 넣지 않음). `.gitignore` 에 적힌 파일은 빠집니다. 쓸 수 없으면
+  그 까닭이 대신 보입니다.
+  - `Enter` 로 나란히 비교합니다. 왼쪽이 마지막 커밋, 오른쪽이 지금 파일입니다. `F3` / `F4` 로 다음 / 이전
+    차이로 가고, `Esc` 로 목록에 돌아옵니다.
+  - 커밋 쪽은 고칠 수 없습니다. `→` 는 커밋의 줄을 지금 파일로 되돌리며, `Esc` 를 누르면 저장할지 묻습니다.
 
 ### 뷰어
 

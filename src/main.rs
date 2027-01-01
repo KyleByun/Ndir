@@ -5,6 +5,7 @@ mod diff_color;
 mod fileops;
 mod find;
 mod fsutil;
+mod git;
 mod input;
 mod json_view;
 mod markdown;

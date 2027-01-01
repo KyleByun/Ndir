@@ -1298,10 +1298,11 @@ impl App {
                     self.begin_diff_save(st);
                     return None;
                 }
-                if let Some(back) = self.compare_back.take() {
-                    self.modal = Modal::Compare(*back);
-                }
+                self.close_file_diff();
                 return None;
+            }
+            KeyCode::Right | KeyCode::Left if st.copy_locked(key.code == KeyCode::Right) => {
+                self.status = "That side cannot be changed".to_string();
             }
             // → 커서 줄을 왼쪽에서 오른쪽으로, ← 오른쪽에서 왼쪽으로 복사(문자열 단위).
             KeyCode::Right => {
@@ -2606,7 +2607,8 @@ impl App {
             KeyCode::Down | KeyCode::Tab => st.sel = if st.sel >= last { 0 } else { st.sel + 1 },
             KeyCode::Home => st.sel = 0,
             KeyCode::End => st.sel = last,
-            KeyCode::Char(' ') => st.skip_build = !st.skip_build,
+            KeyCode::Char(' ') if !st.git => st.skip_build = !st.skip_build,
+            KeyCode::Char('g' | 'G') => st.git = !st.git && st.git_ready.is_ok(),
             _ => {}
         }
         Some(Modal::ModifiedAsk(st))
@@ -2630,6 +2632,10 @@ impl App {
             KeyCode::PageDown => st.move_sel(page),
             KeyCode::Home => st.move_sel(isize::MIN),
             KeyCode::End => st.move_sel(isize::MAX),
+            KeyCode::Enter if st.ask.git => {
+                self.open_git_diff(st);
+                return None;
+            }
             KeyCode::Enter => {
                 let Some(path) = st.selected_path() else {
                     return Some(Modal::ModifiedResults(st));
@@ -3008,6 +3014,8 @@ impl App {
             Modal::View(_) => {
                 self.restore_modified();
             }
+            // 바뀐 파일 목록에서 연 비교는 Esc 와 같이 저장할지 묻고 목록으로 돌아간다.
+            Modal::FileDiff(st) if self.modified_back.is_some() => self.begin_diff_save(st),
             // 메시지 창을 마우스 오른쪽으로 닫아도 Esc 와 같이 아래 화면으로 돌아간다.
             Modal::Message(_) => self.restore_return_modal(),
             _ => {}

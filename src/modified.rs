@@ -51,12 +51,30 @@ impl Period {
 }
 
 /// 기간을 고르는 창의 상태.
+#[derive(Clone)]
 pub struct ModifiedAsk {
     /// 찾을 폴더들(표시한 폴더, 커서의 폴더, 또는 현재 폴더).
     pub roots: Vec<PathBuf>,
     pub sel: usize,
     /// 빌드·캐시 폴더와 `.git` 을 건너뛸지.
     pub skip_build: bool,
+    /// 마지막 커밋과 비교할 수 있는지 — 안 되면 그 까닭.
+    pub git_ready: Result<(), &'static str>,
+    /// 기간 대신 마지막 커밋과 비교할지.
+    pub git: bool,
+}
+
+impl ModifiedAsk {
+    /// 창을 처음 열 때의 값 — git 이 있고 저장소 안인지 살펴 둔다. (27-01-01)
+    pub fn new(roots: Vec<PathBuf>) -> ModifiedAsk {
+        ModifiedAsk {
+            git_ready: crate::git::check(&roots),
+            roots,
+            sel: 0,
+            skip_build: true,
+            git: false,
+        }
+    }
 }
 
 /// 찾은 파일 하나.
@@ -66,9 +84,20 @@ pub struct ModFile {
     /// 원래 이름 그대로 — UTF-8 이 아닌 이름도 그 파일을 열 수 있게.
     pub name: OsString,
     pub size: u64,
-    pub modified: SystemTime,
+    /// 지워진 파일이면 None.
+    pub modified: Option<SystemTime>,
     /// 파일 시스템이 알려 주지 않으면 None.
     pub created: Option<SystemTime>,
+    /// 마지막 커밋과 비교해 찾았으면 무엇이 달라졌는지.
+    pub git: Option<GitFile>,
+}
+
+/// 마지막 커밋과 비교해 찾은 파일의 정보.
+#[derive(Clone, Debug)]
+pub struct GitFile {
+    /// 찾기 시작한 폴더.
+    pub root: PathBuf,
+    pub change: crate::git::Change,
 }
 
 /// 결과 창의 한 줄.
@@ -86,6 +115,8 @@ struct Found {
     scanned: usize,
     unreadable: usize,
     truncated: bool,
+    /// git 이 실패한 까닭.
+    error: Option<String>,
 }
 
 enum Msg {
@@ -100,8 +131,8 @@ pub struct ModifiedState {
     pub base: PathBuf,
     pub label: &'static str,
     pub since: DateTime<Local>,
-    /// 빌드·캐시 폴더와 `.git` 을 건너뛰었는지.
-    pub skip_build: bool,
+    /// 찾은 조건 — 다시 찾을 때도 쓴다.
+    pub ask: ModifiedAsk,
     pub files: Vec<ModFile>,
     pub rows: Vec<Row>,
     /// 고른 파일(`files` 의 자리).
@@ -111,6 +142,8 @@ pub struct ModifiedState {
     pub found: usize,
     pub unreadable: usize,
     pub truncated: bool,
+    /// git 이 실패한 까닭.
+    pub error: Option<String>,
     pub done: bool,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Msg>,
@@ -124,12 +157,17 @@ impl ModifiedState {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
-        let (roots, skip) = (ask.roots.clone(), ask.skip_build);
+        let (roots, skip, git) = (ask.roots.clone(), ask.skip_build, ask.git);
         std::thread::spawn(move || {
             let progress = |scanned, found| {
                 let _ = tx.send(Msg::Progress(scanned, found));
             };
-            if let Some(found) = scan(roots, since.into(), skip, &stop, progress) {
+            let found = if git {
+                scan_git(&roots, &stop)
+            } else {
+                scan(roots, since.into(), skip, &stop, progress)
+            };
+            if let Some(found) = found {
                 let _ = tx.send(Msg::Done(found));
             }
         });
@@ -137,7 +175,7 @@ impl ModifiedState {
             base,
             label,
             since,
-            skip_build: skip,
+            ask: ask.clone(),
             files: Vec::new(),
             rows: Vec::new(),
             sel: 0,
@@ -146,6 +184,7 @@ impl ModifiedState {
             found: 0,
             unreadable: 0,
             truncated: false,
+            error: None,
             done: false,
             cancel,
             rx,
@@ -164,12 +203,22 @@ impl ModifiedState {
                     self.scanned = found.scanned;
                     self.unreadable = found.unreadable;
                     self.truncated = found.truncated;
+                    self.error = found.error;
+                    self.sel = self.sel.min(self.files.len().saturating_sub(1));
                     self.done = true;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => self.done = true,
             }
         }
+    }
+
+    /// 같은 조건으로 다시 찾는다(고른 자리는 그대로). (27-01-01)
+    pub fn refresh(&mut self) {
+        self.stop();
+        let sel = self.sel;
+        *self = ModifiedState::start(&self.ask, self.base.clone());
+        self.sel = sel;
     }
 
     /// 찾기를 그만두게 한다.
@@ -262,15 +311,64 @@ fn scan(
                 dir: dir.clone(),
                 name,
                 size: md.len(),
-                modified,
+                modified: Some(modified),
                 created: created(&path, &md),
+                git: None,
             });
         }
     }
-    out.files.sort_by(|a, b| {
+    sort_files(&mut out.files);
+    Some(out)
+}
+
+/// 폴더 순서, 폴더 안에서는 최근에 수정된 것부터(지워진 파일은 끝). (27-01-01)
+fn sort_files(files: &mut [ModFile]) {
+    files.sort_by(|a, b| {
         let newest = b.modified.cmp(&a.modified);
         a.dir.cmp(&b.dir).then(newest).then(a.name.cmp(&b.name))
     });
+}
+
+/// `roots` 아래에서 마지막 커밋과 달라진 파일을 모은다. 취소되면 None. (27-01-01)
+fn scan_git(roots: &[PathBuf], cancel: &AtomicBool) -> Option<Found> {
+    let mut out = Found::default();
+    for root in roots {
+        let changes = crate::git::changes(root, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let changes = match changes {
+            Ok(changes) => changes,
+            Err(e) => {
+                out.error = Some(e);
+                continue;
+            }
+        };
+        out.scanned += changes.len();
+        for change in changes {
+            if out.files.len() >= MAX_FILES {
+                out.truncated = true;
+                break;
+            }
+            let path = root.join(&change.path);
+            let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            let md = fs::symlink_metadata(&path).ok();
+            out.files.push(ModFile {
+                dir: dir.to_path_buf(),
+                name: name.to_os_string(),
+                size: md.as_ref().map_or(0, |m| m.len()),
+                modified: md.as_ref().and_then(|m| m.modified().ok()),
+                created: md.as_ref().and_then(|m| created(&path, m)),
+                git: Some(GitFile {
+                    root: root.clone(),
+                    change,
+                }),
+            });
+        }
+    }
+    sort_files(&mut out.files);
     Some(out)
 }
 
