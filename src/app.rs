@@ -1561,9 +1561,10 @@ impl App {
 
     /// 찾을 폴더 — 이 목록에서 표시한 폴더들, 없으면 커서의 폴더, 파일 위면 현재 폴더. (27-01-01)
     fn modified_roots(&self) -> Vec<PathBuf> {
-        let dirs = self.all.iter().filter(|e| e.is_dir && !e.is_parent);
-        let marked = dirs.filter(|e| self.marked.contains(&e.path));
-        let roots: Vec<PathBuf> = marked.map(|e| e.path.clone()).collect();
+        // 표시한 뒤 숨긴 폴더는 목록에 없으므로 목록이 아니라 표시에서 찾는다.
+        let here = |p: &&PathBuf| p.parent() == Some(self.cwd.as_path()) && p.is_dir();
+        let mut roots: Vec<PathBuf> = self.marked.iter().filter(here).cloned().collect();
+        roots.sort();
         if !roots.is_empty() {
             return roots;
         }

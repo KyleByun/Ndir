@@ -2,6 +2,7 @@
 //!
 //! 고른 기간 안에 수정된 파일을 폴더별로 묶어 보여 준다. 훑는 일은 백그라운드 스레드가 한다.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,7 +63,8 @@ pub struct ModifiedAsk {
 #[derive(Clone, Debug)]
 pub struct ModFile {
     pub dir: PathBuf,
-    pub name: String,
+    /// 원래 이름 그대로 — UTF-8 이 아닌 이름도 그 파일을 열 수 있게.
+    pub name: OsString,
     pub size: u64,
     pub modified: SystemTime,
     /// 파일 시스템이 알려 주지 않으면 None.
@@ -236,10 +238,11 @@ fn scan(
             let Ok(md) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            let name = entry.file_name().to_string_lossy().to_string();
+            let name = entry.file_name();
             if md.is_dir() {
+                let text = name.to_string_lossy();
                 let skip =
-                    skip_build && (name == ".git" || crate::ssh::compare::is_generated_dir(&name));
+                    skip_build && (text == ".git" || crate::ssh::compare::is_generated_dir(&text));
                 if !skip {
                     stack.push(path);
                 }

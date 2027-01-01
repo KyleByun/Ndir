@@ -4172,7 +4172,11 @@ fn draw_modified_ask(app: &App, frame: &mut Frame, area: Rect, st: &crate::modif
         if st.skip_build { "x" } else { " " }
     );
     lines.push(Line::from(trunc(&skip, width)));
-    let note = " Searches every folder below.";
+    let note = if st.skip_build {
+        " Searches the folders below, except the skipped ones."
+    } else {
+        " Searches every folder below."
+    };
     lines.push(Line::from(Span::styled(trunc(note, width), dim)));
     frame.render_widget(Paragraph::new(lines).style(popup_style(app)), inner);
 }
@@ -4250,7 +4254,7 @@ fn draw_modified_results(
             Row::File(i) => {
                 let f = &st.files[i];
                 let text = line(
-                    &format!("  {}", f.name),
+                    &format!("  {}", f.name.to_string_lossy()),
                     &crate::fsutil::size_with_unit(f.size),
                     &time(Some(f.modified)),
                     &time(f.created),
@@ -6430,7 +6434,10 @@ mod c26_ui_tests {
             let Modal::ModifiedResults(st) = &app.modal else {
                 panic!("결과 창이어야 한다");
             };
-            st.files.iter().map(|f| f.name.clone()).collect()
+            st.files
+                .iter()
+                .map(|f| f.name.to_string_lossy().to_string())
+                .collect()
         };
 
         // 커서가 파일 위 → 현재 폴더 아래 전부. 오늘은 둘, 2주일은 셋.
@@ -6474,6 +6481,39 @@ mod c26_ui_tests {
         app.marked.insert(dir.join("aa"));
         find(&mut app, 2);
         assert_eq!(files(&app), ["two.txt"]);
+        key(&mut app, KeyCode::Esc);
+
+        // 숨김 폴더를 표시한 뒤 숨겨도 찾는다 — 그것만이든, 다른 폴더와 함께든.
+        std::fs::create_dir_all(dir.join(".conf")).unwrap();
+        std::fs::write(dir.join(".conf/h.txt"), "h").unwrap();
+        app.cfg.show_hidden = true;
+        app.refresh();
+        app.marked.insert(dir.join(".conf"));
+        app.toggle_hidden();
+        assert!(!app.all.iter().any(|e| e.name == ".conf"));
+        find(&mut app, 2);
+        assert_eq!(files(&app), ["h.txt", "two.txt"]);
+        key(&mut app, KeyCode::Esc);
+        app.marked.remove(&dir.join("aa"));
+        find(&mut app, 2);
+        assert_eq!(files(&app), ["h.txt"]);
+        key(&mut app, KeyCode::Esc);
+
+        // UTF-8 이 아닌 이름 — 비슷하게 보이는 다른 파일이 아니라 그 파일을 연다.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(b"r-\xff.txt");
+            std::fs::write(dir.join(".conf").join(raw), "raw name").unwrap();
+            std::fs::write(dir.join(".conf/r-\u{fffd}.txt"), "other").unwrap();
+            find(&mut app, 2);
+            let Modal::ModifiedResults(st) = &mut app.modal else {
+                panic!("결과 창이어야 한다");
+            };
+            st.sel = st.files.iter().position(|f| f.name == raw).unwrap();
+            key(&mut app, KeyCode::Enter);
+            assert!(matches!(&app.modal, Modal::View(v) if v.lines[0] == "raw name"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -394,7 +394,7 @@ folder picker appears, `Enter` extracts, `Esc` returns to the file list.
 **`F12` > File > Find modified files** lists the files changed recently below a folder.
 
 - **Where**: the folders marked with `Space`; with none marked, the folder under the cursor; with the
-  cursor on a file (or on `..`), the current folder. Every folder below is searched.
+  cursor on a file (or on `..`), the current folder. The folders below are searched, except the skipped ones (see `Space` below).
 - **Period**: `Today`, `Last 1 week`, `Last 2 weeks`, `Last 1 month` or `Last 2 months`. Each starts at
   00:00 of the day shown beside it.
 - `Space` in that window switches skipping of `.git`, `node_modules`, `target` and Python cache folders
@@ -1282,7 +1282,7 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
 **`F12` > File > Find modified files** 는 폴더 아래에서 최근에 바뀐 파일을 찾습니다.
 
 - **찾는 곳**: `Space` 로 표시한 폴더들. 표시가 없으면 커서가 있는 폴더, 커서가 파일(또는 `..`) 위에 있으면
-  현재 폴더입니다. 그 아래 폴더를 모두 찾습니다.
+  현재 폴더입니다. 건너뛰기로 한 폴더(아래 `Space`)를 빼고 그 아래를 모두 찾습니다.
 - **기간**: `Today`(오늘), `Last 1 week`(1주일), `Last 2 weeks`(2주일), `Last 1 month`(1달),
   `Last 2 months`(2달). 옆에 보이는 날짜의 0시부터입니다.
 - 그 창에서 `Space` 는 `.git`, `node_modules`, `target`, Python 캐시 폴더를 건너뛸지 정합니다(처음에는 켜짐).
