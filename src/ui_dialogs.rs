@@ -2955,7 +2955,7 @@ fn help_lines() -> Vec<String> {
         "  Ctrl-Z  Compress marked (or current) into a .zip (name is editable)".to_string(),
         "  Ctrl-E  Extract the selected .zip (pick the target folder)".to_string(),
         "  Ctrl-F  Find files below this folder (name and text)".to_string(),
-        "  Menu > File > Find modified files: files changed today / 1-2 weeks / 1-2 months, by folder".to_string(),
+        "  Alt-M  Find modified files: changed today / 1-2 weeks / 1-2 months, by folder (Menu > File)".to_string(),
         "    searches the marked folders, else the folder under the cursor, else this folder; Enter views".to_string(),
         #[cfg(target_os = "macos")]
         "  Ctrl-L (same as Alt-N)  Network window (SFTP): server -> right/bottom pane; Tab switches focus"
@@ -6405,7 +6405,12 @@ mod c26_ui_tests {
         };
         // 창을 열고 아래로 `down` 번 내려 찾은 뒤, 끝날 때까지 그린다.
         let find = |app: &mut App, down: usize| -> String {
-            app.execute_menu_action(MenuAction::FindModified);
+            // 메뉴와 Alt-M 은 같은 창을 연다.
+            if down == 0 {
+                app.execute_menu_action(MenuAction::FindModified);
+            } else {
+                app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+            }
             let ask = draw_to_rows(app, 100, 20).join("\n");
             for want in [
                 "Today",
@@ -6546,6 +6551,12 @@ mod c26_ui_tests {
         assert_eq!(bars(&mut app), [Color::Red], "네트워크 창이 없으면 늘 빨강");
         app.net = Some(net_pane());
         assert_eq!(bars(&mut app), [super::BLUR_CURSOR_BG, Color::Red]);
+        // 서버 창에서는 찾을 수 없다고 알린다.
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT));
+        assert!(matches!(app.modal, Modal::None));
+        let status = &app.net.as_ref().unwrap().status;
+        assert!(status.contains("Find modified files"), "{status}");
         app.net_focus = false;
         assert_eq!(bars(&mut app), [Color::Red, super::BLUR_CURSOR_BG]);
         // 짝 고르기 — 원본은 포커스가 없어도 빨강, 고르는 쪽은 노랑.

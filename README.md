@@ -259,6 +259,7 @@ ndir --help          # short key reference
 | `Ctrl+F` | find files below this folder |
 | `Alt+N` (macOS: `Ctrl+L`) | copy to a server (SFTP): pick server and folder, compare, upload |
 | `Alt+F` (macOS: `Ctrl+H`) | find history — last 10 finds, `Enter` runs one again |
+| `Alt+M` | find modified files — today, 1–2 weeks, 1–2 months |
 | `Ctrl+Backspace` | previous directory |
 | `Ctrl+X` | quit |
 
@@ -389,9 +390,9 @@ folder picker appears, `Enter` extracts, `Esc` returns to the file list.
   `Option` may not arrive as `Alt`, `Ctrl+H` is the one shown in `File > Find history`).
   The same dialog opens from **`F12` > File > Find history**.
 
-### Find modified files
+### Find modified files (Alt+M)
 
-**`F12` > File > Find modified files** lists the files changed recently below a folder.
+`Alt+M` (or **`F12` > File > Find modified files**) lists the files changed recently below a folder.
 
 - **Where**: the folders marked with `Space`; with none marked, the folder under the cursor; with the
   cursor on a file (or on `..`), the current folder. The folders below are searched, except the skipped ones (see `Space` below).
@@ -858,12 +859,12 @@ Windows and macOS use the platform config directory.
   the menu. The top and bottom bars show `C-Q` / `C-O` for that reason.
 - On macOS, `Alt` means the `Option` key. If the keyboard layout is not a U.S. one (Korean,
   for example), Ghostty's `macos-option-as-alt` defaults to `false`, so `Option+N` types a
-  special character and `Alt-N` (network servers), `Alt-P`, `Alt-R`, `Alt-F` never arrive.
+  special character and `Alt-N` (network servers), `Alt-P`, `Alt-R`, `Alt-F`, `Alt-M` never arrive.
   Set `macos-option-as-alt = true` in Ghostty's config and reload it. Without that,
   `Esc` → `Tools` → `Network servers` opens the server list from the menu.
 - In macOS Terminal.app, `Option` is not sent as `Alt` unless per-profile
   **Use Option as Meta Key** is enabled (Settings → Profiles → Keyboard). With it off,
-  `Option+N` produces a special character and `Alt-N`/`Alt-P`/`Alt-R`/`Alt-F` never arrive.
+  `Option+N` produces a special character and `Alt-N`/`Alt-P`/`Alt-R`/`Alt-F`/`Alt-M` never arrive.
   Enable it and restart Terminal.
 - Some terminals (Ghostty, for instance) never deliver a bare `Shift`/`Ctrl` press. The
   bar then stays on the plain set; it does **not** guess from key combinations
@@ -1184,6 +1185,7 @@ ndir --help          # 간단한 키 안내
 | `Ctrl+F` | 이 폴더 아래에서 파일 찾기 |
 | `Alt+N` (macOS: `Ctrl+L`) | 서버(SFTP)로 복사: 서버·폴더 선택 → 비교 → 업로드 |
 | `Alt+F` (macOS: `Ctrl+H`) | 찾기 기록 — 최근 10건, `Enter` 로 다시 실행 |
+| `Alt+M` | 최근 수정된 파일 찾기 — 오늘, 1~2주, 1~2달 |
 | `Ctrl+Backspace` | 이전 디렉토리 |
 | `Ctrl+X` | 종료 |
 
@@ -1277,9 +1279,9 @@ NCD 안에서는 `↑`/`↓` 이동, `←` 접기·부모로, `→` 펼치기, `
   않는 터미널이 있어 `File > Find history` 에 `Ctrl+H` 로 표시됩니다).
   **`F12` > File > Find history** 메뉴로도 열립니다.
 
-### 최근 수정된 파일 찾기
+### 최근 수정된 파일 찾기 (Alt+M)
 
-**`F12` > File > Find modified files** 는 폴더 아래에서 최근에 바뀐 파일을 찾습니다.
+`Alt+M`(또는 **`F12` > File > Find modified files**)은 폴더 아래에서 최근에 바뀐 파일을 찾습니다.
 
 - **찾는 곳**: `Space` 로 표시한 폴더들. 표시가 없으면 커서가 있는 폴더, 커서가 파일(또는 `..`) 위에 있으면
   현재 폴더입니다. 건너뛰기로 한 폴더(아래 `Space`)를 빼고 그 아래를 모두 찾습니다.
@@ -1698,12 +1700,12 @@ SFTP 로 서버에 접속해 로컬 파일과 나란히 놓고 씁니다. 탐색
   엽니다. 상·하단 바에 `C-Q` / `C-O` 로 표시됩니다.
 - macOS 에서 `Alt` 는 `Option` 키입니다. 키보드 배열이 미국식이 아니면(한글 등) Ghostty 의
   `macos-option-as-alt` 기본값이 `false` 라서 `Option+N` 이 특수 문자로 입력되고
-  `Alt-N`(네트워크 서버), `Alt-P`, `Alt-R`, `Alt-F` 가 터미널에서 오지 않습니다.
+  `Alt-N`(네트워크 서버), `Alt-P`, `Alt-R`, `Alt-F`, `Alt-M` 이 터미널에서 오지 않습니다.
   Ghostty 설정에 `macos-option-as-alt = true` 를 넣고 다시 읽어 주십시오. 이 설정 없이도
   `Esc` → `Tools` → `Network servers` 로 메뉴에서 서버 목록을 열 수 있습니다.
 - macOS 기본 Terminal.app 에서도 프로필마다 **Use Option as Meta Key**(설정 → 프로필 →
   키보드)가 꺼져 있으면 `Option` 이 `Alt` 로 오지 않아 `Option+N` 이 특수 문자로 입력되고
-  `Alt-N`/`Alt-P`/`Alt-R`/`Alt-F` 가 동작하지 않습니다. 이 항목을 켜고 Terminal 을 다시
+  `Alt-N`/`Alt-P`/`Alt-R`/`Alt-F`/`Alt-M` 이 동작하지 않습니다. 이 항목을 켜고 Terminal 을 다시
   실행하면 됩니다.
 - Ghostty 처럼 modifier 단독 입력을 전달하지 않는 터미널에서는 상단 바가 바뀌지 않습니다.
   조합키로 추측해 바꾸던 동작은 오히려 혼동을 주어 없앴습니다.

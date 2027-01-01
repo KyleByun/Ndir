@@ -325,12 +325,14 @@ impl App {
                 }
             }
         }
-        // Alt+글자: Alt-F = 찾기 기록, Alt-R = 새로 읽기. 다른 Alt 조합은 무시한다.
+        // Alt+글자: Alt-F = 찾기 기록, Alt-M = 최근 수정된 파일, Alt-R = 새로 읽기. 다른 Alt 조합은 무시한다.
         if alt {
             if let KeyCode::Char(c) = key.code {
                 if !ctrl {
                     if c.eq_ignore_ascii_case(&'f') {
                         self.open_find_history();
+                    } else if c.eq_ignore_ascii_case(&'m') {
+                        self.open_find_modified();
                     } else if c.eq_ignore_ascii_case(&'r') {
                         self.reload_view();
                     } else if c.eq_ignore_ascii_case(&'n') {
@@ -1737,7 +1739,9 @@ impl App {
         // Alt — Alt-R 다시 읽기(원격), Alt-N 로컬 목록으로. 다른 Alt 조합은 무시한다.
         if alt {
             if let KeyCode::Char(c) = key.code {
-                if !ctrl && c.eq_ignore_ascii_case(&'r') {
+                if !ctrl && c.eq_ignore_ascii_case(&'m') {
+                    remote_unsupported(&mut st, "Find modified files");
+                } else if !ctrl && c.eq_ignore_ascii_case(&'r') {
                     let cur = st.path.clone();
                     self.net = Some(st);
                     self.remote_list(&cur);

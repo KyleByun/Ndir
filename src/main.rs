@@ -524,9 +524,9 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 fn print_help() {
     #[cfg(target_os = "macos")]
-    const NAV_KEYS: &str = "  F10 NCD   C-Q QCD   C-O menu   Shift-D drives\n  Ctrl-L network servers (Alt-N)   Ctrl-P compare (Alt-P)\n  Ctrl-H find history (Alt-F)\n  Shift-F1 settings / command\n  Ctrl-X quit  ? filter";
+    const NAV_KEYS: &str = "  F10 NCD   C-Q QCD   C-O menu   Shift-D drives\n  Ctrl-L network servers (Alt-N)   Ctrl-P compare (Alt-P)\n  Ctrl-H find history (Alt-F)   Alt-M find modified files\n  Shift-F1 settings / command\n  Ctrl-X quit  ? filter";
     #[cfg(not(target_os = "macos"))]
-    const NAV_KEYS: &str = "  F10 NCD   F11 QCD   F12 menu   Shift-D drives\n  Alt-N network servers   Alt-P compare\n  Alt-F find history\n  Ctrl-O menu         Shift-F1 settings / command\n  Ctrl-X quit         ? filter";
+    const NAV_KEYS: &str = "  F10 NCD   F11 QCD   F12 menu   Shift-D drives\n  Alt-N network servers   Alt-P compare\n  Alt-F find history   Alt-M find modified files\n  Ctrl-O menu         Shift-F1 settings / command\n  Ctrl-X quit         ? filter";
     let msg = format!(
         "ndir {} - Mdir-style terminal file manager
 

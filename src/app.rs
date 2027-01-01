@@ -225,7 +225,7 @@ pub const MENU: [(&str, &[(MenuAction, &str)]); 5] = [
             (MenuAction::Mkdir, "New directory (Ctrl-N)"),
             (MenuAction::NewFile, "New file (Ctrl-T)"),
             (MenuAction::Find, "Find files (Ctrl-F)"),
-            (MenuAction::FindModified, "Find modified files"),
+            (MenuAction::FindModified, "Find modified files (Alt-M)"),
             (MenuAction::FindHistory, FIND_HISTORY_LABEL),
             (MenuAction::Filter, "Filter (?)"),
             (MenuAction::Command, "Run command (/)"),
@@ -1549,7 +1549,7 @@ impl App {
         changed
     }
 
-    /// File > Find modified files — 기간을 고르는 창을 연다. (27-01-01)
+    /// Alt-M(File > Find modified files) — 기간을 고르는 창을 연다. (27-01-01)
     pub fn open_find_modified(&mut self) {
         self.modified_back = None;
         self.modal = Modal::ModifiedAsk(crate::modified::ModifiedAsk {

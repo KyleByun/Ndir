@@ -391,9 +391,9 @@ fn draw_fkey_bar(app: &mut App, frame: &mut Frame, area: Rect) {
         BarMod::Alt => {
             // 맥은 Option 이 Alt 로 안 오는 터미널이 있어 찾기 기록을 Ctrl-H 로도 연다.
             #[cfg(target_os = "macos")]
-            let text = " [ALT] Ctrl-H find history   Alt-R refresh   Ctrl-F1..F9 hotkeys";
+            let text = " [ALT] Ctrl-H find history   Alt-M modified files   Alt-R refresh   Ctrl-F1..F9 hotkeys";
             #[cfg(not(target_os = "macos"))]
-            let text = " [ALT] Alt-F find history   Alt-R refresh   Ctrl-F1..F9 hotkeys";
+            let text = " [ALT] Alt-F find history   Alt-M modified files   Alt-R refresh   Ctrl-F1..F9 hotkeys";
             text.to_string()
         }
     };
